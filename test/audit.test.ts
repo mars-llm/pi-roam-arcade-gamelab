@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
+// Unit tests for audit.ts: 60 FPS & sandbox checks, privacy leak scanner, timezone clock,
+// model error classification, safe asset path validator, slugifier, export sanitizer, and Surprise Me! briefs.
+
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { EpochMs } from "@earendil-works/pi-roam/v1";
+import {
+	analyzeGameHtml,
+	buildSurpriseBrief,
+	classifyModelError,
+	escapeHtmlText,
+	isSafeAssetBaseUrl,
+	prepareExportHtml,
+	resolveTimezone,
+	safeLocalAssetRel,
+	scanPrivacyLeaks,
+	slugifyGameTitle,
+	stripMetadataForExport,
+	studioClock,
+	validateOutboundServiceUrl,
+} from "../audit.ts";
+import { defaultStudioSettings, type PreferenceRow, type RobotId } from "../contract.ts";
+
+const CLEAN_GAME = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Star Hopper</title></head>
+<body>
+<canvas id="c"></canvas>
+<script>
+let last = 0;
+function loop(ts) {
+	const dt = Math.min(0.05, (ts - last) / 1000);
+	last = ts;
+	requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>`;
+
+describe("audit.ts", () => {
+	it("passes a clean 60 FPS HTML5 game with grade A", () => {
+		const res = analyzeGameHtml(CLEAN_GAME, defaultStudioSettings(), ["Ada", "Milo"]);
+		assert.equal(res.grade, "A");
+		assert.equal(res.score, 100);
+		assert.equal(res.passed, true);
+		assert.deepEqual(res.privacyLeaks, []);
+		assert.deepEqual(res.findings, []);
+	});
+
+	it("flags sandbox traps (localStorage, eval, fetch) and performance hazards", () => {
+		const bad = `<script>
+			localStorage.setItem("s", "1");
+			eval("1+1");
+			fetch("https://example.com");
+			ctx.filter = "blur(6px)";
+			setInterval(() => {}, 10);
+		</script>`;
+		const res = analyzeGameHtml(bad, defaultStudioSettings());
+		assert.equal(res.passed, false);
+		assert.equal(res.grade, "D");
+		assert.ok(res.findings.some((f) => f.includes("localStorage")));
+		assert.ok(res.findings.some((f) => f.includes("eval")));
+		assert.ok(res.findings.some((f) => f.includes("network")));
+		assert.ok(res.findings.some((f) => f.includes("blur")));
+		assert.ok(res.findings.some((f) => f.includes("setInterval")));
+	});
+
+	it("blocks personal names, emails, private Tailscale/LAN hosts, and local paths on export", () => {
+		const settings = { ...defaultStudioSettings(), privacyBlocklist: ["SecretTown"] };
+		const syntheticHost = ["https://box", "tail1234", "ts", "net"].join(".");
+		const syntheticPath = ["", "Users", "alex", "game"].join("/");
+		const leaks = scanPrivacyLeaks(
+			`Made by Ada at SecretTown! Contact test@example.org or ${syntheticHost} or ${syntheticPath}`,
+			[...settings.privacyBlocklist, "Ada"],
+		);
+		assert.ok(leaks.some((l) => l.includes("Ada")));
+		assert.ok(leaks.some((l) => l.includes("SecretTown")));
+		assert.ok(leaks.some((l) => l.includes("Email")));
+		assert.ok(leaks.some((l) => l.includes("Tailscale")));
+		assert.ok(leaks.some((l) => l.includes("filesystem path")));
+
+		const blocked = prepareExportHtml(
+			`<html><body><h1>Ada's Game</h1><script>requestAnimationFrame(()=>{})</script></body></html>`,
+			"Ada's Game",
+			settings,
+			["Ada"],
+			"en",
+		);
+		assert.equal(blocked.ok, false);
+		assert.equal(blocked.html, "");
+		assert.ok(blocked.privacyLeaks.length > 0);
+	});
+
+	it("prepares clean offline export with stripped comments and localized Download button", () => {
+		const withComment = CLEAN_GAME.replace(
+			"<head>",
+			"<head><!-- private draft --><meta name='author' content='secret'>",
+		);
+		const en = prepareExportHtml(withComment, "Star Hopper", defaultStudioSettings(), ["Ada"], "en");
+		assert.equal(en.ok, true);
+		assert.equal(en.filename, "star-hopper.html");
+		assert.equal(en.injectedDownloadButton, true);
+		assert.ok(!en.html.includes("private draft"));
+		assert.ok(!en.html.includes("name='author'"));
+		assert.ok(en.html.includes("Download Game"));
+
+		const de = prepareExportHtml(CLEAN_GAME, "Hüpf-Stern", defaultStudioSettings(), [], "de");
+		assert.equal(de.ok, true);
+		assert.equal(de.filename, "huepf-stern.html");
+		assert.ok(de.html.includes("Spiel herunterladen"));
+	});
+
+	it("validates safeLocalAssetRel (allows brackets/spaces, blocks traversal & injection)", () => {
+		assert.equal(safeLocalAssetRel("packs/bgm/Theme%20%5BLoop%5D.ogg"), "packs/bgm/Theme [Loop].ogg");
+		assert.equal(safeLocalAssetRel("gen/hero_16.png"), "gen/hero_16.png");
+		assert.equal(safeLocalAssetRel("../etc/passwd.png"), null);
+		assert.equal(safeLocalAssetRel("packs/foo/../../secret.png"), null);
+		assert.equal(safeLocalAssetRel("packs/bad'quote.png"), null);
+		assert.equal(safeLocalAssetRel("packs/bad?query=1.png"), null);
+		assert.equal(safeLocalAssetRel("packs/evil.html"), null);
+		assert.equal(safeLocalAssetRel("other/foo.png"), null);
+	});
+
+	it("handles timezone clock & invalid timezone fallback cleanly", () => {
+		assert.equal(resolveTimezone("UTC"), "UTC");
+		assert.ok(resolveTimezone("Not/A_Real_Zone").length > 0);
+		const clock = studioClock("UTC", new Date("2026-05-10T03:30:00Z"));
+		assert.equal(clock.dateKey, "2026-05-10");
+		assert.equal(clock.hour, 3);
+		assert.equal(clock.minute, 30);
+	});
+
+	it("classifies 402 credits, 429 rate-limit, 503 outage, and unknown errors", () => {
+		assert.equal(classifyModelError("HTTP 402 payment required").code, "credits_depleted");
+		assert.equal(classifyModelError("429 RESOURCE_EXHAUSTED").code, "rate_limited");
+		assert.equal(classifyModelError("503 service overloaded").code, "provider_outage");
+		assert.equal(classifyModelError("weird socket drop").code, "unknown_error");
+	});
+
+	it("escapes HTML safely and slugifies Unicode titles", () => {
+		assert.equal(
+			escapeHtmlText(`<script>"a"&'b'</script>`),
+			"&lt;script&gt;&quot;a&quot;&amp;&#39;b&#39;&lt;/script&gt;",
+		);
+		assert.equal(slugifyGameTitle("Über-Straße! #1"), "ueber-strasse-1");
+		assert.equal(slugifyGameTitle("!!!"), "arcade-game");
+	});
+
+	it("builds non-repetitive Surprise Me! briefs using positive/negative preferences and age band", () => {
+		const prefs: PreferenceRow[] = [
+			{ robot: "r1" as RobotId, tag: "grappling-hook", affinity: 3, keeps: 2, reverts: 0, updatedAt: 1 as EpochMs },
+			{ robot: "r1" as RobotId, tag: "timer-stress", affinity: -2, keeps: 0, reverts: 2, updatedAt: 2 as EpochMs },
+		];
+		const brief = buildSurpriseBrief({
+			ageBand: "tween",
+			language: "en",
+			preferences: prefs,
+			existingTitles: ["Star Hopper", "Lava Drift"],
+			twist: "bouncy portals",
+		});
+		assert.ok(brief.includes("grappling-hook"));
+		assert.ok(brief.includes("timer-stress"));
+		assert.ok(brief.includes("Star Hopper"));
+		assert.ok(brief.includes("<twist>bouncy portals</twist>"));
+		assert.ok(brief.includes("tween"));
+	});
+
+	it("ignores embedded base64 data URIs in privacy scan while catching German possessives and SSRF/CSP URLs", () => {
+		// Base64 image data URI containing "Ada" must NOT trigger a false-positive leak!
+		const withDataUri = `<html><body><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAdaAdaAda=="><script>requestAnimationFrame(()=>{})</script></body></html>`;
+		assert.deepEqual(scanPrivacyLeaks(withDataUri, ["Ada"]), []);
+
+		// German possessive "Adas" and multi-word name "Anna-Maria" MUST be caught!
+		const deLeaks = scanPrivacyLeaks("Willkommen in Adas Abenteuer mit Anna!", ["Ada", "Anna-Maria"]);
+		assert.ok(deLeaks.some((l) => l.includes("Ada")));
+		assert.ok(deLeaks.some((l) => l.includes("Anna")));
+
+		// SSRF & CSP URL validation
+		assert.equal(validateOutboundServiceUrl(""), "");
+		assert.equal(validateOutboundServiceUrl("http://127.0.0.1:8012/api/"), "http://127.0.0.1:8012/api");
+		assert.equal(validateOutboundServiceUrl("https://voice.example.com/"), "https://voice.example.com");
+		assert.equal(validateOutboundServiceUrl("http://169.254.169.254/latest/meta-data"), null);
+		assert.equal(validateOutboundServiceUrl("http://[::ffff:169.254.169.254]/"), null);
+		assert.equal(validateOutboundServiceUrl("http://[::ffff:a9fe:a9fe]/"), null);
+		assert.equal(validateOutboundServiceUrl("http://0.0.0.0:8080/"), null);
+		assert.equal(validateOutboundServiceUrl(`http://${[100, 100, 100, 200].join(".")}/`), null);
+		assert.equal(validateOutboundServiceUrl("http://metadata.google.internal./"), null);
+		assert.equal(validateOutboundServiceUrl("http://user:pass@voice.example.com"), null);
+		assert.equal(validateOutboundServiceUrl("file:///etc/passwd"), null);
+		assert.equal(validateOutboundServiceUrl("https://voice.example.com/?foo=bar"), null);
+
+		assert.equal(isSafeAssetBaseUrl(""), true);
+		assert.equal(isSafeAssetBaseUrl("/assets"), true);
+		assert.equal(isSafeAssetBaseUrl("https://cdn.example.com/assets"), true);
+		assert.equal(isSafeAssetBaseUrl("https://cdn.example.com; default-src *"), false);
+		assert.equal(isSafeAssetBaseUrl("https://cdn.example.com,https://evil.test"), false);
+		assert.equal(isSafeAssetBaseUrl("javascript:alert(1)"), false);
+	});
+
+	it("resists ReDoS, data-URI bypasses, SVG/entity obfuscation, and hyphenated host false positives", () => {
+		// 1. O(N) performance against 50KB pathological email & meta payloads
+		const evilEmail = `${"a".repeat(50_000)}@`;
+		const evilMeta = `<meta ${"a".repeat(50_000)}`;
+		const t0 = performance.now();
+		assert.deepEqual(scanPrivacyLeaks(evilEmail, []), []);
+		stripMetadataForExport(evilMeta);
+		assert.ok(performance.now() - t0 < 100, "Privacy & metadata scanners must stay linear time");
+
+		// 2. Space-eating data-URI bypass must NOT hide subsequent personal names
+		const spaceBypass = `<img src="data:image/png;base64,AAAA"><div>SecretChildName</div>`;
+		assert.ok(scanPrivacyLeaks(spaceBypass, ["SecretChildName"]).length > 0);
+
+		// 3. Base64-encoded SVG payloads must be decoded and scanned for leaks
+		const svgB64 = Buffer.from("<svg><text>SecretChildName</text></svg>").toString("base64");
+		assert.ok(scanPrivacyLeaks(`<img src="data:image/svg+xml;base64,${svgB64}">`, ["SecretChildName"]).length > 0);
+
+		// 4. HTML entities and Unicode NFD decomposition must not evade blocklist
+		assert.ok(scanPrivacyLeaks("<div>&#83;ecretChildName</div>", ["SecretChildName"]).length > 0);
+		assert.ok(scanPrivacyLeaks(`<div>${"Übung".normalize("NFD")}</div>`, ["Übung"]).length > 0);
+
+		// 5. Hyphenated hostnames must NOT split into common words like "vps" or "my"
+		const safeHostHtml = "<p>Welcome to my game studio!</p>";
+		assert.deepEqual(scanPrivacyLeaks(safeHostHtml, ["my-host.example.com"]), []);
+		assert.ok(scanPrivacyLeaks("<p>https://my-host.example.com</p>", ["my-host.example.com"]).length > 0);
+
+		// 6. Asset paths with @2x/@version must NOT trigger false email leaks
+		assert.deepEqual(scanPrivacyLeaks('<img src="hero@2x.png"><audio src="bgm@44k.ogg">', []), []);
+
+		// 7. Zero-padded >6-digit entities and percent-encoded SVG data URIs must be scanned
+		assert.ok(scanPrivacyLeaks("<div>&#00000083;ecretChildName</div>", ["SecretChildName"]).length > 0);
+		assert.ok(
+			scanPrivacyLeaks('<img src="data:image/svg+xml,%3Csvg%3ESecretChildName%3C/svg%3E">', ["SecretChildName"])
+				.length > 0,
+		);
+
+		// 8. IPv6 NAT64, IPv4-translated, and full-zero forms must be blocked by SSRF check
+		assert.equal(validateOutboundServiceUrl("http://[64:ff9b::169.254.169.254]/"), null);
+		assert.equal(validateOutboundServiceUrl("http://[::ffff:0:a9fe:a9fe]/"), null);
+		assert.equal(validateOutboundServiceUrl("http://[0:0:0:0:0:0:0:0]/"), null);
+	});
+});

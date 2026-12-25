@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
+// Optional external asset catalog helpers & active Studio settings resolution for Arcade GameLab.
+// Zero-sidecar default: when `sidecars.assetApiUrl` is blank, all external asset calls short-circuit cleanly.
+
+import { type Ctx, invalid } from "@earendil-works/pi-roam/v1";
+import { OneThing } from "@earendil-works/pi-roam/v1/server";
+import { safeLocalAssetRel, validateOutboundServiceUrl } from "../audit.ts";
+import {
+	type AssetItem,
+	type AssetPack,
+	DEFAULT_SOURCES,
+	defaultStudioSettings,
+	type LabSettings,
+	type PipelineSettings,
+	type StudioId,
+	StudioKind,
+} from "../contract.ts";
+import { ArcadeStore } from "../store.ts";
+import { fetchBoundedJson, resolveSafeOutboundUrl, SAFE_EXTERNAL_ASSET_RE, safeOutboundRequest } from "./http-utils.ts";
+
+export const MAX_EXTERNAL_REFS = 100;
+const MAX_PNG_DIM_CACHE = 2000;
+const MAX_CATALOG_JSON_BYTES = 1024 * 1024;
+const PNG_DIM_CACHE = new Map<string, string>();
+
+export const FALLBACK_ROBOT_SETTINGS: LabSettings = {
+	robot: "Robo",
+	child: "",
+	age: 0,
+	language: "en",
+	spokenRobotName: "",
+	theme: "auto",
+	voice: null,
+	listenPauseSec: 1.25,
+	dailyNewGamesLimit: null,
+	sources: [...DEFAULT_SOURCES],
+};
+
+export const FALLBACK_STUDIO_SETTINGS: PipelineSettings = defaultStudioSettings();
+
+/** Validates external asset catalog URLs (optional sidecar — returns empty base when unconfigured/invalid). */
+export function externalAssetRootFromApi(assetApiUrl: string): string {
+	const safe = validateOutboundServiceUrl(assetApiUrl);
+	if (!safe) return "";
+	return safe.endsWith("/api") ? safe.slice(0, -4) : safe;
+}
+
+/** Resolves the seeded Studio's settings (falls back cleanly if not yet seeded). */
+export async function activeStudioSettings(
+	ctx: Ctx,
+): Promise<{ readonly studioId: StudioId | null; readonly settings: PipelineSettings }> {
+	try {
+		const seeded = await ctx.get(OneThing, { kind: StudioKind.name });
+		const studioId = seeded.thing.value as StudioId | "";
+		if (!studioId) return { studioId: null, settings: FALLBACK_STUDIO_SETTINGS };
+		const store = await ctx.get(ArcadeStore, {});
+		const row = (await store.studios.one.page({ studio: studioId }, 1, ctx)).items[0];
+		return { studioId, settings: row?.settings ?? FALLBACK_STUDIO_SETTINGS };
+	} catch {
+		return { studioId: null, settings: FALLBACK_STUDIO_SETTINGS };
+	}
+}
+
+/** Reads the 24-byte PNG IHDR header (bounded + cached per extRoot) and formats pixel dimensions + layout hint. */
+async function probePngDimensions(extRoot: string, relUrl: string): Promise<string | undefined> {
+	const stripped = relUrl.replace(/^https?:\/\/[^/]+/i, "").replace(/^\/?(?:assets\/)?/, "");
+	const rel = safeLocalAssetRel(stripped);
+	if (!rel || !rel.toLowerCase().endsWith(".png")) return undefined;
+	const cacheKey = `${extRoot}\0${rel}`;
+	const hit = PNG_DIM_CACHE.get(cacheKey);
+	if (hit !== undefined) return hit;
+	const safeRoot = await resolveSafeOutboundUrl(extRoot);
+	if (!safeRoot) return undefined;
+	try {
+		const res = await safeOutboundRequest(`${safeRoot}/${encodeURI(rel)}`, {
+			headers: { Range: "bytes=0-31" },
+			timeoutMs: 2500,
+			maxBytes: 32,
+			prefixOnly: true,
+		});
+		if (!res || !res.ok) return undefined;
+		const buf = res.body;
+		if (
+			buf.length < 24 ||
+			buf[0] !== 0x89 ||
+			buf[1] !== 0x50 ||
+			buf[2] !== 0x4e ||
+			buf[3] !== 0x47 ||
+			buf[4] !== 0x0d ||
+			buf[5] !== 0x0a ||
+			buf[6] !== 0x1a ||
+			buf[7] !== 0x0a ||
+			buf[12] !== 0x49 ||
+			buf[13] !== 0x48 ||
+			buf[14] !== 0x44 ||
+			buf[15] !== 0x52
+		) {
+			return undefined;
+		}
+		const w = buf.readUInt32BE(16);
+		const h = buf.readUInt32BE(20);
+		if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return undefined;
+		let label = `${w}x${h}`;
+		if (/ninja-adventure\/content\/character\/[^/]+\/sprite\.png$/i.test(rel) && w === 64 && h === 112) {
+			label = "64x112 (4 cols x 7 rows of 16x16; col=dir[down,up,left,right], row=walk 0..3)";
+		} else if (w > h && w % h === 0 && w / h >= 2 && w / h <= 16) {
+			label = `${w}x${h} (horizontal strip ${w / h}x ${h}x${h})`;
+		}
+		if (PNG_DIM_CACHE.size >= MAX_PNG_DIM_CACHE) {
+			const first = PNG_DIM_CACHE.keys().next().value;
+			if (first !== undefined) PNG_DIM_CACHE.delete(first);
+		}
+		PNG_DIM_CACHE.set(cacheKey, label);
+		return label;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Verifies referenced external asset paths ONLY when an external asset catalog sidecar is configured. */
+export async function verifyExternalAssetRefs(html: string, assetApiUrl: string): Promise<void> {
+	const rawRoot = externalAssetRootFromApi(assetApiUrl);
+	if (!rawRoot) return;
+	const root = await resolveSafeOutboundUrl(rawRoot);
+	if (!root) return;
+	const refs = [...new Set(html.match(SAFE_EXTERNAL_ASSET_RE) ?? [])];
+	if (refs.length === 0) return;
+	if (refs.length > MAX_EXTERNAL_REFS) {
+		throw invalid("args", `Too many external asset references (${refs.length} > ${MAX_EXTERNAL_REFS}).`);
+	}
+	const missing: string[] = [];
+	const concurrency = 8;
+	for (let i = 0; i < refs.length; i += concurrency) {
+		const batch = refs.slice(i, i + concurrency);
+		await Promise.all(
+			batch.map(async (rawRel) => {
+				const rel = safeLocalAssetRel(rawRel);
+				if (rel === null) {
+					missing.push(rawRel);
+					return;
+				}
+				try {
+					const res = await safeOutboundRequest(`${root}/${encodeURI(rel)}`, {
+						method: "HEAD",
+						timeoutMs: 3000,
+						maxBytes: 1024,
+					});
+					if (!res || !res.ok) missing.push(rel);
+				} catch {
+					missing.push(rel);
+				}
+			}),
+		);
+	}
+	if (missing.length > 0) {
+		throw invalid(
+			"args",
+			`Asset URL(s) not found on configured asset server: ${missing.slice(0, 6).join(", ")} — use only exact URLs returned by assets/forge-sprite.`,
+		);
+	}
+}
+
+/** Searches an optional external asset catalog sidecar and enriches PNG results with exact pixel dimensions. */
+export async function searchExternalAssets(
+	assetApiUrl: string,
+	args: { query?: string; kind?: string; pack?: string; limit?: number },
+): Promise<{ count: number; items: AssetItem[] }> {
+	const api = await resolveSafeOutboundUrl(assetApiUrl);
+	if (!api) return { count: 0, items: [] };
+	try {
+		const params = new URLSearchParams({ q: args.query || "" });
+		if (args.kind) params.set("kind", args.kind);
+		if (args.pack) params.set("pack", args.pack);
+		if (args.limit) params.set("limit", String(args.limit));
+		const data = await fetchBoundedJson<{ count?: number; items?: AssetItem[] }>(
+			`${api}/search?${params}`,
+			{ redirect: "error", signal: AbortSignal.timeout(5000) },
+			MAX_CATALOG_JSON_BYTES,
+		);
+		if (!data) return { count: 0, items: [] };
+		const rawItems = Array.isArray(data.items) ? data.items : [];
+		const extRoot = externalAssetRootFromApi(api);
+		const enriched = extRoot
+			? await Promise.all(
+					rawItems.map(async (item) => {
+						if (item.url.toLowerCase().endsWith(".png")) {
+							const dims = await probePngDimensions(extRoot, item.url);
+							if (dims) return { ...item, size: dims };
+						}
+						return item;
+					}),
+				)
+			: rawItems;
+		return { count: data.count ?? enriched.length, items: enriched };
+	} catch {
+		return { count: 0, items: [] };
+	}
+}
+
+/** Lists packs from an optional external asset catalog sidecar. */
+export async function listExternalAssetPacks(
+	assetApiUrl: string,
+	args: { kind?: string; query?: string },
+): Promise<{ packs: AssetPack[] }> {
+	const api = await resolveSafeOutboundUrl(assetApiUrl);
+	if (!api) return { packs: [] };
+	try {
+		const params = new URLSearchParams();
+		if (args.kind) params.set("kind", args.kind);
+		if (args.query) params.set("q", args.query);
+		const data = await fetchBoundedJson<{ packs?: AssetPack[] }>(
+			`${api}/packs?${params}`,
+			{ redirect: "error", signal: AbortSignal.timeout(5000) },
+			MAX_CATALOG_JSON_BYTES,
+		);
+		return { packs: Array.isArray(data?.packs) ? data.packs : [] };
+	} catch {
+		return { packs: [] };
+	}
+}

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan Git history for secrets (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+      - run: npm install --ignore-scripts --no-fund
+      - name: Verify Pixel Forge bundle matches committed binaries
+        run: npm run build:forge && git diff --exit-code pixel-forge-data.ts
+      - run: npm run check:privacy
+      - run: npm run check
+      - run: npm run check:licenses
+      - run: npm test
+      - name: Run real-Chromium page tests (fail if Chromium is missing)
+        run: |
+          CHROMIUM_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          test -n "$CHROMIUM_BIN"
+          export CHROMIUM_BIN
+          npm run test:page

@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a bug in Arcade GameLab.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem
+      description: Describe what happened and what you expected. Do not include personal data or private hostnames.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: List the exact steps to reproduce the issue.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Pi Roam and Node.js Versions
+      placeholder: "Pi Roam 1.12.0, Node.js 26.15.1"
+    validations:
+      required: true

@@ -1,0 +1,19 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "arcade.gamelab",
+	"version": "0.1.0",
+	"title": "Arcade GameLab",
+	"description": "Build, play, and upgrade 60 FPS HTML5 arcade games with an AI robot inside Pi Roam.",
+	"icon": "smart_toy",
+	"requires": [
+		"pi.chrome",
+		"pi.harness",
+		"pi.home",
+		"pi.prompt",
+		"pi.secrets",
+		"pi.sessions",
+		"pi.sign-in",
+		"pi.tools",
+		"pi.transcript"
+	]
+}

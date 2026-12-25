@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.wasm binary
+*.bin binary
+*.png binary
+pixel-forge-data.ts linguist-generated=true

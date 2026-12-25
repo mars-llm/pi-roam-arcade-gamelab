@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
+// Unit & integration tests for worker.ts guardrails and live prompt sections.
+
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { BACKGROUND_CONTEXT as context, until, Workspace } from "@earendil-works/pi-roam/v1";
+import { OneThing } from "@earendil-works/pi-roam/v1/server";
+import { type KindServer, kindServer, within } from "@earendil-works/pi-roam/v1/testing";
+import { type RobotId, RobotKind, type StudioId, StudioKind } from "../contract.ts";
+import { arcadePlugin } from "../plugin.ts";
+import arcadeServer from "../server.ts";
+import { checkGameGuardrails, robotPromptSection, studioPromptSection } from "../worker.ts";
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+
+describe("worker.ts", () => {
+	let k: KindServer<typeof StudioKind>;
+
+	beforeEach(async () => {
+		k = await kindServer({ name: arcadePlugin.name, root: ROOT, server: arcadeServer }, StudioKind, context);
+	});
+	afterEach(() => k.close());
+
+	it("accepts clean zero-sidecar Canvas/Pixel Forge games and rejects unsafe patterns", () => {
+		const clean = `<!doctype html><html><body><canvas id="c"></canvas><script>${"// ok\n".repeat(400)}requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.equal(checkGameGuardrails(clean), null);
+
+		const badStorage = `${clean}<script>localStorage.setItem("k","v")</script>`;
+		assert.ok(checkGameGuardrails(badStorage)?.includes("localStorage"));
+
+		const badFetch = `${clean}<script>fetch("https://example.com")</script>`;
+		assert.ok(checkGameGuardrails(badFetch)?.includes("fetch"));
+
+		const badBlur = `${clean}<script>ctx.filter="blur(4px)"</script>`;
+		assert.ok(checkGameGuardrails(badBlur)?.includes("blur"));
+	});
+
+	it("renders age-adaptive robot and Studio prompt sections on live held things", async () => {
+		const studio = await k.host.root(async (ctx) => {
+			const seeded = await ctx.get(OneThing, { kind: StudioKind.name });
+			await until(seeded.thing, (id) => id !== "", within("seeded studio", ctx));
+			return seeded.thing.value as StudioId;
+		}, context);
+
+		const makeRobot = async (child: string, robot: string, age: number, language: string) =>
+			k.host.root(async (ctx) => {
+				const ws = await ctx.get(Workspace, { workspace: k.pi });
+				const made = await ws.makeThing!(
+					{
+						kind: RobotKind.name,
+						name: robot,
+						input: {
+							robot,
+							child,
+							age,
+							language,
+							spokenRobotName: "",
+							theme: "cyber",
+							voice: null,
+							listenPauseSec: 1.4,
+							dailyNewGamesLimit: null,
+							sources: [],
+							model: null,
+						},
+					},
+					ctx,
+				);
+				return made.thing as RobotId;
+			}, context);
+
+		const youngId = await makeRobot("Ada", "Pixel", 7, "en");
+		const tweenId = await makeRobot("Milo", "Spark", 10, "de");
+		const teenId = await makeRobot("Sam", "Nova", 14, "en");
+
+		await k.host.root(async (ctx) => {
+			for (const [id, expected] of [
+				[
+					youngId,
+					[
+						"Pixel",
+						"Ada, 7 years old",
+						"Young player",
+						"forge-sprite",
+						"pi__subagents__tools__spawn",
+						"NEVER `prompt`",
+					],
+				],
+				[tweenId, ["Spark", "Tween player", "German"]],
+				[teenId, ["Nova", "Teen/older player"]],
+			] as const) {
+				const ref = await ctx.get(RobotKind.contract, { workspace: k.pi, thing: id });
+				await until(ref.settings!, (s) => s !== undefined, within("robot settings", ctx));
+				const rendered =
+					(await robotPromptSection([{ thing: id, name: "Bot", from: null, ref } as never]).render(
+						{} as never,
+						ctx,
+					)) ?? "";
+				for (const needle of expected) {
+					assert.ok(rendered.includes(needle), `Expected "${needle}" in rendered prompt`);
+				}
+			}
+
+			const sRef = await ctx.get(StudioKind.contract, { workspace: k.pi, thing: studio });
+			await until(sRef.settings!, (s) => s !== undefined, within("studio settings", ctx));
+			const sTxt =
+				(await studioPromptSection([{ thing: studio, name: "Studio", from: null, ref: sRef } as never]).render(
+					{} as never,
+					ctx,
+				)) ?? "";
+			assert.ok(sTxt.includes("3 new games per day"));
+			assert.ok(sTxt.includes("STRICT"));
+			assert.ok(sTxt.includes("forge-sprite"));
+
+			// Unlimited quota + external asset catalog sidecar prompt branches
+			await sRef.updateSettings!(
+				{
+					defaultDailyNewGamesLimit: 0,
+					sidecars: { assetApiUrl: "http://127.0.0.1:8012/api", assetBaseUrl: "/assets" },
+				},
+				ctx,
+			);
+			await until(
+				sRef.settings!,
+				(s) => s.defaultDailyNewGamesLimit === 0,
+				within("unlimited studio settings", ctx),
+			);
+			const sUnlimited =
+				(await studioPromptSection([{ thing: studio, name: "Studio", from: null, ref: sRef } as never]).render(
+					{} as never,
+					ctx,
+				)) ?? "";
+			assert.ok(sUnlimited.includes("unlimited new games per day"));
+			assert.ok(sUnlimited.includes("External CC0 asset catalog IS ACTIVE"));
+		}, context);
+	});
+});
