@@ -6,7 +6,7 @@ This repository is licensed under the MIT License (`Copyright (c) 2026 Marsmensc
 
 | Component | Version / Commit | Author | License | Source URL |
 | --- | --- | --- | --- | --- |
-| `pi-gamelab` (initial lab and voice plumbing) | Upstream `main` (2026) | Mario Zechner / Earendil Inc. | MIT | https://github.com/badlogic/pi-gamelab |
+| `pi-gamelab` (original Pi Roam GameLab concept, robot/speech workspace architecture, gamepad bridge, and voice loop plumbing) | Upstream `main` (2026) | Mario Zechner (`@badlogic`) | Unspecified in upstream repo (no root `LICENSE` file as of 2026-12-26; verify upstream permission before public redistribution) | https://github.com/badlogic/pi-gamelab |
 
 All UI icons in `assets/logo.svg` and `kid-view.tsx`, all synthetic UI screenshots in `assets/screenshots/`, the acoustic barge-in detector in `voice/barge-in.ts`, and all Pixel Forge C99 code and QAT-INT4 weights (`pixel-forge/`) are original works owned by Marsmensch (2026, MIT).
 

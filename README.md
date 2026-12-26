@@ -110,7 +110,7 @@ Copy `.env.example` to `.env` if you want local test or privacy-scanner override
 
 ### Credits and Inspiration
 
-- **Mario Zechner ([@badlogic](https://github.com/badlogic))**: Arcade GameLab builds directly on the original GameLab idea and initial implementation created by Mario Zechner ([`badlogic/pi-gamelab`](https://github.com/badlogic/pi-gamelab)). His concept—giving children a playful robot companion inside Pi Roam to invent and play their own browser games—made this project possible.
+- **Mario Zechner ([@badlogic](https://github.com/badlogic))**: Arcade GameLab builds on Mario Zechner's original GameLab user plugin for Pi Roam ([`badlogic/pi-gamelab`](https://github.com/badlogic/pi-gamelab))—the robot-face and voice-loop game studio that pioneered the child/parent role split, opaque-origin HTML5 game sandbox, builder-subagent workflow, gamepad bridge, and STS voice loop. Arcade GameLab extends that foundation with typing-first zero-sidecar operation, embedded C/WASM Pixel Forge sprites, pre-flight V8/TDZ validation, multi-lab Arcade Studio quotas, one-shot Overnight Auto-Improve with snapshot revert, taste-driven Surprise Me!, 6 visual themes, 4 languages (`en`, `de`, `es`, `ja`), and privacy-vetted offline HTML export.
 - **Earendil Inc.**: Creators of [Pi Roam](https://github.com/earendil-works/pi-roam), whose plugin, Chord storage, workspace permission, and session architecture power every view and server handler here.
 - **License and Project Policies**:
   - Owned code, documentation, graphics, screenshots, and Pixel Forge assets: [LICENSE](LICENSE) (MIT, Copyright (c) 2026 Marsmensch).
