@@ -24,9 +24,8 @@
 .line {
 	color: var(--semantic-color-text-secondary);
 	font: var(--semantic-typography-ui-secondary);
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 .columns {

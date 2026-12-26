@@ -66,25 +66,75 @@ const FONT_ONLY_HOSTS = new Set(["fonts.googleapis.com", "fonts.gstatic.com"]);
 const APP_ICON_SVG =
 	'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160"><rect x="12" y="16" width="136" height="132" rx="28" fill="#1e1b4b" stroke="#6366f1" stroke-width="6"/><rect x="76" y="4" width="8" height="16" rx="4" fill="#6366f1"/><circle cx="80" cy="8" r="7" fill="#fbbf24"/><rect x="28" y="38" width="104" height="58" rx="16" fill="#0f172a" stroke="#312e81" stroke-width="3"/><rect x="46" y="54" width="22" height="26" rx="6" fill="#22d3ee"/><rect x="92" y="54" width="22" height="26" rx="6" fill="#22d3ee"/><rect x="52" y="59" width="6" height="6" rx="2" fill="#f8fafc"/><rect x="98" y="59" width="6" height="6" rx="2" fill="#f8fafc"/><rect x="44" y="110" width="24" height="8" rx="3" fill="#6366f1"/><rect x="52" y="102" width="8" height="24" rx="3" fill="#6366f1"/><circle cx="102" cy="114" r="7" fill="#22d3ee"/><circle cx="120" cy="108" r="7" fill="#fbbf24"/></svg>';
 
-/** Injects `snippet` after `<head>` (or after `<!DOCTYPE html>` if `<head>` is absent, never triggering Quirks Mode). */
+/**
+ * Linear O(N) `<head>` injector that skips HTML comments, `<title>`, `<noscript>`, `<template>`, `<script>`, and `<style>`
+ * raw/RCDATA bodies so literal `<head>` text inside `<title>My <head> game</title>` can never swallow `OFFLINE_CSP_META`.
+ */
 function injectIntoHead(html: string, snippet: string): string {
-	const tokenRe = /<!--[\s\S]*?--!?>|<head(?:\s[^>]*)?>|<(?:body|script|style)(?:\s|>)/gi;
-	for (const m of html.matchAll(tokenRe)) {
-		const tok = m[0]!;
-		if (tok.startsWith("<!--")) continue;
-		if (/^<head\b/i.test(tok)) {
-			const pos = (m.index ?? 0) + tok.length;
-			return `${html.slice(0, pos)}\n${snippet}${html.slice(pos)}`;
+	const lower = html.toLowerCase();
+	const n = html.length;
+	const RAW_SKIP = ["title", "noscript", "template", "script", "style"];
+	let pos = 0;
+
+	while (pos < n) {
+		const lt = lower.indexOf("<", pos);
+		if (lt < 0) break;
+		if (lower.startsWith("<!--", lt)) {
+			const endStd = lower.indexOf("-->", lt + 4);
+			const endBang = lower.indexOf("--!>", lt + 4);
+			const end = endStd >= 0 && (endBang < 0 || endStd <= endBang) ? endStd + 3 : endBang >= 0 ? endBang + 4 : -1;
+			if (end < 0) break;
+			pos = end;
+			continue;
 		}
-		break;
+		if (lower.startsWith("<head", lt)) {
+			const after = lower.charCodeAt(lt + 5);
+			if (after <= 32 || after === 62 || after === 47) {
+				const gt = html.indexOf(">", lt + 5);
+				if (gt >= 0) {
+					return `${html.slice(0, gt + 1)}\n${snippet}${html.slice(gt + 1)}`;
+				}
+				break;
+			}
+		}
+		// Skip RCDATA/raw elements whose text could contain a literal `<head>` string
+		let skippedRaw = false;
+		for (const tag of RAW_SKIP) {
+			if (lower.startsWith(`<${tag}`, lt)) {
+				const after = lower.charCodeAt(lt + 1 + tag.length);
+				if (after <= 32 || after === 62 || after === 47) {
+					const openEnd = html.indexOf(">", lt + 1 + tag.length);
+					if (openEnd < 0) {
+						pos = n;
+						skippedRaw = true;
+						break;
+					}
+					const closeIdx = lower.indexOf(`</${tag}`, openEnd + 1);
+					const closeEnd = closeIdx >= 0 ? html.indexOf(">", closeIdx + 2 + tag.length) : -1;
+					pos = closeEnd >= 0 ? closeEnd + 1 : n;
+					skippedRaw = true;
+					break;
+				}
+			}
+		}
+		if (skippedRaw) continue;
+		if (lower.startsWith("<body", lt)) {
+			const after = lower.charCodeAt(lt + 5);
+			if (after <= 32 || after === 62 || after === 47) break;
+		}
+		pos = lt + 1;
 	}
-	const doctype = /^\s*<!doctype\b[^>]*>/i.exec(html);
+
+	const doctype = /^\s*<!doctype\b[^>]{0,256}>/i.exec(html);
 	if (doctype) {
-		const pos = doctype[0].length;
-		return `${html.slice(0, pos)}\n<head>\n${snippet}\n</head>${html.slice(pos)}`;
+		const insertAt = doctype[0].length;
+		return `${html.slice(0, insertAt)}\n<head>\n${snippet}\n</head>${html.slice(insertAt)}`;
 	}
 	return `<!DOCTYPE html>\n<head>\n${snippet}\n</head>\n${html}`;
 }
+
+const MAX_CONCURRENT_EXPORTS = 4;
+let activeExports = 0;
 
 function gameCsp(origin: string, sources: readonly string[], assetBaseUrl: string): string {
 	const scriptHosts = sources.filter((h) => !FONT_ONLY_HOSTS.has(h.toLowerCase())).map((h) => `https://${h}`);
@@ -219,11 +269,32 @@ async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<HttpRespo
 	if (checkValue(GameId, game) !== undefined) return { kind: "error", status: 400 };
 	const auth = await authorizeRobotRoute(request, ctx, "configure");
 	if (!auth.ok) return { kind: "error", status: auth.status };
+	if (activeExports >= MAX_CONCURRENT_EXPORTS) {
+		return {
+			kind: "json",
+			status: 429,
+			value: { ok: false, findings: ["Too many concurrent exports; try again in a moment."] },
+		};
+	}
+	activeExports++;
+	try {
+		return await runExportGamePage(request, ctx, auth.robot, game as GameId);
+	} finally {
+		activeExports--;
+	}
+}
 
+async function runExportGamePage(
+	request: HttpRequest,
+	ctx: Ctx,
+	robot: import("../contract.ts").RobotId,
+	game: GameId,
+): Promise<HttpResponse> {
+	const exportSignal = AbortSignal.timeout(30_000);
 	const store = await ctx.get(ArcadeStore, {});
-	const page = await store.page({ robot: auth.robot, game: game as GameId }, ctx);
+	const page = await store.page({ robot, game }, ctx);
 	if (page === null) return { kind: "error", status: 404 };
-	const rRow = (await store.robots.one.page({ robot: auth.robot }, 1, ctx)).items[0];
+	const rRow = (await store.robots.one.page({ robot }, 1, ctx)).items[0];
 	const { settings: studioSettings } = await activeStudioSettings(ctx);
 	// Scope dynamic privacy names strictly to this lab (never expose unrelated labs' names as a cross-lab oracle).
 	const childNames = rRow ? collectPrivacyNames([rRow]) : [];
@@ -259,6 +330,7 @@ async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<HttpRespo
 	}
 
 	outHtml = outHtml.replaceAll(`${request.origin}${FORGE_PATH}`, FORGE_PATH);
+	outHtml = outHtml.replaceAll(`${request.origin}/`, "/");
 	const rawExtRoot = externalAssetRootFromApi(studioSettings.sidecars.assetApiUrl);
 	const extRoot = rawExtRoot ? ((await resolveSafeOutboundUrl(rawExtRoot)) ?? "") : "";
 	if (studioSettings.sidecars.assetBaseUrl) {
@@ -270,8 +342,8 @@ async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<HttpRespo
 	}
 	if (rawExtRoot) outHtml = outHtml.replaceAll(rawExtRoot, "./assets");
 
-	outHtml = outHtml.replace(/<meta\b[^>]*>/gi, (tag) =>
-		/\bhttp-equiv\s*=\s*["']?Content-Security-Policy\b/i.test(tag) ? "" : tag,
+	outHtml = outHtml.replace(/<meta\b[^>]{0,2048}>/gi, (tag) =>
+		/\bhttp-equiv\s*=\s*["']?(?:Content-Security-Policy|refresh)\b/i.test(tag) ? "" : tag,
 	);
 
 	let originHost = "";
@@ -279,11 +351,7 @@ async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<HttpRespo
 		originHost = new URL(request.origin).hostname.replace(/^\[|\]$/g, "");
 	} catch {}
 	const exportBlocklist =
-		originHost &&
-		originHost !== "localhost" &&
-		originHost !== "127.0.0.1" &&
-		originHost !== "::1" &&
-		originHost.includes(".")
+		originHost && originHost !== "localhost" && originHost !== "127.0.0.1" && originHost !== "::1"
 			? [...blocklist, originHost]
 			: blocklist;
 
@@ -402,6 +470,7 @@ async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<HttpRespo
 				const res = await safeOutboundRequest(`${extRoot}/${encodeURI(rel)}`, {
 					timeoutMs: 5000,
 					maxBytes: 5 * 1024 * 1024,
+					signal: exportSignal,
 				});
 				if (!res || !res.ok) {
 					missingAssets.push(rel);
@@ -424,11 +493,21 @@ async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<HttpRespo
 						`/assets/${rel}`,
 						`/assets/${enc}`,
 					])) {
-						outHtml = outHtml.replace(
-							new RegExp(`<script[^>]+src=["']${escapeRegExp(variant)}["'][^>]*>\\s*</script>`, "gi"),
-							() => `<script>${jsText}</script>`,
+						const re = new RegExp(
+							`<script[^>]{0,512}src=["']${escapeRegExp(variant)}["'][^>]{0,512}>\\s*</script>`,
+							"gi",
 						);
+						const matches = outHtml.match(re);
+						if (!matches) continue;
+						const projected =
+							Buffer.byteLength(outHtml, "utf8") + matches.length * Buffer.byteLength(jsText, "utf8");
+						if (projected > MAX_EXPORT_HTML_BYTES) {
+							exportOverflowed = true;
+							break;
+						}
+						outHtml = outHtml.replace(re, () => `<script>${jsText}</script>`);
 					}
+					if (exportOverflowed) break;
 					continue;
 				}
 				const uri = `data:${guessMime(rel)};base64,${buf.toString("base64")}`;
@@ -492,6 +571,16 @@ async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<HttpRespo
 		STORAGE_SHIM_SCRIPT,
 		...(resolver ? [resolver] : []),
 	].join("\n");
+	if (Buffer.byteLength(outHtml, "utf8") + Buffer.byteLength(headPayload, "utf8") > MAX_EXPORT_HTML_BYTES) {
+		return {
+			kind: "json",
+			status: 422,
+			value: {
+				ok: false,
+				findings: ["Exported offline HTML exceeded the 25 MB safety limit."],
+			},
+		};
+	}
 	outHtml = injectIntoHead(outHtml, headPayload);
 
 	// Final privacy guard on the assembled output (base64 data URIs are stripped inside scanPrivacyLeaks)
@@ -567,7 +656,10 @@ async function dynamicManifestRoute(request: HttpRequest, ctx: Ctx): Promise<Htt
 		try {
 			const parsed = new URL(rawStart, "https://origin.invalid");
 			if (parsed.origin === "https://origin.invalid") {
-				safeStart = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+				// Whitelist ONLY pathname + `app` query param (never bake invite/session/token query params into start_url!)
+				const appParam = parsed.searchParams.get("app");
+				const cleanQuery = appParam ? `?app=${encodeURIComponent(appParam)}` : "";
+				safeStart = `${parsed.pathname}${cleanQuery}`;
 			}
 		} catch {}
 	}

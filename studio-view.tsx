@@ -87,6 +87,7 @@ export function StudioContent({
 	const [tab, setTab] = useState<"overview" | "overnight" | "pipeline" | "audits">("overview");
 	const [snap, setSnap] = useState<StudioSnapshot | null>(null);
 	const [statusNote, setStatusNote] = useState<string>("");
+	const [validationError, setValidationError] = useState<string>("");
 	const [auditDraft, setAuditDraft] = useState("");
 	const [auditOut, setAuditOut] = useState<AuditResult | null>(null);
 
@@ -113,12 +114,12 @@ export function StudioContent({
 		if (!dirtyRef.current) setDraft(draftFromSettings(settings));
 	}, [settings]);
 
+	const read = held.can.read;
 	useEffect(() => {
 		void held.data.dailyQuotas;
 		void held.data.upgrades;
 		void held.data.preferences;
 		void held.data.audits;
-		const read = held.can.read;
 		if (!read) return;
 		let gone = false;
 		void overlap((ctx) => read.snapshot({}, ctx)).then((res) => {
@@ -127,63 +128,68 @@ export function StudioContent({
 		return () => {
 			gone = true;
 		};
-	}, [held, held.data.dailyQuotas, held.data.upgrades, held.data.preferences, held.data.audits]);
+	}, [read, held.data.dailyQuotas, held.data.upgrades, held.data.preferences, held.data.audits]);
 
 	const configure = held.can.configure;
 	const manage = held.can.manage;
-	const read = held.can.read;
 
-	const buildPipelinePatch = (): Partial<PipelineSettings> => {
+	const validatePipelineDraft = (): { patch: Partial<PipelineSettings> } | { error: string } => {
 		const privacyBlocklist = draft.blocklist
 			.split(/\r?\n/)
 			.map((s) => s.trim())
 			.filter(Boolean);
 		const rawLimit = draft.dailyLimit.trim();
 		const numLimit = rawLimit === "" ? settings.defaultDailyNewGamesLimit : Number(rawLimit);
-		const parsedLimit = Number.isFinite(numLimit)
-			? Math.max(0, Math.min(50, Math.trunc(numLimit)))
-			: settings.defaultDailyNewGamesLimit;
+		if (!Number.isInteger(numLimit) || numLimit < 0 || numLimit > 50) {
+			return { error: `${t("dailyLimitOverride")}: 0–50` };
+		}
 		const rawHour = draft.overnightHour.trim();
 		const numHour = rawHour === "" ? 3 : Number(rawHour);
-		const parsedHour = Number.isFinite(numHour) ? Math.max(0, Math.min(23, Math.trunc(numHour))) : 3;
+		if (!Number.isInteger(numHour) || numHour < 0 || numHour > 23) {
+			return { error: `${t("studioFieldOvernightHour")}: 0–23` };
+		}
 		const rawTz = draft.timezone.trim();
-		let validTz = settings.schedule.timezone;
-		if (rawTz === "") {
-			validTz = "";
-		} else {
+		if (rawTz !== "") {
 			try {
 				new Intl.DateTimeFormat("en-US", { timeZone: rawTz });
-				validTz = rawTz;
 			} catch {
-				validTz = settings.schedule.timezone;
+				return { error: `${t("studioFieldTimezone")}: “${rawTz}”` };
 			}
 		}
 		return {
-			defaultDailyNewGamesLimit: parsedLimit,
-			privacyBlocklist,
-			schedule: {
-				...settings.schedule,
-				timezone: validTz,
-				overnightEnabled: draft.overnightEnabled,
-				overnightHour: parsedHour,
-			},
-			modelRouting: {
-				...settings.modelRouting,
-				provider: draft.provider.trim(),
-				robotModel: draft.robotModel.trim(),
-			},
-			sidecars: {
-				assetApiUrl: draft.assetApiUrl.trim().replace(/\/+$/, ""),
-				assetBaseUrl: draft.assetBaseUrl.trim().replace(/\/+$/, ""),
+			patch: {
+				defaultDailyNewGamesLimit: numLimit,
+				privacyBlocklist,
+				schedule: {
+					...settings.schedule,
+					timezone: rawTz,
+					overnightEnabled: draft.overnightEnabled,
+					overnightHour: numHour,
+				},
+				modelRouting: {
+					...settings.modelRouting,
+					provider: draft.provider.trim(),
+					robotModel: draft.robotModel.trim(),
+				},
+				sidecars: {
+					assetApiUrl: draft.assetApiUrl.trim().replace(/\/+$/, ""),
+					assetBaseUrl: draft.assetBaseUrl.trim().replace(/\/+$/, ""),
+				},
 			},
 		};
 	};
 
 	const savePipelineSettings = () => {
 		if (!manage) return;
-		const patch = buildPipelinePatch();
+		const validated = validatePipelineDraft();
+		if ("error" in validated) {
+			setValidationError(validated.error);
+			setStatusNote("");
+			return;
+		}
+		setValidationError("");
 		void action
-			.run((ctx) => manage.updateSettings(patch, ctx))
+			.run((ctx) => manage.updateSettings(validated.patch, ctx))
 			.then((res) => {
 				if (res.kind === "done") {
 					dirtyRef.current = false;
@@ -195,10 +201,21 @@ export function StudioContent({
 
 	const applyModelsNow = () => {
 		if (!configure) return;
+		let validatedPatch: Partial<PipelineSettings> | undefined;
+		if (dirtyRef.current && manage) {
+			const validated = validatePipelineDraft();
+			if ("error" in validated) {
+				setValidationError(validated.error);
+				setStatusNote("");
+				return;
+			}
+			validatedPatch = validated.patch;
+		}
+		setValidationError("");
 		void action
 			.run(async (ctx) => {
-				if (dirtyRef.current && manage) {
-					const updatedSettings = await manage.updateSettings(buildPipelinePatch(), ctx);
+				if (validatedPatch && manage) {
+					const updatedSettings = await manage.updateSettings(validatedPatch, ctx);
 					dirtyRef.current = false;
 					setDraft(draftFromSettings(updatedSettings));
 				}
@@ -539,6 +556,7 @@ export function StudioContent({
 							<Button disabled={action.pending} hierarchy="primary" onClick={savePipelineSettings}>
 								{t("studioSaveSettings")}
 							</Button>
+							{validationError ? <ErrorLine text={validationError} /> : null}
 						</div>
 					) : null}
 				</div>
@@ -590,7 +608,7 @@ export function StudioContent({
 						<div className={styles.list}>
 							{held.data.audits.rows.slice(0, 10).map((a) => (
 								<Card className={styles.card} key={a.audit}>
-									<div className={styles.cardHeader}>
+									<div className={styles.cardHead}>
 										<strong>{a.gameTitle}</strong>
 										<span className={styles.badge}>
 											{t("studioGrade")} {a.grade} ({a.score}/100 · {a.sizeKb} KB)

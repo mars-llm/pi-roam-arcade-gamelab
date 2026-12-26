@@ -185,7 +185,8 @@ export const CATALOG = {
 		kidAllGamesArrow: "All games →",
 		kidManageArrow: "Manage →",
 		kidShelfEmpty: "No games yet — ask your robot for your first game idea!",
-		kidShowHiddenBtn: (count: number) => `Show ${count} hidden games again`,
+		kidShowHiddenBtn: (count: number) =>
+			count === 1 ? "Show 1 hidden game again" : `Show ${count} hidden games again`,
 		kidLoadMore: "Load more…",
 		kidScrollLeft: "Scroll left",
 		kidScrollRight: "Scroll right",
@@ -428,7 +429,7 @@ export const CATALOG = {
 		insightsOvernightTitle: (child: string) => `Nacht-Auto-Improve (${child})`,
 		insightsArmed: (count: number, hour: string) => `${count} für heute Nacht (${hour}) aktiv`,
 		insightsNoneArmed: (hour: string) => `Kein Spiel für heute Nacht (${hour}) aktiv`,
-		insightsPending: (count: number) => `${count} wartet auf Feedback`,
+		insightsPending: (count: number) => (count === 1 ? "1 wartet auf Feedback" : `${count} warten auf Feedback`),
 		insightsQuota: (used: number, effective: number) => `Heute neu: ${used}/${effective}`,
 		insightsUnlimited: "Heute neu: unbegrenzt",
 		grantBonus: "+1 Spiel heute",
@@ -462,7 +463,8 @@ export const CATALOG = {
 		kidAllGamesArrow: "Alle Spiele →",
 		kidManageArrow: "Verwalten →",
 		kidShelfEmpty: "Noch keine Spiele da — sag oder schreib deinem Roboter deine erste Idee!",
-		kidShowHiddenBtn: (count: number) => `${count} ausgeblendete Spiele wieder anzeigen`,
+		kidShowHiddenBtn: (count: number) =>
+			count === 1 ? "1 ausgeblendetes Spiel wieder anzeigen" : `${count} ausgeblendete Spiele wieder anzeigen`,
 		kidLoadMore: "Mehr laden…",
 		kidScrollLeft: "Nach links scrollen",
 		kidScrollRight: "Nach rechts scrollen",
@@ -739,7 +741,8 @@ export const CATALOG = {
 		kidAllGamesArrow: "Todos los juegos →",
 		kidManageArrow: "Gestionar →",
 		kidShelfEmpty: "Aún no hay juegos — ¡dile o escríbele a tu robot tu primera idea!",
-		kidShowHiddenBtn: (count: number) => `Mostrar de nuevo ${count} juegos ocultos`,
+		kidShowHiddenBtn: (count: number) =>
+			count === 1 ? "Mostrar de nuevo 1 juego oculto" : `Mostrar de nuevo ${count} juegos ocultos`,
 		kidLoadMore: "Cargar más…",
 		kidScrollLeft: "Desplazar a la izquierda",
 		kidScrollRight: "Desplazar a la derecha",
@@ -1145,7 +1148,7 @@ export const CATALOG = {
 		studioNone: "なし",
 		upgradeStatusPending: "確認待ち",
 		upgradeStatusKept: "採用済み",
-		upgradeStatusReverted: "元に戻済み",
+		upgradeStatusReverted: "元に戻した",
 	},
 } as const;
 

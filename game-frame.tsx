@@ -13,6 +13,9 @@ import { useLabMessages } from "./use-lab-messages.ts";
 
 type Player = Owned & Pick<Play, "gameUrl" | "reportErrors">;
 const ERROR_REPORT_THROTTLE_MS = 3000;
+const ERROR_REPORT_MIN_GAP_MS = 1500;
+const MAX_ERROR_REPORTS_PER_LOAD = 10;
+const IFRAME_LOAD_TIMEOUT_MS = 15_000;
 
 export function GameFrame({
 	player,
@@ -36,8 +39,9 @@ export function GameFrame({
 		{ readonly kind: "url"; readonly url: string } | { readonly kind: "failed"; readonly error: string }
 	>();
 	const [retrySeq, setRetrySeq] = useState(0);
+	const [frameLoaded, setFrameLoaded] = useState(false);
 	const frame = useRef<HTMLIFrameElement>(null);
-	const lastErrorReport = useRef<{ sig: string; at: number }>({ sig: "", at: 0 });
+	const lastErrorReport = useRef<{ sig: string; at: number; count: number }>({ sig: "", at: 0, count: 0 });
 	const action = useAction(player);
 	const run = useEffectEvent(action.overlap);
 	const handleBack = useEffectEvent(() => onBack?.());
@@ -47,7 +51,8 @@ export function GameFrame({
 		void revision;
 		void retrySeq;
 		let gone = false;
-		lastErrorReport.current = { sig: "", at: 0 };
+		lastErrorReport.current = { sig: "", at: 0, count: 0 };
+		setFrameLoaded(false);
 		setPage(undefined);
 		void run((ctx) => player.gameUrl({ game }, ctx)).then((answer) => {
 			if (!gone) setPage(answer.kind === "done" ? { kind: "url", url: answer.value.url } : answer);
@@ -56,6 +61,14 @@ export function GameFrame({
 			gone = true;
 		};
 	}, [player, game, revision, retrySeq]);
+
+	useEffect(() => {
+		if (page?.kind !== "url" || frameLoaded) return;
+		const id = window.setTimeout(() => {
+			setPage({ kind: "failed", error: "Game iframe timed out while loading" });
+		}, IFRAME_LOAD_TIMEOUT_MS);
+		return () => window.clearTimeout(id);
+	}, [page, frameLoaded]);
 
 	useEffect(() => {
 		if (page?.kind !== "failed") return;
@@ -79,8 +92,11 @@ export function GameFrame({
 			const lines = errors.map((line) => line.slice(0, 2000));
 			const sig = lines.join("|");
 			const now = Date.now();
-			if (sig === lastErrorReport.current.sig && now - lastErrorReport.current.at < ERROR_REPORT_THROTTLE_MS) return;
-			lastErrorReport.current = { sig, at: now };
+			const state = lastErrorReport.current;
+			if (state.count >= MAX_ERROR_REPORTS_PER_LOAD) return;
+			if (now - state.at < ERROR_REPORT_MIN_GAP_MS) return;
+			if (sig === state.sig && now - state.at < ERROR_REPORT_THROTTLE_MS) return;
+			lastErrorReport.current = { sig, at: now, count: state.count + 1 };
 			void run((ctx) => player.reportErrors({ game, errors: lines }, ctx)).then((reported) => {
 				if (reported.kind === "failed") reportError("arcade.gamelab: game errors", reported.error);
 			});
@@ -129,6 +145,7 @@ export function GameFrame({
 			data-revision={revision ?? ""}
 			key={`${page.url}#${revision ?? ""}-${retrySeq}`}
 			onLoad={() => {
+				setFrameLoaded(true);
 				try {
 					frame.current?.contentWindow?.focus();
 				} catch {

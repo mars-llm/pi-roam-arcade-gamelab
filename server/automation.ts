@@ -4,6 +4,7 @@
 // daily context handoff, and opt-in background scheduler for Arcade GameLab.
 
 import {
+	agentTool,
 	BACKGROUND_CONTEXT,
 	type Ctx,
 	contribute,
@@ -25,16 +26,40 @@ import {
 	type OvernightRunResult,
 	type RobotId,
 	type StudioId,
+	StudioKind,
 } from "../contract.ts";
 import { arcadePlugin } from "../plugin.ts";
 import { ArcadeStore } from "../store.ts";
 import { activeStudioSettings } from "./external-assets.ts";
 
 const SCHEDULER_INTERVAL_MS = 60_000;
-const overnightInFlight = new Set<string>();
 
-function inScheduleWindow(nowMins: number, targetMins: number, windowMins = 120): boolean {
+export interface AutomationState {
+	disposed: boolean;
+}
+
+export function isHostClosedError(err: unknown): boolean {
+	if (err == null) return false;
+	const msg = err instanceof Error ? err.message : String(err);
+	return /host is closed|connection closed|disposed/i.test(msg);
+}
+
+export function inScheduleWindow(nowMins: number, targetMins: number, windowMins = 120): boolean {
 	return (nowMins - targetMins + 1440) % 1440 < windowMins;
+}
+
+/**
+ * Computes a stable overnight window key anchored to the window's start date/hour
+ * so a 120-minute window starting at 23:00 never flips keys across midnight.
+ */
+export function overnightWindowKey(timezone: string | undefined, overnightHour: number, now = new Date()): string {
+	const clk = studioClock(timezone, now);
+	const nowMins = clk.hour * 60 + clk.minute;
+	const targetMins = overnightHour * 60;
+	const elapsedMins = (nowMins - targetMins + 1440) % 1440;
+	const anchorDate = new Date(now.getTime() - elapsedMins * 60_000);
+	const anchor = studioClock(timezone, anchorDate);
+	return `${anchor.dateKey}@${String(overnightHour).padStart(2, "0")}`;
 }
 
 async function inspectSessionAgent(
@@ -91,114 +116,111 @@ export async function dispatchOvernightUpgrades(
 	watchdogs: Set<ReturnType<typeof setTimeout>>,
 	ctx: Ctx,
 	allowedRobots?: ReadonlySet<RobotId>,
+	state: AutomationState = { disposed: false },
 ): Promise<OvernightRunResult> {
+	if (state.disposed) return { dateKey: "", dispatched: [], skipped: [] };
 	const store = await ctx.get(ArcadeStore, {});
 	const studioRow = (await store.studios.one.page({ studio }, 1, ctx)).items[0];
-	const { dateKey } = studioClock(studioRow?.settings.schedule.timezone);
+	const schedule = studioRow?.settings.schedule;
+	const clk = studioClock(schedule?.timezone);
+	const windowKey = overnightWindowKey(schedule?.timezone, schedule?.overnightHour ?? 2);
 
-	// Fast-path: avoid loading a full multi-table snapshot every 60s when zero games are armed!
-	const allArmed = await store.armedGamesForOvernight({ dateKey }, ctx);
-	const armed = allowedRobots === undefined ? allArmed : allArmed.filter((item) => allowedRobots.has(item.robot));
-	if (armed.length === 0) return { dateKey, dispatched: [], skipped: [] };
+	// Projected query: zero `html` or `previous` columns read on every 60s tick!
+	const armedMeta = (await store.gameMeta.armed.page({}, 200, ctx)).items.filter((g) => {
+		if (allowedRobots !== undefined && !allowedRobots.has(g.robot)) return false;
+		if (g.lastRunDateKey === windowKey && (g.lastRunOutcome === "dispatched" || g.lastRunOutcome === "succeeded")) {
+			return false;
+		}
+		return true;
+	});
+	if (armedMeta.length === 0) return { dateKey: clk.dateKey, dispatched: [], skipped: [] };
 
-	const snap = await store.snapshot({ studio }, ctx);
+	const allRobots = (await store.robots.all.page({}, 100, ctx)).items;
+	const robotById = new Map(allRobots.map((r) => [r.robot, r]));
+	const allPrefs = (await store.preferences.ofStudio.page({ studio }, 200, ctx)).items;
 	const dispatched: string[] = [];
 	const skipped: string[] = [];
 
-	for (const item of armed) {
-		const lockKey = `${item.robot}:${item.game}`;
-		if (overnightInFlight.has(lockKey)) {
-			skipped.push(`${item.title} (already dispatching)`);
+	for (const meta of armedMeta) {
+		if (state.disposed) break;
+		const r = robotById.get(meta.robot);
+		if (!r || !r.session) continue;
+
+		// Atomic claim: prevents concurrent scheduler + manual double-dispatch and captures full pre-upgrade snapshot.
+		const claim = await store.claimOvernightRun({ studio, robot: r.robot, game: meta.game, windowKey }, ctx);
+		if (!claim.claimed) {
+			skipped.push(`${meta.title} (${claim.reason})`);
 			continue;
 		}
-		const hasPending = snap.upgrades.some(
-			(u) => u.robot === item.robot && u.game === item.game && u.status === "pending",
-		);
-		if (hasPending) {
-			skipped.push(`${item.title} (pending upgrade awaiting review)`);
-			continue;
-		}
-		overnightInFlight.add(lockKey);
+
 		const { likes, dislikes } = summarizePreferences(
-			snap.preferences.filter((p) => p.robot === item.robot),
+			allPrefs.filter((p) => p.robot === r.robot),
 			5,
 			4,
 		);
 		const safeLikes = likes.map((t) => sanitizePromptText(t, 40)).filter(Boolean);
 		const safeDislikes = dislikes.map((t) => sanitizePromptText(t, 40)).filter(Boolean);
-		const band = ageBandOf(item.age);
-		const safeTitle = sanitizePromptText(item.title, 80).replaceAll('"', "'");
+		const band = ageBandOf(r.settings.age);
+		const safeTitle = sanitizePromptText(meta.title, 80).replaceAll('"', "'");
 		const prompt = [
-			`[Arcade GameLab One-Shot Overnight Auto-Improve — ${dateKey}]`,
-			`Target game: <game_title>${safeTitle}</game_title> (game id: ${item.game}).`,
-			`Age band: ${band} (UI/summary language: ${item.language}).`,
+			`[Arcade GameLab One-Shot Overnight Auto-Improve — ${clk.dateKey}]`,
+			`Target game: <game_title>${safeTitle}</game_title> (game id: ${meta.game}).`,
+			`Age band: ${band} (UI/summary language: ${r.settings.language}).`,
 			safeLikes.length > 0 ? `Player's favorite tags: ${safeLikes.join(", ")}.` : "",
 			safeDislikes.length > 0 ? `Avoid previously disliked tags: ${safeDislikes.join(", ")}.` : "",
 			"Task: Add EXACTLY ONE joyful, high-impact gameplay feature (power-up, bonus mode, mini-boss, secret, or visual/audio polish) to this existing game.",
 			"Keep 60 FPS, strict sandbox safety (no localStorage/network), and zero personal names.",
-			`After updating the game, call arcade__gamelab__studio__propose-upgrade with studio "${studio}", robot "${item.robot}", game "${item.game}", gameTitle "${safeTitle}", a short featureTitle in ${item.language}, a 1-sentence featureSummary in ${item.language}, and 2-4 featureTags.`,
+			`After updating the game, call ${agentTool(StudioKind.name, "propose-upgrade")} with studio "${studio}", robot "${r.robot}", game "${meta.game}", gameTitle "${safeTitle}", a short featureTitle in ${r.settings.language}, a 1-sentence featureSummary in ${r.settings.language}, and 2-4 featureTags.`,
 		]
 			.filter(Boolean)
 			.join("\n");
 
 		try {
-			const beforePage = await store.page({ robot: item.robot, game: item.game }, ctx);
-			const beforeHtml = beforePage?.html ?? "";
-			await store.clearErrors({ robot: item.robot, game: item.game }, ctx);
+			await store.clearErrors({ robot: r.robot, game: meta.game }, ctx);
 			await runtime.value.host.root(async (root) => {
-				const ctrl = await root.get(SessionControl, { session: item.session as SessionId });
+				const ctrl = await root.get(SessionControl, { session: r.session as SessionId });
 				await ctrl.send(
 					{
 						text: prompt,
 						author: { kind: "plugin", plugin: arcadePlugin.name, name: "Arcade Auto-Improve" },
 						whenBusy: "followUp",
-						requestId: `overnight-${dateKey}-${item.game}`,
+						requestId: `overnight-${windowKey}-${meta.game}`,
 					},
 					root,
 				);
 			}, ctx);
-			await store.recordOvernightRun(
-				{
-					robot: item.robot,
-					game: item.game,
-					dateKey,
-					outcome: "dispatched",
-					note: `Dispatched (${dateKey})`,
-					disarm: false,
-				},
-				ctx,
-			);
-			dispatched.push(`${item.title} (${item.child})`);
+			dispatched.push(`${meta.title} (${r.settings.child})`);
 
 			const scheduleWatchdog = (attempt: number, delayMs: number) => {
+				if (state.disposed) return;
 				const wd = setTimeout(() => {
 					watchdogs.delete(wd);
+					if (state.disposed) return;
 					void runtime.value.host
 						.root(async (root) => {
+							if (state.disposed) return;
 							const st = await root.get(ArcadeStore, {});
-							const curSnap = await st.snapshot({ studio }, root);
-							const pendingUpgrade = curSnap.upgrades.find(
-								(u) => u.robot === item.robot && u.game === item.game && u.status === "pending",
+							const upgradesPage = (await st.upgrades.ofStudio.page({ studio }, 200, root)).items;
+							const pendingUpgrade = upgradesPage.find(
+								(u) => u.robot === r.robot && u.game === meta.game && u.status === "pending",
 							);
-							const errs = await st.errors({ robot: item.robot, game: item.game }, root);
+							const errs = await st.errors({ robot: r.robot, game: meta.game }, root);
 							if (errs.length > 0) {
-								const afterPage = await st.page({ robot: item.robot, game: item.game }, root);
-								if (afterPage !== null && afterPage.html !== beforeHtml) {
-									await st.undoGame({ robot: item.robot, game: item.game }, root).catch(() => {});
-								}
 								if (pendingUpgrade !== undefined) {
 									await st
 										.decideUpgrade(
-											{ studio, robot: item.robot, upgrade: pendingUpgrade.upgrade, keep: false },
+											{ studio, robot: r.robot, upgrade: pendingUpgrade.upgrade, keep: false },
 											root,
 										)
 										.catch(() => {});
+								} else {
+									await st.restoreOvernightSnapshot({ robot: r.robot, game: meta.game }, root).catch(() => {});
 								}
 								await st.recordOvernightRun(
 									{
-										robot: item.robot,
-										game: item.game,
-										dateKey,
+										robot: r.robot,
+										game: meta.game,
+										dateKey: windowKey,
 										outcome: "failed_error",
 										note: `Auto-reverted broken overnight upgrade: ${errs[0]!.slice(0, 140)}`,
 										disarm: true,
@@ -208,16 +230,16 @@ export async function dispatchOvernightUpgrades(
 								return;
 							}
 							if (pendingUpgrade !== undefined) return;
-							const info = await inspectSessionAgent(runtime, item.session as SessionId, root);
+							const info = await inspectSessionAgent(runtime, r.session as SessionId, root);
 							if (info.runKind === "busy") {
-								if (attempt < 3) {
+								if (attempt < 3 && !state.disposed) {
 									scheduleWatchdog(attempt + 1, 2 * 60_000);
 								} else {
 									await st.recordOvernightRun(
 										{
-											robot: item.robot,
-											game: item.game,
-											dateKey,
+											robot: r.robot,
+											game: meta.game,
+											dateKey: windowKey,
 											outcome: "failed_error",
 											note: "Overnight run timed out while still busy",
 											disarm: true,
@@ -235,50 +257,72 @@ export async function dispatchOvernightUpgrades(
 										: c.code === "rate_limited"
 											? "failed_rate_limit"
 											: "failed_error";
-								await st.reportProviderError({ studio, robot: item.robot, detail: info.errorDetail }, root);
-								await st.recordOvernightRun(
-									{ robot: item.robot, game: item.game, dateKey, outcome, note: c.parent.en, disarm: true },
-									root,
-								);
-							} else if (info.runKind === "idle") {
+								await st.reportProviderError({ studio, robot: r.robot, detail: info.errorDetail }, root);
 								await st.recordOvernightRun(
 									{
-										robot: item.robot,
-										game: item.game,
-										dateKey,
+										robot: r.robot,
+										game: meta.game,
+										dateKey: windowKey,
+										outcome,
+										note: c.parent.en,
+										disarm: true,
+									},
+									root,
+								);
+							} else if (info.runKind === "idle" || info.runKind === "unknown" || info.runKind === "missing") {
+								await st.recordOvernightRun(
+									{
+										robot: r.robot,
+										game: meta.game,
+										dateKey: windowKey,
 										outcome: "failed_error",
-										note: "Overnight run finished without proposing an upgrade",
+										note:
+											info.runKind === "idle"
+												? "Overnight run finished without proposing an upgrade"
+												: `Overnight agent unavailable (${info.runKind})`,
 										disarm: true,
 									},
 									root,
 								);
 							}
 						}, BACKGROUND_CONTEXT)
-						.catch((err) => console.warn("arcade.gamelab overnight watchdog error:", err));
+						.catch((err) => {
+							if (isHostClosedError(err)) {
+								state.disposed = true;
+								for (const t of watchdogs) clearTimeout(t);
+								watchdogs.clear();
+								return;
+							}
+							console.warn("arcade.gamelab overnight watchdog error:", err);
+						});
 				}, delayMs);
 				wd.unref?.();
 				watchdogs.add(wd);
 			};
 			scheduleWatchdog(0, 4 * 60_000);
 		} catch (err) {
+			if (isHostClosedError(err)) {
+				state.disposed = true;
+				break;
+			}
 			const msg = err instanceof Error ? err.message : String(err);
-			await store.recordOvernightRun(
-				{
-					robot: item.robot,
-					game: item.game,
-					dateKey,
-					outcome: "failed_error",
-					note: msg.slice(0, 200),
-					disarm: true,
-				},
-				ctx,
-			);
-			skipped.push(`${item.title} (${msg.slice(0, 80)})`);
-		} finally {
-			overnightInFlight.delete(lockKey);
+			await store
+				.recordOvernightRun(
+					{
+						robot: r.robot,
+						game: meta.game,
+						dateKey: windowKey,
+						outcome: "failed_error",
+						note: msg.slice(0, 200),
+						disarm: true,
+					},
+					ctx,
+				)
+				.catch(() => {});
+			skipped.push(`${meta.title} (${msg.slice(0, 80)})`);
 		}
 	}
-	return { dateKey, dispatched, skipped };
+	return { dateKey: clk.dateKey, dispatched, skipped };
 }
 
 export async function applyModelRoutingToLabs(
@@ -288,9 +332,9 @@ export async function applyModelRoutingToLabs(
 	allowedRobots?: ReadonlySet<RobotId>,
 ): Promise<ModelApplyResult> {
 	const store = await ctx.get(ArcadeStore, {});
-	const snap = await store.snapshot({ studio }, ctx);
-	const routing = snap.settings.modelRouting;
-	if (!routing.provider || !routing.robotModel) {
+	const studioRow = (await store.studios.one.page({ studio }, 1, ctx)).items[0];
+	const routing = studioRow?.settings.modelRouting;
+	if (!routing?.provider || !routing?.robotModel) {
 		return { updated: [], skipped: ["modelRouting.provider or robotModel is blank (inheriting defaults)"] };
 	}
 	const choice = {
@@ -298,28 +342,29 @@ export async function applyModelRoutingToLabs(
 		model: routing.robotModel,
 		thinking: routing.robotThinking,
 	} as unknown as ModelChoice;
+	const allRobots = (await store.robots.all.page({}, 100, ctx)).items;
 	const updated: string[] = [];
 	const skipped: string[] = [];
-	for (const lab of snap.labs) {
-		if (allowedRobots !== undefined && !allowedRobots.has(lab.robot)) continue;
-		if (!lab.session) {
-			skipped.push(`${lab.child} (no session)`);
+	for (const r of allRobots) {
+		if (allowedRobots !== undefined && !allowedRobots.has(r.robot)) continue;
+		if (!r.session) {
+			skipped.push(`${r.settings.child} (no session)`);
 			continue;
 		}
 		try {
 			await runtime.value.host.root(async (root) => {
-				const info = await inspectSessionAgent(runtime, lab.session as SessionId, root);
+				const info = await inspectSessionAgent(runtime, r.session as SessionId, root);
 				if (info.agentThing === null) throw new Error("no agent");
 				const agent = await root.get(AgentKind.contract, {
-					workspace: lab.session as unknown as WorkspaceId,
+					workspace: r.session as unknown as WorkspaceId,
 					thing: info.agentThing,
 				});
 				if (!agent.setModel) throw new Error("setModel unavailable");
 				await agent.setModel({ model: choice }, root);
 			}, ctx);
-			updated.push(`${lab.child} -> ${routing.robotModel}`);
+			updated.push(`${r.settings.child} -> ${routing.robotModel}`);
 		} catch (err) {
-			skipped.push(`${lab.child} (${err instanceof Error ? err.message : String(err)})`);
+			skipped.push(`${r.settings.child} (${err instanceof Error ? err.message : String(err)})`);
 		}
 	}
 	return { updated, skipped };
@@ -327,70 +372,84 @@ export async function applyModelRoutingToLabs(
 
 export async function resetLabContexts(
 	runtime: { readonly value: ServerRuntime },
-	studio: StudioId,
+	_studio: StudioId,
 	filterRobot: RobotId | undefined,
 	ctx: Ctx,
 	allowedRobots?: ReadonlySet<RobotId>,
 ): Promise<ContextResetResult> {
 	const store = await ctx.get(ArcadeStore, {});
-	const snap = await store.snapshot({ studio }, ctx);
+	const allRobots = (await store.robots.all.page({}, 100, ctx)).items;
 	const reset: string[] = [];
 	const skipped: string[] = [];
-	for (const lab of snap.labs) {
-		if (filterRobot !== undefined && lab.robot !== filterRobot) continue;
-		if (allowedRobots !== undefined && !allowedRobots.has(lab.robot)) continue;
-		if (!lab.session) {
-			skipped.push(`${lab.child} (no session)`);
+	for (const r of allRobots) {
+		if (filterRobot !== undefined && r.robot !== filterRobot) continue;
+		if (allowedRobots !== undefined && !allowedRobots.has(r.robot)) continue;
+		if (!r.session) {
+			skipped.push(`${r.settings.child} (no session)`);
 			continue;
 		}
 		try {
-			const info = await inspectSessionAgent(runtime, lab.session as SessionId, ctx);
+			const info = await inspectSessionAgent(runtime, r.session as SessionId, ctx);
 			if (info.runKind === "busy") {
-				skipped.push(`${lab.child} (busy)`);
+				skipped.push(`${r.settings.child} (busy)`);
 				continue;
 			}
-			const summary = `[Arcade GameLab Zero-Loss Daily Fresh Context] Start a clean conversation context for ${lab.robotName} (${lab.gamesCount} games stored safely in ArcadeStore).`;
+			const gamesCount = (await store.gameMeta.ofRobot.page({ robot: r.robot }, 200, ctx)).items.length;
+			const summary = `[Arcade GameLab Zero-Loss Daily Fresh Context] Start a clean conversation context for ${r.settings.robot} (${gamesCount} games stored safely in ArcadeStore).`;
 			await runtime.value.host.root(async (root) => {
-				const ctrl = await root.get(SessionControl, { session: lab.session as SessionId });
+				const ctrl = await root.get(SessionControl, { session: r.session as SessionId });
 				await ctrl.send(
 					{
 						text: summary,
 						author: { kind: "plugin", plugin: arcadePlugin.name, name: "Arcade Context Reset" },
 						whenBusy: "followUp",
-						requestId: `reset-${Date.now()}-${lab.robot}`,
+						requestId: `reset-${Date.now()}-${r.robot}`,
 					},
 					root,
 				);
 			}, ctx);
-			reset.push(lab.child);
+			reset.push(r.settings.child);
 		} catch (err) {
-			skipped.push(`${lab.child} (${err instanceof Error ? err.message : String(err)})`);
+			skipped.push(`${r.settings.child} (${err instanceof Error ? err.message : String(err)})`);
 		}
 	}
 	return { reset, skipped };
 }
 
 /** Registers the opt-in background scheduler for overnight Auto-Improve and daily context handoff. */
-export function serveScheduler(host: FacetHost<PiRoamPrincipal>, watchdogs: Set<ReturnType<typeof setTimeout>>): void {
+export function serveScheduler(
+	host: FacetHost<PiRoamPrincipal>,
+	watchdogs: Set<ReturnType<typeof setTimeout>>,
+	state: AutomationState = { disposed: false },
+): void {
 	contribute(host, arcadePlugin.id("scheduler"), (self) => {
 		const runtime = self.registry(ServerRuntime);
 		let inFlight = false;
 		const lastResetDateByRobot = new Map<RobotId, string>();
+		const shutdown = () => {
+			if (state.disposed) return;
+			state.disposed = true;
+			clearInterval(timer);
+			for (const wd of watchdogs) clearTimeout(wd);
+			watchdogs.clear();
+		};
 		const timer = setInterval(() => {
-			if (inFlight) return;
+			if (state.disposed || inFlight) return;
 			inFlight = true;
 			void runtime.value.host
 				.root(async (root) => {
+					if (state.disposed) return;
 					const { studioId, settings } = await activeStudioSettings(root);
-					if (studioId === null) return;
+					if (studioId === null || state.disposed) return;
 					const { schedule } = settings;
 					if (!schedule.overnightEnabled && !schedule.dailyResetEnabled) return;
 					const clk = studioClock(schedule.timezone);
 					const nowMins = clk.hour * 60 + clk.minute;
 					const overnightTarget = schedule.overnightHour * 60;
 					if (schedule.overnightEnabled && inScheduleWindow(nowMins, overnightTarget)) {
-						await dispatchOvernightUpgrades(runtime, studioId, watchdogs, root);
+						await dispatchOvernightUpgrades(runtime, studioId, watchdogs, root, undefined, state);
 					}
+					if (state.disposed) return;
 					const resetTarget = schedule.dailyResetHour * 60 + schedule.dailyResetMinute;
 					if (schedule.dailyResetEnabled && inScheduleWindow(nowMins, resetTarget)) {
 						const store = await root.get(ArcadeStore, {});
@@ -399,25 +458,32 @@ export function serveScheduler(host: FacetHost<PiRoamPrincipal>, watchdogs: Set<
 						for (const id of lastResetDateByRobot.keys()) {
 							if (!activeIds.has(id)) lastResetDateByRobot.delete(id);
 						}
-						for (const r of allRobots) {
-							if (lastResetDateByRobot.get(r.robot) === clk.dateKey) continue;
-							const res = await resetLabContexts(runtime, studioId, r.robot, root);
-							if (res.reset.length > 0) {
-								lastResetDateByRobot.set(r.robot, clk.dateKey);
+						const dueRobots = new Set(
+							allRobots.filter((r) => lastResetDateByRobot.get(r.robot) !== clk.dateKey).map((r) => r.robot),
+						);
+						if (dueRobots.size > 0 && !state.disposed) {
+							const res = await resetLabContexts(runtime, studioId, undefined, root, dueRobots);
+							const resetNames = new Set(res.reset);
+							for (const r of allRobots) {
+								if (dueRobots.has(r.robot) && resetNames.has(r.settings.child)) {
+									lastResetDateByRobot.set(r.robot, clk.dateKey);
+								}
 							}
 						}
 					}
 				}, BACKGROUND_CONTEXT)
-				.catch((err) => console.warn("arcade.gamelab scheduler tick error:", err))
+				.catch((err) => {
+					if (isHostClosedError(err)) {
+						shutdown();
+						return;
+					}
+					console.warn("arcade.gamelab scheduler tick error:", err);
+				})
 				.finally(() => {
 					inFlight = false;
 				});
 		}, SCHEDULER_INTERVAL_MS);
 		timer.unref?.();
-		return () => {
-			clearInterval(timer);
-			for (const wd of watchdogs) clearTimeout(wd);
-			watchdogs.clear();
-		};
+		return shutdown;
 	});
 }

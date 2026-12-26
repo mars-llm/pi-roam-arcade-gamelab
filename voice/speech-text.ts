@@ -73,13 +73,13 @@ export function normalizeForTts(
 	const robot = (options?.robotName ?? "").trim();
 	const spoken = (options?.spokenRobotName ?? "").trim();
 	if (robot && spoken && robot.toLowerCase() !== spoken.toLowerCase()) {
-		out = out.replace(buildUnicodeWordRegex(robot), spoken);
+		out = out.replace(buildUnicodeWordRegex(robot), () => spoken);
 	}
 	for (const rule of options?.dictionary ?? []) {
 		if (!lang.startsWith(rule.locale.toLowerCase())) continue;
 		const pat = rule.pattern.trim();
 		if (!pat) continue;
-		out = out.replace(buildUnicodeWordRegex(pat), rule.replacement);
+		out = out.replace(buildUnicodeWordRegex(pat), () => rule.replacement);
 	}
 	if (lang.startsWith("de")) {
 		for (const [pattern, replacement] of DE_GAMING_GLOSSARY) {

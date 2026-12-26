@@ -64,12 +64,14 @@ function Lab({ focus, ...at }: LabAt & { readonly focus: Target | null }) {
 			? things.rows.map((row) => idOf(RobotKind, row)).find((id) => id !== undefined)
 			: undefined;
 	if (things.kind === "failed" || things.kind === "unavailable") return <BootStatus failed />;
+	if (things.kind === "ready" && robot === undefined) return <BootStatus failed />;
 	if (robot === undefined) return <BootStatus failed={false} />;
 	return <Robot at={at} focus={focus} key={robot} robot={robot} />;
 }
 
 function BootStatus({ failed }: { readonly failed: boolean }) {
 	const { t } = useMessages(messages);
+	const links = useLinks();
 	useChrome(failed);
 	return (
 		<div className={kidStyles.bootScreen} role={failed ? "alert" : "status"}>
@@ -78,9 +80,22 @@ function BootStatus({ failed }: { readonly failed: boolean }) {
 			</span>
 			<strong>{failed ? t("kidBootFailed") : t("kidBootLoading")}</strong>
 			{failed ? (
-				<button className={kidStyles.gameStatusBtnPrimary} onClick={() => window.location.reload()} type="button">
-					🔄 {t("kidTryAgain")}
-				</button>
+				<div className={kidStyles.gameStatusActions}>
+					<button
+						className={kidStyles.gameStatusBtnPrimary}
+						onClick={() => window.location.reload()}
+						type="button"
+					>
+						🔄 {t("kidTryAgain")}
+					</button>
+					<button
+						className={kidStyles.gameStatusBtn}
+						onClick={() => links.replace({ kind: "workspace", workspace: PI_WORKSPACE })}
+						type="button"
+					>
+						← {t("studioBackToLabs")}
+					</button>
+				</div>
 			) : null}
 		</div>
 	);
@@ -94,8 +109,10 @@ function Robot({ at, robot, focus }: { readonly at: LabAt; readonly robot: Robot
 	const configure = held?.can.configure;
 	const asChild = route.value.kind === "child";
 	const parent = configure !== undefined && !asChild;
-	useChrome(parent);
-	if (hold.kind === "failed" || hold.kind === "unavailable") return <BootStatus failed />;
+	const terminalFailure =
+		hold.kind === "failed" || hold.kind === "unavailable" || (hold.kind === "ready" && play === undefined);
+	useChrome(parent || terminalFailure);
+	if (terminalFailure) return <BootStatus failed />;
 	if (held === undefined || play === undefined) return <BootStatus failed={false} />;
 	const session = held.data.session ?? null;
 	if (!parent) {

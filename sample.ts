@@ -53,15 +53,16 @@ function audioResponse(bytes: Uint8Array, mime: string, cacheControl = "private,
 }
 
 export function serveSamples(host: Parameters<typeof contribute>[0]): void {
-	const cache = new Map<string, { readonly bytes: Uint8Array; readonly mime: string }>();
+	const previewCache = new Map<string, { readonly bytes: Uint8Array; readonly mime: string }>();
+	const phraseCache = new Map<string, { readonly bytes: Uint8Array; readonly mime: string }>();
 	contribute(host, arcadePlugin.id("sample"), (self) => {
 		self.contribute(Http, {
 			routes: {
 				[`GET ${SAMPLE_PATH}/:workspace/:kind/:thing`]: {
-					handler: (request, ctx) => sample(request, ctx, cache),
+					handler: (request, ctx) => sample(request, ctx, previewCache),
 				},
 				[`GET ${SAMPLE_PATH}/phrase/:workspace/:thing/:phraseId`]: {
-					handler: (request, ctx) => instantPhrase(request, ctx, cache),
+					handler: (request, ctx) => instantPhrase(request, ctx, phraseCache),
 				},
 			},
 		});
@@ -128,11 +129,17 @@ async function instantPhrase(
 	if (speech === undefined) return { kind: "error", status: 503 };
 
 	// Read voice settings directly from LabSettings (ignores untrusted query overrides to prevent cache-busting DoS!).
-	const store = await ctx.get(ArcadeStore, {});
-	const rRow = (await store.robots.one.page({ robot: thing as RobotId }, 1, ctx)).items[0];
-	const { settings: studioSettings } = await activeStudioSettings(ctx);
+	let rRow: { readonly settings: import("./contract.ts").LabSettings } | undefined;
+	let studioSettings: import("./contract.ts").PipelineSettings;
+	try {
+		const store = await ctx.get(ArcadeStore, {});
+		rRow = (await store.robots.one.page({ robot: thing as RobotId }, 1, ctx)).items[0];
+		studioSettings = (await activeStudioSettings(ctx)).settings;
+	} catch {
+		return { kind: "error", status: 503 };
+	}
 	const v = rRow?.settings.voice;
-	const language = rRow?.settings.language ?? phrase.language;
+	const language = phrase.language;
 	const spokenText = normalizeForTts(phrase.text, {
 		language,
 		robotName: rRow?.settings.robot,

@@ -29,9 +29,10 @@ const extraEnv = (process.env.ARCADE_PRIVACY_EXTRA ?? "")
 	.split(",")
 	.map((s) => s.trim())
 	.filter((s) => s.length >= 3);
-for (const term of extraEnv) {
+for (let idx = 0; idx < extraEnv.length; idx++) {
+	const term = extraEnv[idx];
 	const esc = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	FORBIDDEN.push({ name: `extra:${term}`, re: new RegExp(esc, "i") });
+	FORBIDDEN.push({ name: `extra-blocklist-#${idx + 1}`, re: new RegExp(esc, "i") });
 }
 
 const findings = [];
@@ -58,7 +59,7 @@ function walk(dir) {
 			const line = lines[i];
 			for (const rule of FORBIDDEN) {
 				if (rule.re.test(line)) {
-					findings.push(`${rel}:${i + 1}: [${rule.name}] ${line.trim().slice(0, 120)}`);
+					findings.push(`${rel}:${i + 1}: [${rule.name}]`);
 				}
 			}
 		}

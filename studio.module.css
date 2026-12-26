@@ -65,6 +65,18 @@
 	flex-wrap: wrap;
 }
 
+.badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 8px;
+	border-radius: 999px;
+	background: var(--semantic-color-background-fill-secondary);
+	border: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	font-weight: 600;
+	color: var(--semantic-color-text-primary);
+}
+
 .actionsRow {
 	display: flex;
 	flex-wrap: wrap;

@@ -175,7 +175,7 @@ export async function searchExternalAssets(
 		if (args.limit) params.set("limit", String(args.limit));
 		const data = await fetchBoundedJson<{ count?: number; items?: AssetItem[] }>(
 			`${api}/search?${params}`,
-			{ redirect: "error", signal: AbortSignal.timeout(5000) },
+			{ redirect: "error", signal: AbortSignal.timeout(5000), allowQuery: true },
 			MAX_CATALOG_JSON_BYTES,
 		);
 		if (!data) return { count: 0, items: [] };
@@ -211,7 +211,7 @@ export async function listExternalAssetPacks(
 		if (args.query) params.set("q", args.query);
 		const data = await fetchBoundedJson<{ packs?: AssetPack[] }>(
 			`${api}/packs?${params}`,
-			{ redirect: "error", signal: AbortSignal.timeout(5000) },
+			{ redirect: "error", signal: AbortSignal.timeout(5000), allowQuery: true },
 			MAX_CATALOG_JSON_BYTES,
 		);
 		return { packs: Array.isArray(data?.packs) ? data.packs : [] };

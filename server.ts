@@ -14,12 +14,13 @@ import { serveVoice } from "./voice.ts";
 
 export default defineFacet((host) => {
 	const watchdogs = new Set<ReturnType<typeof setTimeout>>();
+	const automationState = { disposed: false };
 
 	serveStore(host);
 	serveLabThings(host);
-	serveStudioThing(host, watchdogs);
+	serveStudioThing(host, watchdogs, automationState);
 	serveHttpRoutes(host);
-	serveScheduler(host, watchdogs);
+	serveScheduler(host, watchdogs, automationState);
 	serveVoice(host);
 	serveSamples(host);
 });

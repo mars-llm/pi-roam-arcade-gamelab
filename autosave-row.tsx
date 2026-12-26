@@ -60,7 +60,7 @@ export function AutosaveRow({
 		if (save === undefined || (secret && next === "")) return;
 		const out = saving.current;
 		if (next === (out?.text ?? stored.current)) {
-			if (!secret && out === undefined) setText(next);
+			if (!secret && out === undefined && !editing.current) setText(next);
 			return;
 		}
 		const why = check?.(next);
@@ -76,7 +76,7 @@ export function AutosaveRow({
 			}
 			setSaved(true);
 			if (secret) setText("");
-			else if (normalize(latest.current) === next) setText(next);
+			else if (!editing.current && normalize(latest.current) === next) setText(next);
 		}).then(() => {
 			if (saving.current === mine) saving.current = undefined;
 		});

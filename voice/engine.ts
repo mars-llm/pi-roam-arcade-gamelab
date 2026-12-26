@@ -124,6 +124,10 @@ const RESUME_WAIT_MS = 1500;
 /** How long the last transcript and a passing error stay visible. */
 const HEARD_MS = 5000;
 const ERROR_MS = 8000;
+/** Close codes that indicate permanent auth/policy rejection (do not retry infinitely). */
+const PERMANENT_CLOSE_CODES = new Set([1008, 4401, 4403]);
+/** Max queued bytes on client WebSocket before dropping outgoing mic audio frames. */
+const MAX_CLIENT_BUFFERED_BYTES = 64 * 1024;
 /** The bridge's close code when the lab's speech service has no token (`voice.ts`), and how often it is asked again. */
 const UNSET_CODE = 1013;
 const UNSET_RETRY_MS = 10_000;
@@ -179,6 +183,7 @@ export class VoiceEngine {
 	#followUpReopenTimer: ReturnType<typeof setTimeout> | undefined;
 	#followUpIdleTimer: ReturnType<typeof setTimeout> | undefined;
 	#speechOutputEnabled = true;
+	#textOnly = false;
 	#playing = false;
 	#running = false;
 	#starting: Promise<void> | undefined;
@@ -426,7 +431,11 @@ export class VoiceEngine {
 			.then(() => {
 				if (!this.#speechOutputEnabled) return;
 				playVoiceChime(context, "surprise");
-				void this.#playInstantReaction("surprise");
+				const seq = this.#fillerSeq;
+				window.setTimeout(() => {
+					if (seq !== this.#fillerSeq || !this.#speechOutputEnabled) return;
+					void this.#playInstantReaction("surprise");
+				}, 220);
 			});
 	}
 
@@ -565,11 +574,12 @@ export class VoiceEngine {
 	/**
 	 * Starts in text-only observation mode (zero WebSocket, zero mic, zero voice errors) when no speech server is configured:
 	 * streams clean replies into `lastReplyText` and drives thinking/working robot face states live.
+	 * Does NOT overwrite `#speechOutputEnabled` so flipping `speechReady` false -> true preserves spoken output.
 	 */
 	startTextOnly(): void {
 		if (this.#running) return;
 		this.#running = true;
-		this.#speechOutputEnabled = false;
+		this.#textOnly = true;
 		this.error = undefined;
 		this.audioBlocked = false;
 		this.#muted = true;
@@ -586,8 +596,13 @@ export class VoiceEngine {
 	 * the robot speaks replies to "Surprise Me!" or typed messages out loud by default while the mic stays off.
 	 */
 	startSpeakerOnly(): void {
+		this.#textOnly = false;
 		if (this.#running) {
-			if (this.#socket === undefined) this.#connect();
+			if (this.#socket === undefined) {
+				this.rebind();
+				this.#connect();
+			}
+			this.#update();
 			return;
 		}
 		this.#running = true;
@@ -606,7 +621,7 @@ export class VoiceEngine {
 
 	/**
 	 * Mutes or unmutes the microphone (voice mode stays on). Muting tells the room to drop what it heard of an
-	 * unfinished utterance.
+	 * unfinished utterance, while delivering any already-finalized utterance held for continuation.
 	 */
 	setMuted(muted: boolean): void {
 		clearTimeout(this.#followUpReopenTimer);
@@ -618,8 +633,9 @@ export class VoiceEngine {
 			this.#inFollowUpWindow = false;
 			this.#send({ type: "reset" });
 			this.#bargeInDetector.resetStreaming();
-			this.#forgetUtterances();
+			const held = this.#interruption.reset();
 			this.#userSpeaking = false;
+			if (held.text) this.#deliver(held.text, held.stopped);
 		}
 		this.#update();
 	}
@@ -720,7 +736,8 @@ export class VoiceEngine {
 			return;
 		}
 		if (!this.#running) return;
-		if (!upgrading) {
+		this.#textOnly = false;
+		if (!upgrading || this.#socket === undefined) {
 			this.rebind();
 			this.#connect();
 		} else {
@@ -799,6 +816,7 @@ export class VoiceEngine {
 		clearTimeout(this.#followUpIdleTimer);
 		this.#fillerSeq++;
 		this.#connectSeq++;
+		this.#textOnly = false;
 		this.#lastSpokenEndedWithQuestion = false;
 		this.#inFollowUpWindow = false;
 		this.#sentences.clear();
@@ -969,10 +987,22 @@ export class VoiceEngine {
 			// The bridge refusing for want of a speech service (1013, `voice.ts`) says so, and is asked again less often:
 			// it lasts until someone sets the token.
 			const unset = event.code === UNSET_CODE;
+			const permanent = PERMANENT_CLOSE_CODES.has(event.code);
 			const code = event.code && event.code !== 1000 && event.code !== 1005 ? ` (${event.code})` : "";
 			const why = event.reason === "" ? "" : `: ${event.reason}`;
 			if (this.#speechOutputEnabled || !this.#muted) {
-				this.#report(unset ? event.reason : `Speech service disconnected${code}${why}; reconnecting`, true);
+				this.#report(
+					unset
+						? event.reason
+						: permanent
+							? `Speech service rejected connection${code}${why}`
+							: `Speech service disconnected${code}${why}; reconnecting`,
+					true,
+				);
+			}
+			if (permanent) {
+				this.#update();
+				return;
 			}
 			const delay = unset ? UNSET_RETRY_MS : this.#reconnectDelayMs;
 			if (!unset) this.#reconnectDelayMs = Math.min(15_000, this.#reconnectDelayMs * 2);
@@ -1153,8 +1183,11 @@ export class VoiceEngine {
 		if (
 			this.#bargeInDetector.isStreaming() ||
 			(Date.now() >= this.#ignoreMicUntil && this.#bargeInDetector.shouldStreamMicNormally(phase))
-		)
-			socket.send(pcm as Int16Array<ArrayBuffer>);
+		) {
+			if (socket.bufferedAmount <= MAX_CLIENT_BUFFERED_BYTES) {
+				socket.send(pcm as Int16Array<ArrayBuffer>);
+			}
+		}
 	}
 
 	/**
@@ -1165,8 +1198,10 @@ export class VoiceEngine {
 		this.#interruption.trigger();
 		this.#ignoreMicUntil = 0;
 		// The room takes microphone frames of at most 16000 bytes: the second of preroll goes in parts.
-		for (let at = 0; at < preroll.length; at += MAX_MIC_SAMPLES)
+		for (let at = 0; at < preroll.length; at += MAX_MIC_SAMPLES) {
+			if (socket.bufferedAmount > MAX_CLIENT_BUFFERED_BYTES) break;
 			socket.send(preroll.slice(at, Math.min(preroll.length, at + MAX_MIC_SAMPLES)));
+		}
 		this.#log("barge-in candidate: forwarded mic preroll");
 		this.#update();
 	}
@@ -1532,7 +1567,8 @@ export class VoiceEngine {
 
 	#update(): void {
 		if (!this.#running) return;
-		const quietTypingOnly = !this.#speechOutputEnabled && this.#muted;
+		const quietTypingOnly =
+			this.#textOnly || (!this.#speechOutputEnabled && this.#muted && this.#socket === undefined);
 		const phase: VoicePhase =
 			!quietTypingOnly && this.#socket?.readyState !== WebSocket.OPEN
 				? "connecting"

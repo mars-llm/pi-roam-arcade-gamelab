@@ -107,7 +107,7 @@ export function friendlyKidError(raw: string | undefined, t: TranslateFn): strin
 	if (!raw) return undefined;
 	if (/daily.*limit/i.test(raw)) return t("kidErrDailyLimit");
 	if (/audio is blocked/i.test(raw)) return t("kidErrGeneric");
-	if (/notallowed|permission|microphone/i.test(raw)) return t("kidErrMic");
+	if (/notallowederror|microphone|audioinput|getusermedia/i.test(raw)) return t("kidErrMic");
 	if (/offline|network|disconnect|unavailable|fetch|timeout/i.test(raw)) return t("kidErrOffline");
 	return t("kidErrGeneric");
 }
@@ -158,8 +158,9 @@ export function useStudioKidState({
 	const [justTriggered, setJustTriggered] = useState(false);
 	const [twist, setTwist] = useState("");
 	const [twistOpen, setTwistOpen] = useState(false);
-	const [localError, setLocalError] = useState<string>();
 	const [clockTick, setClockTick] = useState(0);
+	const studioTz = studio?.data.settings.schedule.timezone;
+	const currentDateKeyRef = useRef(studioClock(studioTz).dateKey);
 	const prevLatestGameAt = useRef(latestGameAt);
 	const reportedDetailRef = useRef("");
 	const surpriseLockRef = useRef(false);
@@ -169,23 +170,26 @@ export function useStudioKidState({
 
 	useEffect(() => {
 		mountedRef.current = true;
+		currentDateKeyRef.current = studioClock(studioTz).dateKey;
+		const checkRollover = () => {
+			const nextKey = studioClock(studioTz).dateKey;
+			if (nextKey !== currentDateKeyRef.current) {
+				currentDateKeyRef.current = nextKey;
+				setClockTick((n) => n + 1);
+			}
+		};
 		const onVis = () => {
 			if (document.visibilityState === "visible") setClockTick((n) => n + 1);
 		};
 		document.addEventListener("visibilitychange", onVis);
-		// Tick once right after local midnight so an overnight-open tablet refreshes its daily quota without reload.
-		const now = new Date();
-		const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5);
-		const midnightTimer = window.setTimeout(
-			() => setClockTick((n) => n + 1),
-			Math.max(1000, nextMidnight.getTime() - now.getTime()),
-		);
+		// Re-arming 60 s studio-timezone date check so tablets left open for days always roll over daily quotas cleanly.
+		const rolloverTimer = window.setInterval(checkRollover, 60_000);
 		return () => {
 			mountedRef.current = false;
 			document.removeEventListener("visibilitychange", onVis);
-			window.clearTimeout(midnightTimer);
+			window.clearInterval(rolloverTimer);
 		};
-	}, []);
+	}, [studioTz]);
 
 	void clockTick;
 	const activeSurprise = studio?.data.surprises.rows.find(
@@ -280,7 +284,6 @@ export function useStudioKidState({
 			return;
 		}
 		surpriseLockRef.current = true;
-		setLocalError(undefined);
 		onSurpriseClick?.();
 		setJustTriggered(true);
 		try {
@@ -322,7 +325,6 @@ export function useStudioKidState({
 
 	const onDecideUpgrade = async (upgrade: (typeof pendingUpgrades)[number], keep: boolean) => {
 		if (participate === undefined) return;
-		setLocalError(undefined);
 		// Server `decideUpgrade(..., keep: false)` atomically restores the pre-upgrade game snapshot (works offline/0 credits).
 		const res = await studioAction.run((ctx) =>
 			participate.decideUpgrade({ robot, upgrade: upgrade.upgrade, keep }, ctx),
@@ -356,7 +358,7 @@ export function useStudioKidState({
 		onDecideUpgrade,
 		sendToRobot,
 		actionPending: studioAction.pending || convAction.pending,
-		actionError: localError ?? friendlyKidError(studioAction.error ?? convAction.error, t),
+		actionError: friendlyKidError(studioAction.error ?? convAction.error, t),
 	};
 }
 

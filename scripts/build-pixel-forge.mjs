@@ -9,9 +9,23 @@ import path from "node:path";
 const ROOT = path.resolve(import.meta.dirname, "..");
 const PF_DIR = path.join(ROOT, "pixel-forge");
 
-const wasmB64 = fs.readFileSync(path.join(PF_DIR, "gamelab_pixel_forge.wasm")).toString("base64");
-const atB64 = fs.readFileSync(path.join(PF_DIR, "autotile_q4.bin")).toString("base64");
-const anB64 = fs.readFileSync(path.join(PF_DIR, "animator_q4.bin")).toString("base64");
+const wasmBuf = fs.readFileSync(path.join(PF_DIR, "gamelab_pixel_forge.wasm"));
+const atBuf = fs.readFileSync(path.join(PF_DIR, "autotile_q4.bin"));
+const anBuf = fs.readFileSync(path.join(PF_DIR, "animator_q4.bin"));
+
+if (wasmBuf.length < 8 || wasmBuf[0] !== 0x00 || wasmBuf[1] !== 0x61 || wasmBuf[2] !== 0x73 || wasmBuf[3] !== 0x6d) {
+	throw new Error("Invalid WASM binary header in pixel-forge/gamelab_pixel_forge.wasm");
+}
+if (atBuf.subarray(0, 4).toString("ascii") !== "AT40" || atBuf.length > 53248) {
+	throw new Error(`Invalid AT40 weights (${atBuf.length} bytes, max 53248)`);
+}
+if (anBuf.subarray(0, 4).toString("ascii") !== "AN40" || anBuf.length > 65536) {
+	throw new Error(`Invalid AN40 weights (${anBuf.length} bytes, max 65536)`);
+}
+
+const wasmB64 = wasmBuf.toString("base64");
+const atB64 = atBuf.toString("base64");
+const anB64 = anBuf.toString("base64");
 
 const out = `// SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>

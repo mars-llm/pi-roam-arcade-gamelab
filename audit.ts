@@ -280,19 +280,29 @@ export function isBlockedIpAddress(rawIp: string): boolean {
 		) {
 			return true;
 		}
-		// IPv4-mapped (`::ffff:0:0/96`), IPv4-translated (`::ffff:0:0:0/96`), or NAT64 (`64:ff9b::/96`)
+		// IPv4-mapped (`::ffff:0:0/96`), IPv4-translated (`::ffff:0:0:0/96`), IPv4-compatible (`::/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`)
 		const isMapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff;
 		const isTranslated = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0;
+		const isCompat =
+			g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && (g[6]! !== 0 || g[7]! > 1);
 		const isNat64 = g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
-		if (isMapped || isTranslated || isNat64) {
+		const isNat64Local = g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001;
+		if (isMapped || isTranslated || isCompat || isNat64 || isNat64Local) {
 			return isBlockedIpv4((g[6]! >> 8) & 0xff, g[6]! & 0xff, (g[7]! >> 8) & 0xff, g[7]! & 0xff);
+		}
+		// 6to4 (`2002::/16`) embeds IPv4 in groups 1 and 2
+		if (g[0] === 0x2002) {
+			return isBlockedIpv4((g[1]! >> 8) & 0xff, g[1]! & 0xff, (g[2]! >> 8) & 0xff, g[2]! & 0xff);
 		}
 	}
 	return false;
 }
 
 /** Validates an outbound HTTP(S) service URL (speech service / external asset API), blocking SSRF targets. */
-export function validateOutboundServiceUrl(raw: string): string | null {
+export function validateOutboundServiceUrl(
+	raw: string,
+	options: { readonly allowQuery?: boolean } = {},
+): string | null {
 	const trimmed = raw.trim().replace(/\/+$/, "");
 	if (trimmed === "") return "";
 	if (hasControlChar(trimmed)) return null;
@@ -304,7 +314,7 @@ export function validateOutboundServiceUrl(raw: string): string | null {
 	}
 	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
 	if (parsed.username !== "" || parsed.password !== "") return null;
-	if (parsed.search !== "" || parsed.hash !== "") return null;
+	if ((!options.allowQuery && parsed.search !== "") || parsed.hash !== "") return null;
 	const host = parsed.hostname
 		.toLowerCase()
 		.replace(/^\[|\]$/g, "")
@@ -312,7 +322,7 @@ export function validateOutboundServiceUrl(raw: string): string | null {
 	if (host === "" || isBlockedIpAddress(host) || host === "metadata.google.internal" || host === "metadata.goog") {
 		return null;
 	}
-	return parsed.href.replace(/\/+$/, "");
+	return parsed.search ? parsed.href : parsed.href.replace(/\/+$/, "");
 }
 
 /** Validates a browser-facing asset base URL (empty, safe origin-relative path, or valid http(s) URL without CSP breakers). */
@@ -381,7 +391,7 @@ export const SANDBOX_TRAPS: readonly {
 		msg: "Attempts outbound network calls (fetch/XMLHttpRequest/WebSocket are blocked by connect-src 'none').",
 	},
 	{
-		re: /<meta\b[^>]*>/gi,
+		re: /<meta\b[^>]{0,2048}>/gi,
 		msg: "Uses <meta http-equiv='refresh'> (disallowed in sandboxed game pages).",
 		check: (tag: string) => /\bhttp-equiv\s*=\s*["']?refresh\b/i.test(tag),
 	},
@@ -391,19 +401,47 @@ export const SANDBOX_TRAPS: readonly {
 	},
 ];
 
+/** Linear O(N) `<meta ...>` scanner immune to quadratic regex backtracking on unclosed `<meta ` sequences. */
+function forEachMetaTag(html: string, cb: (tag: string, start: number, end: number) => boolean | undefined): void {
+	const lower = html.toLowerCase();
+	let pos = 0;
+	while (pos < lower.length) {
+		const idx = lower.indexOf("<meta", pos);
+		if (idx < 0) break;
+		const after = lower.charCodeAt(idx + 5);
+		const boundary = Number.isNaN(after) || after <= 32 || after === 47 || after === 62;
+		if (!boundary) {
+			pos = idx + 5;
+			continue;
+		}
+		const gt = html.indexOf(">", idx + 5);
+		if (gt < 0) break;
+		if (cb(html.slice(idx, gt + 1), idx, gt + 1) === true) return;
+		pos = gt + 1;
+	}
+}
+
 /** Evaluates a `SANDBOX_TRAPS` rule safely in O(N) time without mutating global `RegExp.lastIndex`. */
 export function matchesSandboxTrap(trap: (typeof SANDBOX_TRAPS)[number], html: string): boolean {
 	if (trap.check === undefined) return trap.re.test(html);
-	for (const m of html.matchAll(trap.re)) {
-		if (trap.check(m[0]!)) return true;
-	}
-	return false;
+	let hit = false;
+	forEachMetaTag(html, (tag) => {
+		if (trap.check!(tag)) {
+			hit = true;
+			return true;
+		}
+		return false;
+	});
+	return hit;
 }
 
 export const PERF_TRAPS: readonly { readonly re: RegExp; readonly msg: string }[] = [
-	{ re: /ctx\.filter\s*=\s*["'][^"']*blur/i, msg: "Uses ctx.filter blur() which causes frame drops on Chromebooks." },
 	{
-		re: /setInterval\s*\([^,]+,\s*(?:[0-9]|1[0-5])\s*\)/,
+		re: /ctx\.filter\s*=\s*["'][^"']{0,120}blur/i,
+		msg: "Uses ctx.filter blur() which causes frame drops on Chromebooks.",
+	},
+	{
+		re: /setInterval\s*\([^,]{1,128},\s*(?:[0-9]|1[0-5])\s*\)/,
 		msg: "Uses tight setInterval(<=15ms); prefer requestAnimationFrame with delta-time.",
 	},
 ];
@@ -475,24 +513,58 @@ const PRIVACY_PATTERNS: readonly { readonly re: RegExp; readonly msg: string }[]
 		re: /(?:(?:\+|00)\d{1,3}[\s.-]?)?(?:\(0?\d{2,4}\)[\s.-]?|0\d{2,4}[\s./-])\d{3,4}[\s.-]?\d{3,5}\b/,
 		msg: "Phone number pattern detected.",
 	},
-	{ re: /\b[a-z0-9-]+\.tail[a-z0-9-]*\.ts\.net\b/i, msg: "Private Tailscale hostname detected." },
+	{ re: /\b[a-z0-9-]{1,63}\.tail[a-z0-9-]{0,63}\.ts\.net\b/i, msg: "Private Tailscale hostname detected." },
 	{ re: /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/, msg: "Private Tailscale CGNAT IP detected." },
 	{
 		re: /\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b/,
 		msg: "Private LAN IP address detected.",
 	},
-	{ re: /\/(?:Users|home)\/[A-Za-z0-9._-]+\//, msg: "Local workstation/server filesystem path detected." },
+	{ re: /\/(?:Users|home)\/[A-Za-z0-9._-]{1,64}\//, msg: "Local workstation/server filesystem path detected." },
 	{
 		re: /https?:\/\/(?:www\.)?(?:google-analytics|googletagmanager|facebook|doubleclick|mixpanel|posthog|sentry)\./i,
 		msg: "External analytics/tracker URL detected.",
 	},
 ];
 
-// Only redact non-text binary media base64 blobs (NEVER svg+xml/text/*, and NEVER consume whitespace!).
+// Only redact genuinely binary media base64 blobs whose decoded magic header matches real image/audio/font bytes.
 const SAFE_BINARY_DATA_URI_RE =
-	/data:(?:image\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon)|audio\/[a-z0-9.+-]+|font\/[a-z0-9.+-]+|application\/octet-stream);base64,[A-Za-z0-9+/=]+/gi;
-const TEXTUAL_DATA_URI_RE = /data:(?:image\/svg\+xml|text\/[a-z0-9.+-]+)(?:;[a-z0-9=+-]+)*;base64,([A-Za-z0-9+/=]+)/gi;
-const URLENC_TEXTUAL_DATA_URI_RE = /data:(?:image\/svg\+xml|text\/[a-z0-9.+-]+)(?:;[a-z0-9=+-]+)*,([^"'`\s<>]+)/gi;
+	/data:(?:image\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon)|audio\/[a-z0-9.+-]{1,32}|font\/[a-z0-9.+-]{1,32}|application\/octet-stream);base64,([A-Za-z0-9+/=]+)/gi;
+const TEXTUAL_DATA_URI_RE =
+	/data:(?:image\/svg\+xml|text\/[a-z0-9.+-]{1,32})(?:;[a-z0-9=+-]{1,32}){0,4};base64,([A-Za-z0-9+/=]+)/gi;
+const URLENC_TEXTUAL_DATA_URI_RE =
+	/data:(?:image\/svg\+xml|text\/[a-z0-9.+-]{1,32})(?:;[a-z0-9=+-]{1,32}){0,4},([^"'`\s<>]+)/gi;
+
+function hasValidBinaryMediaMagic(bytes: Uint8Array): boolean {
+	if (bytes.length < 4) return false;
+	const b0 = bytes[0]!;
+	const b1 = bytes[1]!;
+	const b2 = bytes[2]!;
+	const b3 = bytes[3]!;
+	// PNG
+	if (b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47) return true;
+	// JPEG
+	if (b0 === 0xff && b1 === 0xd8 && b2 === 0xff) return true;
+	// GIF
+	if (b0 === 0x47 && b1 === 0x49 && b2 === 0x46 && b3 === 0x38) return true;
+	// RIFF (WebP / WAV)
+	if (b0 === 0x52 && b1 === 0x49 && b2 === 0x46 && b3 === 0x46) return true;
+	// OGG
+	if (b0 === 0x4f && b1 === 0x67 && b2 === 0x67 && b3 === 0x53) return true;
+	// MP3 (ID3 or MPEG frame sync)
+	if ((b0 === 0x49 && b1 === 0x44 && b2 === 0x33) || (b0 === 0xff && (b1 & 0xe0) === 0xe0)) return true;
+	// BMP / ICO
+	if ((b0 === 0x42 && b1 === 0x4d) || (b0 === 0x00 && b1 === 0x00 && b2 === 0x01 && b3 === 0x00)) return true;
+	// WOFF / WOFF2 / TTF / OTF / FLAC
+	if (
+		(b0 === 0x77 && b1 === 0x4f && b2 === 0x46 && (b3 === 0x46 || b3 === 0x32)) ||
+		(b0 === 0x00 && b1 === 0x01 && b2 === 0x00 && b3 === 0x00) ||
+		(b0 === 0x4f && b1 === 0x54 && b2 === 0x54 && b3 === 0x4f) ||
+		(b0 === 0x66 && b1 === 0x4c && b2 === 0x61 && b3 === 0x43)
+	) {
+		return true;
+	}
+	return false;
+}
 
 const NAMED_ENTITIES: Readonly<Record<string, string>> = {
 	auml: "ä",
@@ -512,25 +584,48 @@ const NAMED_ENTITIES: Readonly<Record<string, string>> = {
 	apos: "'",
 	quot: '"',
 	amp: "&",
+	shy: "",
 };
 
 function decodeBasicHtmlEntities(input: string): string {
 	return input.replace(/&(?:#0*(\d{1,7})|#x0*([0-9a-f]{1,6})|([a-zA-Z]{2,8}));?/g, (m, dec, hex, name) => {
 		if (dec) {
 			const cp = Number.parseInt(dec, 10);
+			if (cp === 173) return "";
 			return cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
 		}
 		if (hex) {
 			const cp = Number.parseInt(hex, 16);
+			if (cp === 0xad) return "";
 			return cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
 		}
-		return (name && NAMED_ENTITIES[name]) || m;
+		return name && Object.hasOwn(NAMED_ENTITIES, name) ? NAMED_ENTITIES[name]! : m;
 	});
 }
 
-/** Scans HTML/text for personal/private terms and infra leaks (binary-safe, NFC & HTML-entity normalized, O(N) safe). */
+function decodeJsAndCssEscapes(input: string): string {
+	return input
+		.replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (m, hex: string) => {
+			const cp = Number.parseInt(hex, 16);
+			return cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+		})
+		.replace(/\\u([0-9a-fA-F]{4})/g, (m, hex: string) => {
+			const cp = Number.parseInt(hex, 16);
+			return cp >= 32 && cp <= 0xffff ? String.fromCodePoint(cp) : m;
+		})
+		.replace(/\\x([0-9a-fA-F]{2})/g, (m, hex: string) => {
+			const cp = Number.parseInt(hex, 16);
+			return cp >= 32 ? String.fromCodePoint(cp) : m;
+		})
+		.replace(/\\([0-9a-fA-F]{2,6})[ \t]?/g, (m, hex: string) => {
+			const cp = Number.parseInt(hex, 16);
+			return cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+		});
+}
+
+/** Scans HTML/text for personal/private terms and infra leaks (binary-safe, NFKC/HTML/JS/CSS-escape normalized, O(N) safe). */
 export function scanPrivacyLeaks(html: string, blocklist: readonly string[]): readonly string[] {
-	// Decode textual/SVG base64 and percent-encoded data URIs while redacting binary PNG/MP3 blobs.
+	// Decode textual/SVG base64 and percent-encoded data URIs; only redact binary blobs with valid media magic headers.
 	const decodedTextUris: string[] = [];
 	const withDecodedSvg = html
 		.replace(TEXTUAL_DATA_URI_RE, (_m, b64: string) => {
@@ -547,9 +642,18 @@ export function scanPrivacyLeaks(html: string, blocklist: readonly string[]): re
 			}
 			return "data:textual,SCANNED";
 		});
-	const stripped = withDecodedSvg.replace(SAFE_BINARY_DATA_URI_RE, "data:binary;base64,REDACTED");
+	const stripped = withDecodedSvg.replace(SAFE_BINARY_DATA_URI_RE, (_m, b64: string) => {
+		try {
+			const headBytes = Buffer.from(b64.slice(0, 16), "base64");
+			if (hasValidBinaryMediaMagic(headBytes)) return "data:binary;base64,REDACTED";
+			decodedTextUris.push(Buffer.from(b64, "base64").toString("utf8"));
+		} catch {}
+		return "data:binary;base64,SCANNED";
+	});
 	const combined = decodedTextUris.length > 0 ? `${stripped}\n${decodedTextUris.join("\n")}` : stripped;
-	const text = decodeBasicHtmlEntities(combined).normalize("NFC");
+	const text = decodeJsAndCssEscapes(decodeBasicHtmlEntities(combined))
+		.replace(/[\u00ad\u200b-\u200f\u2060\ufeff]/g, "")
+		.normalize("NFKC");
 	const leaks: string[] = [];
 	if (containsEmailAddress(text)) leaks.push("Email address detected in exported HTML.");
 	for (const { re, msg } of PRIVACY_PATTERNS) {
@@ -558,7 +662,7 @@ export function scanPrivacyLeaks(html: string, blocklist: readonly string[]): re
 	// Expand multi-word / hyphenated personal names (never hyphen-split hostnames containing `.`!).
 	const expanded: string[] = [];
 	for (const raw of blocklist) {
-		const trimmed = raw.trim().normalize("NFC");
+		const trimmed = raw.trim().normalize("NFKC");
 		if (trimmed.length >= 2) expanded.push(trimmed);
 		if (!trimmed.includes(".")) {
 			for (const part of trimmed.split(/[\s-]+/)) {
@@ -578,11 +682,51 @@ export function scanPrivacyLeaks(html: string, blocklist: readonly string[]): re
 	return leaks;
 }
 
-/** Strips HTML comments (including HTML5 `--!>` closers) and author/generator/creator meta tags before friend export. */
+/** Strips HTML comments (linear O(N) including HTML5 `--!>` closers) and author/generator/creator/refresh meta tags. */
 export function stripMetadataForExport(html: string): string {
-	return html
-		.replace(/<!--[\s\S]*?--!?>/g, "")
-		.replace(/<meta\b[^>]*>/gi, (tag) => (/\bname\s*=\s*["']?(?:author|generator|creator)\b/i.test(tag) ? "" : tag));
+	// Linear O(N) HTML comment strip (never quadratic on unclosed `<!--` sequences)
+	const parts: string[] = [];
+	let pos = 0;
+	while (pos < html.length) {
+		const start = html.indexOf("<!--", pos);
+		if (start < 0) {
+			parts.push(html.slice(pos));
+			break;
+		}
+		parts.push(html.slice(pos, start));
+		const endStandard = html.indexOf("-->", start + 4);
+		const endBang = html.indexOf("--!>", start + 4);
+		let end = -1;
+		let closeLen = 0;
+		if (endStandard >= 0 && (endBang < 0 || endStandard <= endBang)) {
+			end = endStandard;
+			closeLen = 3;
+		} else if (endBang >= 0) {
+			end = endBang;
+			closeLen = 4;
+		}
+		if (end < 0) {
+			parts.push(html.slice(start));
+			break;
+		}
+		pos = end + closeLen;
+	}
+	const noComments = parts.join("");
+	const out: string[] = [];
+	let last = 0;
+	forEachMetaTag(noComments, (tag, start, end) => {
+		if (
+			/\bname\s*=\s*["']?(?:author|generator|creator)\b/i.test(tag) ||
+			/\bhttp-equiv\s*=\s*["']?refresh\b/i.test(tag)
+		) {
+			out.push(noComments.slice(last, start));
+			last = end;
+		}
+		return false;
+	});
+	if (last === 0) return noComments;
+	out.push(noComments.slice(last));
+	return out.join("");
 }
 
 const DOWNLOAD_BTN_MARKER = "data-arcade-download-game";
@@ -622,6 +766,16 @@ export function analyzeGameHtml(
 	const findings: string[] = [];
 	let score = 100;
 	const sizeKb = Math.max(1, Math.round(html.length / 1024));
+	if (html.length > 600_000) {
+		return {
+			grade: "D",
+			score: 0,
+			sizeKb,
+			passed: false,
+			findings: [`HTML size is ${sizeKb} KB (exceeds hard 512 KB audit safety limit).`],
+			privacyLeaks: [],
+		};
+	}
 
 	if (sizeKb > settings.maxHtmlKb) {
 		findings.push(`HTML size is ${sizeKb} KB (budget: ${settings.maxHtmlKb} KB).`);

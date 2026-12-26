@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT as context, until, Workspace } from "@earendil-works/pi-roam/v1";
+import { agentTool, BACKGROUND_CONTEXT as context, until, Workspace } from "@earendil-works/pi-roam/v1";
 import { OneThing } from "@earendil-works/pi-roam/v1/server";
 import { type KindServer, kindServer, within } from "@earendil-works/pi-roam/v1/testing";
 import { type RobotId, RobotKind, type StudioId, StudioKind } from "../contract.ts";
@@ -82,7 +82,7 @@ describe("worker.ts", () => {
 						"Pixel",
 						"Ada, 7 years old",
 						"Young player",
-						"forge-sprite",
+						agentTool(StudioKind.name, "forge-sprite"),
 						"pi__subagents__tools__spawn",
 						"NEVER `prompt`",
 					],
@@ -100,6 +100,36 @@ describe("worker.ts", () => {
 				for (const needle of expected) {
 					assert.ok(rendered.includes(needle), `Expected "${needle}" in rendered prompt`);
 				}
+				// Verify consistent flat tool naming (zero ambiguous `api("arcade__gamelab__...")` shorthands!)
+				assert.ok(
+					!rendered.includes('api("arcade__gamelab__'),
+					"Prompt must use flat agentTool names, never api(...)",
+				);
+				const toolRefs = rendered.match(/arcade__gamelab__(?:robot|studio|lab|speech)__[a-z0-9_-]+/g) ?? [];
+				assert.ok(toolRefs.length >= 10, "Prompt must include explicit flat arcade__gamelab__* tool names");
+				const validTools = new Set([
+					agentTool(RobotKind.name, "list"),
+					agentTool(RobotKind.name, "read"),
+					agentTool(RobotKind.name, "make"),
+					agentTool(RobotKind.name, "rewrite"),
+					agentTool(RobotKind.name, "edit"),
+					agentTool(RobotKind.name, "undo"),
+					agentTool(RobotKind.name, "open"),
+					agentTool(RobotKind.name, "close"),
+					agentTool(RobotKind.name, "errors"),
+					agentTool(RobotKind.name, "assets"),
+					agentTool(RobotKind.name, "asset-packs"),
+					agentTool(StudioKind.name, "forge-sprite"),
+					agentTool(StudioKind.name, "propose-upgrade"),
+					agentTool(StudioKind.name, "record-preference"),
+					agentTool(StudioKind.name, "add-idea"),
+					agentTool(StudioKind.name, "audit"),
+				]);
+				for (const name of toolRefs) {
+					assert.ok(validTools.has(name), `Unknown tool reference in prompt: ${name}`);
+				}
+				// Volatile `Currently open` line must sit at the end to preserve prompt prefix caching
+				assert.ok(rendered.trimEnd().endsWith("Currently open on the child's screen: none (your face shows)."));
 			}
 
 			const sRef = await ctx.get(StudioKind.contract, { workspace: k.pi, thing: studio });
@@ -111,7 +141,7 @@ describe("worker.ts", () => {
 				)) ?? "";
 			assert.ok(sTxt.includes("3 new games per day"));
 			assert.ok(sTxt.includes("STRICT"));
-			assert.ok(sTxt.includes("forge-sprite"));
+			assert.ok(sTxt.includes(agentTool(StudioKind.name, "forge-sprite")));
 
 			// Unlimited quota + external asset catalog sidecar prompt branches
 			await sRef.updateSettings!(

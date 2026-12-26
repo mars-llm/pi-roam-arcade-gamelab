@@ -13,13 +13,34 @@ import {
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import type { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
-import { ERRORS_MAX, GAME_MAX, type GameId, HEALTHY_STUDIO, type LabSettings, type RobotId } from "../contract.ts";
+import { studioClock } from "../audit.ts";
+import {
+	defaultStudioSettings,
+	ERRORS_MAX,
+	GAME_MAX,
+	type GameId,
+	HEALTHY_STUDIO,
+	type LabSettings,
+	type RobotId,
+} from "../contract.ts";
 import { validateGameHtmlOnServer } from "../server-validator.ts";
 import { applyUniqueEdit, refused, type StoreHelpers, type StoreSelf, type StoreTables } from "./mappers.ts";
 import { Games } from "./schema.ts";
 
 export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, helpers: StoreHelpers) {
-	const { robots, games, speeches, health, dailyQuotas, ideas, upgrades, surprises, preferences, audits } = tables;
+	const {
+		robots,
+		games,
+		speeches,
+		health,
+		dailyQuotas,
+		ideas,
+		upgrades,
+		surprises,
+		preferences,
+		audits,
+		upgradeSnapshots,
+	} = tables;
 	const { nextAt, mustRobot, mustGame, firstStudio, computeQuota } = helpers;
 
 	return {
@@ -72,6 +93,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 				tx.deleteWhere(surprises, (r) => eq(r.robot, robot));
 				tx.deleteWhere(preferences, (r) => eq(r.robot, robot));
 				tx.deleteWhere(audits, (r) => eq(r.robot, robot));
+				tx.deleteWhere(upgradeSnapshots, (r) => eq(r.robot, robot));
 				const studioRow = await firstStudio(tx);
 				if (studioRow !== undefined) {
 					const hRow = await tx.get(health, { studio: studioRow.studio });
@@ -108,6 +130,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 				await mustRobot(tx, robot);
 				const updatedAt = await nextAt(tx, robot);
 				if (game === null) {
+					const rRow = await mustRobot(tx, robot);
 					const studioRow = await firstStudio(tx);
 					const quotaNow = studioRow !== undefined ? await computeQuota(tx, studioRow.studio, robot) : undefined;
 					if (enforceQuota && quotaNow !== undefined && !quotaNow.allowed) {
@@ -125,6 +148,24 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 							100,
 						)
 					).items;
+					// Fail-closed quota fallback when no Studio row exists yet.
+					if (enforceQuota && studioRow === undefined) {
+						const fallbackSettings = defaultStudioSettings();
+						const limit = rRow.settings.dailyNewGamesLimit ?? fallbackSettings.defaultDailyNewGamesLimit;
+						if (limit > 0) {
+							const { dateKey } = studioClock(fallbackSettings.schedule.timezone);
+							const todayCount = existing.filter(
+								(row) =>
+									studioClock(fallbackSettings.schedule.timezone, new Date(row.updatedAt)).dateKey === dateKey,
+							).length;
+							if (todayCount >= limit) {
+								throw invalid(
+									"args",
+									`Daily new-game limit reached (${todayCount}/${limit} today). Playing or upgrading existing games stays free.`,
+								);
+							}
+						}
+					}
 					const norm = html.trim();
 					const normTitle = title.trim().toLowerCase();
 					const sig = (s: string) => {
@@ -295,6 +336,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 				await mustGame(tx, robot, game);
 				tx.delete(games, { robot, game });
 				tx.deleteWhere(upgrades, (r) => and(eq(r.robot, robot), eq(r.game, game)));
+				tx.deleteWhere(upgradeSnapshots, (r) => and(eq(r.robot, robot), eq(r.game, game)));
 				const owner = await tx.get(robots, { robot });
 				if (owner?.showing === game) tx.update(robots, { robot }, { showing: "" });
 				return null;

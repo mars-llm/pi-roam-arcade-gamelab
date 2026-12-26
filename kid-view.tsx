@@ -8,7 +8,7 @@ import { Button } from "@earendil-works/elanor-react";
 import { reportError, type SessionId, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import { AgentConversation } from "@earendil-works/pi-roam/v1/sessions";
-import { ErrorLine, NotAvailable, useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
+import { NotAvailable, useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
 import { useMainConversation } from "@earendil-works/pi-roam/v1/web/sessions";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { GameId, GameRow, RobotId, TtsPronunciationRule } from "./contract.ts";
@@ -53,8 +53,15 @@ export function KidView(props: KidProps) {
 
 function KidOfSession(props: KidProps & { readonly session: SessionId }) {
 	const main = useMainConversation(props.session);
+	const { t } = useLabMessages(props.held.data.settings.language);
 	const said =
-		main.kind === "unavailable" ? <NotAvailable /> : main.kind === "failed" ? <ErrorLine text={main.error} /> : null;
+		main.kind === "unavailable" ? (
+			<NotAvailable />
+		) : main.kind === "failed" ? (
+			<div className={styles.error} role="alert">
+				⚠️ {friendlyKidError(main.error, t) ?? t("kidErrGeneric")}
+			</div>
+		) : null;
 	return <KidScreen {...props} conversation={main.kind === "ready" ? main.main : undefined} said={said} />;
 }
 
@@ -107,32 +114,42 @@ function KidScreen({
 
 	const prefsKey = `arcade-kid-prefs-${robot}`;
 	const [kidPrefs, setKidPrefs] = useState<KidPrefs>(() => loadPrefs(prefsKey));
-	useEffect(() => setKidPrefs(loadPrefs(prefsKey)), [prefsKey]);
+	const kidPrefsRef = useRef(kidPrefs);
+	kidPrefsRef.current = kidPrefs;
+	useEffect(() => {
+		const loaded = loadPrefs(prefsKey);
+		kidPrefsRef.current = loaded;
+		setKidPrefs(loaded);
+	}, [prefsKey]);
 	const updateKidPrefs = useCallback(
 		(patch: Partial<KidPrefs>) => {
-			setKidPrefs((prev) => {
-				const next = { ...prev, ...patch };
-				try {
-					localStorage.setItem(prefsKey, JSON.stringify(next));
-				} catch {}
-				return next;
-			});
+			const next = { ...kidPrefsRef.current, ...patch };
+			kidPrefsRef.current = next;
+			setKidPrefs(next);
+			try {
+				localStorage.setItem(prefsKey, JSON.stringify(next));
+			} catch {}
 		},
 		[prefsKey],
 	);
 
 	const hiddenKey = `arcade-kid-hidden-${robot}`;
 	const [hiddenIds, setHiddenIds] = useState<readonly string[]>(() => loadHidden(hiddenKey));
-	useEffect(() => setHiddenIds(loadHidden(hiddenKey)), [hiddenKey]);
+	const hiddenIdsRef = useRef(hiddenIds);
+	hiddenIdsRef.current = hiddenIds;
+	useEffect(() => {
+		const loaded = loadHidden(hiddenKey);
+		hiddenIdsRef.current = loaded;
+		setHiddenIds(loaded);
+	}, [hiddenKey]);
 	const setHiddenList = useCallback(
 		(updater: (prev: readonly string[]) => readonly string[]) => {
-			setHiddenIds((prev) => {
-				const next = updater(prev);
-				try {
-					localStorage.setItem(hiddenKey, JSON.stringify(next));
-				} catch {}
-				return next;
-			});
+			const next = updater(hiddenIdsRef.current);
+			hiddenIdsRef.current = next;
+			setHiddenIds(next);
+			try {
+				localStorage.setItem(hiddenKey, JSON.stringify(next));
+			} catch {}
 		},
 		[hiddenKey],
 	);
@@ -170,7 +187,7 @@ function KidScreen({
 	const hiddenCount = nonParentHidden.length - visibleGames.length;
 
 	const studio = useStudioForKid(lab);
-	useKidBranding(lab, robot, settings.child, settings.language);
+	useKidBranding(play, settings.child, settings.language);
 
 	const settingsRef = useRef<HTMLDivElement | null>(null);
 	const settingsTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -181,8 +198,13 @@ function KidScreen({
 	const guardPushedRef = useRef(false);
 	const ignoringPopRef = useRef(false);
 
-	const openDrawer = useCallback(() => {
-		drawerOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+	const openDrawer = useCallback((explicitOpener?: HTMLElement | null) => {
+		drawerOpenerRef.current =
+			explicitOpener !== undefined
+				? explicitOpener
+				: document.activeElement instanceof HTMLElement
+					? document.activeElement
+					: null;
 		setDrawerOpen(true);
 	}, []);
 
@@ -550,7 +572,7 @@ function KidScreen({
 										className={styles.kidSettingsAction}
 										onClick={() => {
 											setSettingsOpen(false);
-											openDrawer();
+											openDrawer(settingsTriggerRef.current);
 										}}
 										type="button"
 									>

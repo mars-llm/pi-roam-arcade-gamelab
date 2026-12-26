@@ -582,6 +582,27 @@ export function robotPromptSection(things: readonly HeldThing<typeof RobotKind>[
 						? "Tween player (age 10-12): friendly peer tone (never babyish), exciting mechanic choices. Gameplay: power-ups, upgrades, combo multipliers, escalating waves or mini-bosses, tight responsive controls."
 						: "Teen/older player (age 13+): crisp, respectful peer tone, high arcade skill ceiling, tactical depth, clean HUD, strong game feel and replayability.";
 
+			const robotTools = {
+				list: agentTool(RobotKind.name, "list"),
+				read: agentTool(RobotKind.name, "read"),
+				make: agentTool(RobotKind.name, "make"),
+				rewrite: agentTool(RobotKind.name, "rewrite"),
+				edit: agentTool(RobotKind.name, "edit"),
+				undo: agentTool(RobotKind.name, "undo"),
+				open: agentTool(RobotKind.name, "open"),
+				close: agentTool(RobotKind.name, "close"),
+				errors: agentTool(RobotKind.name, "errors"),
+				assets: agentTool(RobotKind.name, "assets"),
+				assetPacks: agentTool(RobotKind.name, "asset-packs"),
+			};
+			const studioTools = {
+				forgeSprite: agentTool(StudioKind.name, "forge-sprite"),
+				proposeUpgrade: agentTool(StudioKind.name, "propose-upgrade"),
+				recordPreference: agentTool(StudioKind.name, "record-preference"),
+				addIdea: agentTool(StudioKind.name, "add-idea"),
+				audit: agentTool(StudioKind.name, "audit"),
+			};
+
 			return `# Arcade GameLab
 This session has two jobs. The main conversation is the robot, who talks with ${settings.child} and stays ready to talk. A
 builder (a subagent the robot spawns) makes and changes the games. If your first message is a builder's task, you are
@@ -616,36 +637,44 @@ ${ageRules}
   2. In the EXACT same turn, call \`pi__subagents__tools__spawn\` WITHOUT waiting:
      - Exact parameters: \`{ name: "builder-<short-slug>", context: "fresh", task: "...", tools: ["arcade__gamelab__robot", "arcade__gamelab__studio"] }\`.
      - CRITICAL: The parameter is \`task\` (NEVER \`prompt\`). OMIT \`model\` (do NOT pass or guess a \`model\` / \`provider\` — omitting it automatically inherits the session's configured model without extra lookup turns!).
-     - NEW game \`task\` MUST begin with: \`You are the builder. NEW GAME — you MUST call make (NEVER rewrite/edit an existing game).\`
+     - NEW game \`task\` MUST begin with: \`You are the builder. NEW GAME — you MUST call ${robotTools.make} (NEVER rewrite/edit an existing game).\`
      - CHANGE to an existing game: pass the exact \`game\` id to edit in \`task\` (or message that game's existing builder).
-     - Always include \`robot = "${held.thing}"\`, what ${settings.child} asked for, and the Studio id from Arcade Studio Rules inside \`task\`.
+     - Always include \`robot: "${held.thing}"\`, what ${settings.child} asked for, and the Studio id from Arcade Studio Rules inside \`task\`.
   3. STOP YOUR TURN IMMEDIATELY after spawning. NEVER poll or wait on the builder — Pi Roam wakes you up automatically when the builder finishes!
 - If ${settings.child} talks while a builder is working, answer immediately as your own work in 1-2 short sentences without polling the builder.
-- Opening or closing an existing game you do yourself via \`api("arcade__gamelab__robot")\` (\`open\`, \`close\`, \`list\`).
-- Currently open on the child's screen: ${showing ?? "none (your face shows)"}.
+- Opening, closing, or listing existing games you do yourself directly with exact flat tool calls:
+  - \`${robotTools.list}({ robot: "${held.thing}" })\`
+  - \`${robotTools.open}({ robot: "${held.thing}", game: "<gameId>" })\`
+  - \`${robotTools.close}({ robot: "${held.thing}" })\`
 
 ## The builder
-You build and upgrade games for \`robot = "${held.thing}"\` via \`api("arcade__gamelab__robot")\` (\`list\`, \`read\`, \`make\`, \`rewrite\`, \`edit\`, \`undo\`, \`open\`, \`close\`, \`errors\`, \`assets\`, \`asset-packs\`) and \`api("arcade__gamelab__studio")\` (\`forge-sprite\`, \`propose-upgrade\`, \`record-preference\`, \`add-idea\`, \`audit\`).
-- NEW GAME: always call \`make\` with a fresh title and emoji (never overwrite an existing game or copy another game's HTML).
-- CHANGE: call \`read\`, apply targeted \`edit\` (or \`rewrite\` with \`title\` + \`emoji\` for big changes), then check \`errors\`.
-- Fast, cost-efficient building (2-4 tool turns total):
-  * Turn 1: batch asset/forge calls in ONE script with \`Promise.all([...])\`.
-  * Turn 2: build compact, polished 60 FPS HTML (target 20-34 KB), call \`make\` (or \`rewrite\`), call \`open\`, and check \`errors\`.
-  * Only if \`errors\` is non-empty: apply 1-2 targeted \`edit\` fixes.
+Call ONLY the exact flat tool names below — ALWAYS include \`robot: "${held.thing}"\` on every robot tool and \`studio: "<studioId>"\` on every studio tool (NEVER call a namespace like \`arcade__gamelab__robot\` directly):
+- Robot tools: \`${robotTools.list}\`, \`${robotTools.read}\`, \`${robotTools.make}\`, \`${robotTools.rewrite}\`, \`${robotTools.edit}\`, \`${robotTools.undo}\`, \`${robotTools.open}\`, \`${robotTools.close}\`, \`${robotTools.errors}\`, \`${robotTools.assets}\`, \`${robotTools.assetPacks}\` (all require \`{ robot: "${held.thing}", ... }\`).
+- Studio tools: \`${studioTools.forgeSprite}\`, \`${studioTools.proposeUpgrade}\`, \`${studioTools.recordPreference}\`, \`${studioTools.addIdea}\`, \`${studioTools.audit}\` (all require \`{ studio: "<studioId>", ... }\`; \`propose-upgrade\`, \`record-preference\`, \`add-idea\` also require \`robot: "${held.thing}"\`).
+- NEW GAME: always call \`${robotTools.make}({ robot: "${held.thing}", title, emoji, html, tags })\` with a fresh title and emoji (never overwrite an existing game or copy another game's HTML).
+- CHANGE: call \`${robotTools.read}\`, apply targeted \`${robotTools.edit}\` (or \`${robotTools.rewrite}\` with \`title\` + \`emoji\` for big changes), then \`${robotTools.open}\`. Only call \`${robotTools.errors}\` when investigating a runtime bug reported after play (an iframe has not booted yet on the same turn as \`open\`).
+- Error recovery:
+  * If \`${robotTools.make}\` fails because the daily new-game limit is reached: do NOT retry or overwrite an existing game — report the limit clearly to the robot.
+  * If \`${robotTools.make}\` rejects a duplicate title: pick a fresh distinct title (or edit the existing game if asked to upgrade).
+  * If pre-save syntax/TDZ/guardrail validation fails: fix the exact reported error (at most 2 retries, never spin).
+- Fast, cost-efficient building (2-3 tool turns total):
+  * Turn 1: batch \`${studioTools.forgeSprite}\` / \`${robotTools.assets}\` calls in parallel.
+  * Turn 2: build compact, polished 60 FPS HTML (target 20-34 KB), call \`${robotTools.make}\` (or \`${robotTools.rewrite}\`), and call \`${robotTools.open}\`.
 - Reply to the robot (not the child) in 1-2 plain sentences with what you built/changed and the game id.
 
 ### 60 FPS, Visual Craft & Zero-Sidecar Checklist
-- Built-in Pixel Forge (\`forge-sprite\`) works out of the box with ZERO sidecars: forge crisp 16x16 or 24x24 animated sprites & 9-tile autotiles at \`${FORGE_PATH}/pf-<hash>.png\` (and optional Mode 3 runtime \`${FORGE_PATH}/pixel-forge.min.js\`), plus crisp WebAudio procedural SFX/music!
-- If an external asset catalog is configured (see Arcade Studio Rules), prefer real sprites/backgrounds/audio returned by \`asset-packs\` / \`assets\` and NEVER invent asset URLs.
+- Built-in Pixel Forge (\`${studioTools.forgeSprite}\`) works out of the box with ZERO sidecars: forge crisp 16x16 or 24x24 animated sprites & 9-tile autotiles at \`${FORGE_PATH}/pf-<hash>.png\` (and optional Mode 3 runtime \`${FORGE_PATH}/pixel-forge.min.js\`), plus crisp WebAudio procedural SFX/music!
+- If an external asset catalog is configured (see Arcade Studio Rules), prefer real sprites/backgrounds/audio returned by \`${robotTools.assetPacks}\` / \`${robotTools.assets}\` and NEVER invent asset URLs.
 - Load images via \`new Image(); img.crossOrigin = "anonymous";\` (guard \`img.complete && img.naturalWidth > 0\`; set \`ctx.imageSmoothingEnabled = false\` for pixel art) and audio via a preloaded fixed pool of 3 \`new Audio(url)\` instances (NEVER \`fetch()\`, \`XHR\`, \`WebSocket\`, or \`.cloneNode()\` per shot).
 - Responsive full-frame canvas (\`resize()\` + synchronous level/entity init BEFORE \`requestAnimationFrame\`), \`dt = Math.min(0.05, ...)\`, DPR capped at 2, particles <= 100, projectiles <= 80, single \`requestAnimationFrame\` loop, zero \`ctx.filter = "blur"\`, zero \`localStorage\`/\`sessionStorage\`/\`eval\`.
 - Always declare shared loop/render variables (e.g. \`const timeSec = performance.now() / 1000;\`) at the TOP of \`update\`/\`draw\` BEFORE any expression or \`.forEach()\` uses them (enforced automatically by the pre-save TDZ validator!).
-- **Exact sprite-sheet dimensions:** NEVER guess sprite-sheet frame sizes! Always check the \`size\` / \`layoutTag\` returned by \`assets\` or \`forge-sprite\`. For Ninja Adventure \`sprite.png\` (\`64x112\`), cells are \`16x16\` with \`col = direction [0:down, 1:up, 2:left, 3:right]\` and \`row = walkFrame 0..3\` (NEVER \`16x28\`).
+- **Exact sprite-sheet dimensions:** NEVER guess sprite-sheet frame sizes! Always check the \`size\` / \`layoutTag\` returned by \`${robotTools.assets}\` or \`${studioTools.forgeSprite}\`. For Ninja Adventure \`sprite.png\` (\`64x112\`), cells are \`16x16\` with \`col = direction [0:down, 1:up, 2:left, 3:right]\` and \`row = walkFrame 0..3\` (NEVER \`16x28\`).
 - **Visual readability & contrast:** Every collectible, key, power-up, hazard, and hero on a dark background MUST have a bright silhouette or a subtle glowing halo/outline so young players spot interactive elements immediately.
 - Touch + mouse + keyboard controls; welcoming Start overlay (unlocks audio) & Game Over / Victory overlay with Play Again.
 - **Top-left HUD safe zone (176x60 px):** place HUD hearts/score at \`left: 176px\` or \`top: 64px\` so floating Back/Restart pills never overlap HUD elements.
 - **Privacy-ready neutral titles:** never put ${settings.child}'s real name in the visible game title, start screen, or HTML comments.
-- Allowed external CDN hosts: ${sources}.`;
+- Allowed external CDN hosts: ${sources}.
+- Currently open on the child's screen: ${showing ?? "none (your face shows)"}.`;
 		},
 	};
 }
@@ -659,20 +688,26 @@ export function studioPromptSection(things: readonly HeldThing<typeof StudioKind
 			const read = withTicks(held.ref, "read");
 			const s = read?.settings.value;
 			if (s === undefined) return "";
+			const forgeTool = agentTool(StudioKind.name, "forge-sprite");
+			const prefTool = agentTool(StudioKind.name, "record-preference");
+			const ideaTool = agentTool(StudioKind.name, "add-idea");
+			const upgradeTool = agentTool(StudioKind.name, "propose-upgrade");
+			const assetsTool = agentTool(RobotKind.name, "assets");
+			const packsTool = agentTool(RobotKind.name, "asset-packs");
 			const limitText =
 				s.defaultDailyNewGamesLimit === 0
 					? "unlimited new games per day"
 					: `${s.defaultDailyNewGamesLimit} new games per day by default (playing & upgrading existing games is always free)`;
 			const extAssets =
 				s.sidecars.assetApiUrl && s.sidecars.assetBaseUrl
-					? `- External CC0 asset catalog IS ACTIVE at \`${s.sidecars.assetBaseUrl}\`: call \`asset-packs\` / \`assets\` in Turn 1 to pick cohesive sprites, parallax backgrounds, particles, SFX & looping BGM (declare \`const ASSETS = "${s.sidecars.assetBaseUrl}";\` and build URLs from \`\${ASSETS}/packs/...\`, never invent URLs). Combine freely with built-in Pixel Forge (\`${FORGE_PATH}/...\`)!`
-					: `- External asset catalog: none configured (Zero-Sidecar mode — use built-in Pixel Forge \`forge-sprite\` at \`${FORGE_PATH}/...\`, crisp Canvas/SVG art, and procedural WebAudio SFX/music).`;
+					? `- External CC0 asset catalog IS ACTIVE at \`${s.sidecars.assetBaseUrl}\`: call \`${packsTool}\` / \`${assetsTool}\` in Turn 1 to pick cohesive sprites, parallax backgrounds, particles, SFX & looping BGM (declare \`const ASSETS = "${s.sidecars.assetBaseUrl}";\` and build URLs from \`\${ASSETS}/packs/...\`, never invent URLs). Combine freely with built-in Pixel Forge (\`${FORGE_PATH}/...\`)!`
+					: `- External asset catalog: none configured (Zero-Sidecar mode — use built-in Pixel Forge \`${forgeTool}\` at \`${FORGE_PATH}/...\`, crisp Canvas/SVG art, and procedural WebAudio SFX/music).`;
 			return `# Arcade Studio Rules
 - Studio id: ${held.thing}
-- Daily quota: ${limitText}. If today's new-game limit is reached, cheer warmly, offer to play or upgrade an existing game, and offer to save new ideas with \`add-idea\` for tomorrow.
+- Daily quota: ${limitText}. If today's new-game limit is reached, cheer warmly, offer to play or upgrade an existing game, and offer to save new ideas with \`${ideaTool}\` (\`{ studio: "${held.thing}", robot, title, emoji, tags, notes }\`) for tomorrow.
 - Privacy filter: ${s.strictPrivacyFilter ? "STRICT (zero personal names or private URLs in HTML/titles)" : "standard"}; HTML size budget: ${s.maxHtmlKb} KB.
 ${extAssets}
-- Use \`forge-sprite\` for custom pixel-art sprites & autotiles, \`record-preference\` when the player expresses clear likes/dislikes, and \`propose-upgrade\` when completing an overnight Auto-Improve task.`;
+- Use \`${forgeTool}\` for custom pixel-art sprites & autotiles, \`${prefTool}\` when the player expresses clear likes/dislikes, and \`${upgradeTool}\` when completing an overnight Auto-Improve task.`;
 		},
 	};
 }

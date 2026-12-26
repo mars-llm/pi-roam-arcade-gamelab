@@ -853,6 +853,8 @@
 		-apple-system,
 		sans-serif;
 	outline: none;
+	user-select: text;
+	-webkit-user-select: text;
 }
 
 .kidTypingInput::placeholder {
@@ -936,6 +938,8 @@
 		-apple-system,
 		sans-serif;
 	outline: none;
+	user-select: text;
+	-webkit-user-select: text;
 }
 
 .twistInput::placeholder {

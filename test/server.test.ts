@@ -16,7 +16,9 @@ import { OneThing } from "@earendil-works/pi-roam/v1/server";
 import { type KindServer, kindServer, within } from "@earendil-works/pi-roam/v1/testing";
 import { type GameId, type RobotId, RobotKind, SpeechKind, type StudioId, StudioKind } from "../contract.ts";
 import { arcadePlugin } from "../plugin.ts";
+import { overnightWindowKey } from "../server/automation.ts";
 import arcadeServer from "../server.ts";
+import { ArcadeStore } from "../store.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 
@@ -531,5 +533,128 @@ requestAnimationFrame(() => render([]));
 				await w.stop();
 			}
 		});
+	});
+
+	it("enforces concurrent quota atomicity, multi-edit snapshot revert, kid-edit protection, windowKey stability, and settings redaction", async () => {
+		const studio = await seededStudio();
+		const r1 = await createRobot("Ada", "Byte", 8, "cyber");
+		const kid = await k.person("Kid");
+		const adminUser = await k.person("Admin");
+		await k.role(k.pi, studio, { kind: "person", person: kid.person }, "participant");
+		await k.role(k.pi, r1, { kind: "person", person: kid.person }, "participant");
+		await k.role(k.pi, studio, { kind: "person", person: adminUser.person }, "admin");
+		await k.role(k.pi, r1, { kind: "person", person: adminUser.person }, "admin");
+
+		// 1. Settings redaction: admin configures blocklist & sidecars, participant receives redacted settings
+		await k.holding(adminUser, k.pi, studio, async (ref, ctx) => {
+			await ref.updateSettings!(
+				{
+					defaultDailyNewGamesLimit: 1,
+					privacyBlocklist: ["SecretFamily"],
+					sidecars: { assetApiUrl: "http://127.0.0.1:8012/api", assetBaseUrl: "/assets" },
+				},
+				ctx,
+			);
+		});
+		await k.holding(kid, k.pi, studio, async (ref, ctx) => {
+			const snap = await ref.snapshot!({}, ctx);
+			assert.deepEqual(snap.settings.privacyBlocklist, []);
+			assert.equal(snap.settings.sidecars.assetApiUrl, "");
+		});
+
+		// 2. Concurrent Promise.all new-game quota atomicity (limit = 1 -> strictly 1 succeeds, 2 rejected)
+		const htmlOf = (n: number) => VALID_GAME_HTML.replace("Cosmic Bounce", `Race Game ${n}`);
+		const results = await k.host.root(async (ctx) => {
+			const ref = await ctx.get(RobotKind.contract, { workspace: k.pi, thing: r1 });
+			const build = withTicks(ref, "build")!;
+			return Promise.allSettled([
+				build.saveGame({ title: "Race One", emoji: "1️⃣", html: htmlOf(1) }, ctx),
+				build.saveGame({ title: "Race Two", emoji: "2️⃣", html: htmlOf(2) }, ctx),
+				build.saveGame({ title: "Race Three", emoji: "3️⃣", html: htmlOf(3) }, ctx),
+			]);
+		}, context);
+		const fulfilled = results.filter((r) => r.status === "fulfilled");
+		assert.equal(fulfilled.length, 1, "exactly 1 concurrent saveGame must succeed with limit=1");
+		const gameId = (fulfilled[0] as PromiseFulfilledResult<{ game: GameId }>).value.game;
+
+		// 3. Multi-edit Auto-Improve Revert restores full pre-upgrade baseline (v1, NOT v2!), and protects newer kid edits!
+		const v1Html = await k.host.root(async (ctx) => {
+			const store = await ctx.get(ArcadeStore, {});
+			const before = (await store.page({ robot: r1, game: gameId }, ctx))!.html;
+			await store.setAutoImprove({ robot: r1, game: gameId, enabled: true, tags: ["arcade"] }, ctx);
+			const claim1 = await store.claimOvernightRun(
+				{ studio, robot: r1, game: gameId, windowKey: "2026-05-10@23" },
+				ctx,
+			);
+			assert.equal(claim1.claimed, true);
+			// Second claim in same window MUST fail atomically!
+			const claim2 = await store.claimOvernightRun(
+				{ studio, robot: r1, game: gameId, windowKey: "2026-05-10@23" },
+				ctx,
+			);
+			assert.equal(claim2.claimed, false);
+			// Apply TWO sequential edits during overnight run (v1 -> v2 -> v3)
+			await store.editGame(
+				{ robot: r1, game: gameId, oldText: "function loop()", newText: "// v2\nfunction loop()" },
+				ctx,
+			);
+			await store.editGame({ robot: r1, game: gameId, oldText: "// v2", newText: "// v3-final" }, ctx);
+			return before;
+		}, context);
+
+		await k.holding(adminUser, k.pi, studio, async (ref, ctx) => {
+			const u1 = await ref.proposeUpgrade!(
+				{
+					robot: r1,
+					game: gameId,
+					gameTitle: "Race Game",
+					featureTitle: "Turbo Boost",
+					featureSummary: "Adds turbo boost.",
+					featureTags: ["turbo"],
+				},
+				ctx,
+			);
+			await ref.decideUpgrade!({ robot: r1, upgrade: u1.upgrade, keep: false }, ctx);
+		});
+
+		await k.host.root(async (ctx) => {
+			const store = await ctx.get(ArcadeStore, {});
+			const restored = (await store.page({ robot: r1, game: gameId }, ctx))!.html;
+			assert.equal(restored, v1Html, "Multi-edit Revert must restore original v1 pre-upgrade snapshot");
+
+			// Propose another upgrade (v1 -> v2), then kid edits (v2 -> v3): Revert must refuse to clobber kid edit!
+			await store.editGame(
+				{ robot: r1, game: gameId, oldText: "function loop()", newText: "// upg\nfunction loop()" },
+				ctx,
+			);
+		}, context);
+
+		await k.holding(adminUser, k.pi, studio, async (ref, ctx) => {
+			const u2 = await ref.proposeUpgrade!(
+				{
+					robot: r1,
+					game: gameId,
+					gameTitle: "Race Game",
+					featureTitle: "Shield",
+					featureSummary: "Adds shield.",
+					featureTags: ["shield"],
+				},
+				ctx,
+			);
+			await k.host.root(async (ctx2) => {
+				const store = await ctx2.get(ArcadeStore, {});
+				await store.editGame({ robot: r1, game: gameId, oldText: "// upg", newText: "// kid-edit" }, ctx2);
+			}, context);
+			await assert.rejects(
+				ref.decideUpgrade!({ robot: r1, upgrade: u2.upgrade, keep: false }, ctx),
+				/modified after this upgrade/i,
+			);
+		});
+
+		// 4. Midnight rollover stability for overnightWindowKey (23:55 and 00:15 next day -> same windowKey!)
+		const kBefore = overnightWindowKey("UTC", 23, new Date("2026-05-10T23:55:00Z"));
+		const kAfter = overnightWindowKey("UTC", 23, new Date("2026-05-11T00:15:00Z"));
+		assert.equal(kBefore, "2026-05-10@23");
+		assert.equal(kAfter, "2026-05-10@23");
 	});
 });

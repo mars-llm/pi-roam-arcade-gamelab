@@ -8,7 +8,9 @@ import {
 	type FacetHost,
 	forbidden,
 	invalid,
+	type JsonValue,
 	type PiRoamPrincipal,
+	type Watchable,
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import { Gives, ServerRuntime, thingServer } from "@earendil-works/pi-roam/v1/server";
@@ -24,13 +26,27 @@ import { forgePixelAsset } from "../pixel-forge.ts";
 import { validateGameHtmlOnServer } from "../server-validator.ts";
 import { collectPrivacyNames } from "../store/mappers.ts";
 import { ArcadeStore } from "../store.ts";
-import { applyModelRoutingToLabs, dispatchOvernightUpgrades, resetLabContexts } from "./automation.ts";
+import {
+	type AutomationState,
+	applyModelRoutingToLabs,
+	dispatchOvernightUpgrades,
+	resetLabContexts,
+} from "./automation.ts";
 import { externalAssetRootFromApi, FALLBACK_STUDIO_SETTINGS } from "./external-assets.ts";
 import { defined, FORGED_PNG_NAME_RE, safeOutboundRequest } from "./http-utils.ts";
+
+function redactStudioSettings(settings: PipelineSettings): PipelineSettings {
+	return {
+		...settings,
+		privacyBlocklist: [],
+		sidecars: { assetApiUrl: "", assetBaseUrl: "" },
+	};
+}
 
 export function serveStudioThing(
 	host: FacetHost<PiRoamPrincipal>,
 	watchdogs: Set<ReturnType<typeof setTimeout>>,
+	automationState: AutomationState = { disposed: false },
 ): void {
 	thingServer(host, StudioKind, {
 		implement: ({ thing, workspace, caller, granted, self }) => {
@@ -38,6 +54,7 @@ export function serveStudioThing(
 			const runtime = self.registry(ServerRuntime);
 			// Only Studio Admins (`manage`) see all labs directly at root; non-admin editors see authorized labs via `snapshot()` or lab-scoped streams.
 			const canSeeAllLabs = granted.has("manage");
+			const canSeeSensitiveSettings = caller.kind === "server" || granted.has("configure");
 			const studioRow = () => self.liveQuery(store.studios.one, { studio: thing }, { first: 1 });
 			const healthRow = () => self.liveQuery(store.health.one, { studio: thing }, { first: 1 });
 			const allRobotsLive = () => self.liveQuery(store.robots.all, {}, { first: 100 });
@@ -135,13 +152,31 @@ export function serveStudioThing(
 			};
 
 			const configurableRobots = async (ctx: Ctx): Promise<Set<RobotId>> => {
-				const full = await store.snapshot({ studio: thing }, ctx);
+				const allRobots = (await store.robots.all.page({}, 100, ctx)).items;
 				const allowed = new Set<RobotId>();
-				for (const lab of full.labs) {
-					const { robotTicks } = await callerAccessOnRobot(lab.workspace, lab.robot, lab.session, ctx);
-					if (robotTicks.includes("configure")) allowed.add(lab.robot);
+				for (const r of allRobots) {
+					const { robotTicks } = await callerAccessOnRobot(r.workspace, r.robot, r.session, ctx);
+					if (robotTicks.includes("configure")) allowed.add(r.robot);
 				}
 				return allowed;
+			};
+
+			const scopeList = <T extends { robot: RobotId } & JsonValue>(
+				src: Watchable<{ rows: T[]; moreAfter: boolean }>,
+			): Watchable<{ rows: T[]; moreAfter: boolean }> => {
+				if (caller.kind === "agent") {
+					return self.derive([src, allRobotsLive()], ([p, r]) => ({
+						...p,
+						rows: filterAgentRows(p.rows, r),
+					}));
+				}
+				if (wsGives !== null) {
+					return self.derive([src, wsRobotsLive(), wsGives.answers], ([p, w, a]) => ({
+						...p,
+						rows: filterPersonRows(p.rows, w, a),
+					}));
+				}
+				return src;
 			};
 
 			/** Returns privacy-blocklist names strictly from labs visible to this caller (no cross-lab name leakage). */
@@ -157,7 +192,11 @@ export function serveStudioThing(
 			};
 
 			return {
-				settings: () => self.derive([studioRow()], ([{ rows }]) => rows[0]?.settings ?? FALLBACK_STUDIO_SETTINGS),
+				settings: () =>
+					self.derive([studioRow()], ([{ rows }]) => {
+						const raw = rows[0]?.settings ?? FALLBACK_STUDIO_SETTINGS;
+						return canSeeSensitiveSettings ? raw : redactStudioSettings(raw);
+					}),
 				health: () => {
 					const hSrc = healthRow();
 					if (caller.kind === "agent") {
@@ -180,126 +219,66 @@ export function serveStudioThing(
 					}
 					return self.derive([hSrc], ([{ rows }]) => rows[0]?.health ?? HEALTHY_STUDIO);
 				},
-				dailyQuotas: () => {
-					const src = dailyQuotasList().value;
-					if (caller.kind === "agent") {
-						return self.derive([src, allRobotsLive()], ([p, r]) => ({
-							...p,
-							rows: filterAgentRows(p.rows, r),
-						}));
-					}
-					if (wsGives !== null) {
-						return self.derive([src, wsRobotsLive(), wsGives.answers], ([p, w, a]) => ({
-							...p,
-							rows: filterPersonRows(p.rows, w, a),
-						}));
-					}
-					return src;
-				},
+				dailyQuotas: () => scopeList(dailyQuotasList().value),
 				ideas: () => {
 					ideaList = makeIdeas();
-					const src = ideaList.value;
-					if (caller.kind === "agent") {
-						return self.derive([src, allRobotsLive()], ([p, r]) => ({
-							...p,
-							rows: filterAgentRows(p.rows, r),
-						}));
-					}
-					if (wsGives !== null) {
-						return self.derive([src, wsRobotsLive(), wsGives.answers], ([p, w, a]) => ({
-							...p,
-							rows: filterPersonRows(p.rows, w, a),
-						}));
-					}
-					return src;
+					return scopeList(ideaList.value);
 				},
-				upgrades: () => {
-					const src = upgradesList().value;
-					if (caller.kind === "agent") {
-						return self.derive([src, allRobotsLive()], ([p, r]) => ({
-							...p,
-							rows: filterAgentRows(p.rows, r),
-						}));
-					}
-					if (wsGives !== null) {
-						return self.derive([src, wsRobotsLive(), wsGives.answers], ([p, w, a]) => ({
-							...p,
-							rows: filterPersonRows(p.rows, w, a),
-						}));
-					}
-					return src;
-				},
-				surprises: () => {
-					const src = surprisesList().value;
-					if (caller.kind === "agent") {
-						return self.derive([src, allRobotsLive()], ([p, r]) => ({
-							...p,
-							rows: filterAgentRows(p.rows, r),
-						}));
-					}
-					if (wsGives !== null) {
-						return self.derive([src, wsRobotsLive(), wsGives.answers], ([p, w, a]) => ({
-							...p,
-							rows: filterPersonRows(p.rows, w, a),
-						}));
-					}
-					return src;
-				},
-				preferences: () => {
-					const src = prefsList().value;
-					if (caller.kind === "agent") {
-						return self.derive([src, allRobotsLive()], ([p, r]) => ({
-							...p,
-							rows: filterAgentRows(p.rows, r),
-						}));
-					}
-					if (wsGives !== null) {
-						return self.derive([src, wsRobotsLive(), wsGives.answers], ([p, w, a]) => ({
-							...p,
-							rows: filterPersonRows(p.rows, w, a),
-						}));
-					}
-					return src;
-				},
+				upgrades: () => scopeList(upgradesList().value),
+				surprises: () => scopeList(surprisesList().value),
+				preferences: () => scopeList(prefsList().value),
 				audits: () => {
 					auditList = makeAudits();
-					const src = auditList.value;
-					if (caller.kind === "agent") {
-						return self.derive([src, allRobotsLive()], ([p, r]) => ({
-							...p,
-							rows: filterAgentRows(p.rows, r),
-						}));
-					}
-					if (wsGives !== null) {
-						return self.derive([src, wsRobotsLive(), wsGives.answers], ([p, w, a]) => ({
-							...p,
-							rows: filterPersonRows(p.rows, w, a),
-						}));
-					}
-					return src;
+					return scopeList(auditList.value);
 				},
 				moreIdeas: (ctx) => ideaList?.more(ctx) ?? Promise.resolve(null),
 				moreAudits: (ctx) => auditList?.more(ctx) ?? Promise.resolve(null),
 				snapshot: async (_args, ctx) => {
-					const full = await store.snapshot({ studio: thing }, ctx);
+					// Uses projected store queries (`gameMeta`) so snapshot NEVER reads 2x512KB game `html`/`previous` blobs.
+					const [studioPage, healthPage, allRobots, qPage, iPage, uPage, sPage, pPage, aPage] = await Promise.all([
+						store.studios.one.page({ studio: thing }, 1, ctx),
+						store.health.one.page({ studio: thing }, 1, ctx),
+						store.robots.all.page({}, 100, ctx),
+						store.dailyQuotas.ofStudio.page({ studio: thing }, 200, ctx),
+						store.ideas.ofStudio.page({ studio: thing }, 200, ctx),
+						store.upgrades.ofStudio.page({ studio: thing }, 200, ctx),
+						store.surprises.ofStudio.page({ studio: thing }, 100, ctx),
+						store.preferences.ofStudio.page({ studio: thing }, 200, ctx),
+						store.audits.ofStudio.page({ studio: thing }, 100, ctx),
+					]);
+					const rawSettings = studioPage.items[0]?.settings ?? FALLBACK_STUDIO_SETTINGS;
+					const rawHealth = healthPage.items[0]?.health ?? HEALTHY_STUDIO;
 					const visibleLabs = [];
-					for (const lab of full.labs) {
-						const { robotTicks } = await callerAccessOnRobot(lab.workspace, lab.robot, lab.session, ctx);
-						if (robotTicks.includes("play")) visibleLabs.push(lab);
+					for (const r of allRobots.items) {
+						const { robotTicks } = await callerAccessOnRobot(r.workspace, r.robot, r.session, ctx);
+						if (!robotTicks.includes("play")) continue;
+						const rGames = (await store.gameMeta.ofRobot.page({ robot: r.robot }, 200, ctx)).items;
+						visibleLabs.push({
+							robot: r.robot,
+							workspace: r.workspace,
+							session: r.session,
+							child: r.settings.child,
+							age: r.settings.age,
+							language: r.settings.language,
+							robotName: r.settings.robot,
+							theme: r.settings.theme,
+							gamesCount: rGames.length,
+							armedCount: rGames.filter((g) => g.autoImprove).length,
+						});
 					}
 					const allowedRobots = new Set(visibleLabs.map((l) => l.robot));
 					const visibleHealth =
-						full.health.robot === null || allowedRobots.has(full.health.robot) ? full.health : HEALTHY_STUDIO;
+						rawHealth.robot === null || allowedRobots.has(rawHealth.robot) ? rawHealth : HEALTHY_STUDIO;
 					return {
-						...full,
+						settings: canSeeSensitiveSettings ? rawSettings : redactStudioSettings(rawSettings),
 						health: visibleHealth,
 						labs: visibleLabs,
-						dailyQuotas: full.dailyQuotas.filter((r) => allowedRobots.has(r.robot)),
-						ideas: full.ideas.filter((r) => allowedRobots.has(r.robot)),
-						upgrades: full.upgrades.filter((r) => allowedRobots.has(r.robot)),
-						surprises: full.surprises.filter((r) => allowedRobots.has(r.robot)),
-						preferences: full.preferences.filter((r) => allowedRobots.has(r.robot)),
-						audits: full.audits.filter((r) => allowedRobots.has(r.robot)),
+						dailyQuotas: qPage.items.filter((r) => allowedRobots.has(r.robot)),
+						ideas: iPage.items.filter((r) => allowedRobots.has(r.robot)),
+						upgrades: uPage.items.filter((r) => allowedRobots.has(r.robot)),
+						surprises: sPage.items.filter((r) => allowedRobots.has(r.robot)),
+						preferences: pPage.items.filter((r) => allowedRobots.has(r.robot)),
+						audits: aPage.items.filter((r) => allowedRobots.has(r.robot)),
 					};
 				},
 				checkDailyQuota: async ({ robot }, ctx) => {
@@ -432,7 +411,14 @@ export function serveStudioThing(
 					return store.clearHealthAlert({ studio: thing }, ctx);
 				},
 				runOvernightNow: async (_args, ctx) =>
-					dispatchOvernightUpgrades(runtime, thing, watchdogs, ctx, await configurableRobots(ctx)),
+					dispatchOvernightUpgrades(
+						runtime,
+						thing,
+						watchdogs,
+						ctx,
+						await configurableRobots(ctx),
+						automationState,
+					),
 				applyModelRouting: async (_args, ctx) =>
 					applyModelRoutingToLabs(runtime, thing, ctx, await configurableRobots(ctx)),
 				resetRobotContext: async ({ robot }, ctx) => {

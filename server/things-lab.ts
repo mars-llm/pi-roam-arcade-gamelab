@@ -6,6 +6,7 @@ import {
 	allow,
 	type Ctx,
 	constant,
+	contribute,
 	deny,
 	type FacetHost,
 	invalid,
@@ -34,12 +35,14 @@ import {
 	Lab,
 	LabApp,
 	type LabSettings,
+	MANIFEST_PATH,
 	ROOM_PATH,
 	RobotKind,
 	SpeechAttempts,
 	SpeechKind,
 } from "../contract.ts";
 import { normalizeLocale, translateFor } from "../messages.ts";
+import { arcadePlugin } from "../plugin.ts";
 import { validateGameHtmlOnServer } from "../server-validator.ts";
 import { fetchVoices, speechAt } from "../speech.ts";
 import { applyUniqueEdit } from "../store/mappers.ts";
@@ -128,6 +131,11 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 			staged.delete(key);
 		}
 	};
+
+	contribute(host, arcadePlugin.id("staged-cleanup"), () => () => {
+		for (const entry of staged.values()) clearTimeout(entry.timer);
+		staged.clear();
+	});
 
 	const take = (attempt: string, person: string | undefined): string => {
 		const found = staged.get(attempt);
@@ -291,7 +299,7 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 					self.derive([row()], ([{ rows }]) =>
 						rows[0] === undefined || rows[0].showing === "" ? null : (rows[0].showing as GameId),
 					),
-				// Reactive check covering both local SpeechKind and any shared parent-workspace SpeechKind (plain liveQueries).
+				// Reactive check using plain liveQueries (Chord forbids plain state reading followed ThingsList.list).
 				speechReady: () =>
 					self.derive([allSpeeches(), allRobots()], ([speechesPage, robotsPage]) => {
 						const local = speechesPage.rows.find(
@@ -350,6 +358,13 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 				voiceUrl: async (_args, ctx) => {
 					const signIns = await ctx.get(SignIns, {});
 					return { url: await signedUrl(signIns, ctx, `${ROOM_PATH}/${workspace}/${thing}`) };
+				},
+				manifestUrl: async ({ start }, ctx) => {
+					const signIns = await ctx.get(SignIns, {});
+					const base = await signedUrl(signIns, ctx, `${MANIFEST_PATH}/${workspace}/${thing}`);
+					if (!start) return { url: base };
+					const sep = base.includes("?") ? "&" : "?";
+					return { url: `${base}${sep}start=${encodeURIComponent(start)}` };
 				},
 				reportErrors: async ({ game, errors }, ctx) => {
 					await visible(game, ctx);

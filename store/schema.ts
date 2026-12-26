@@ -84,6 +84,16 @@ export const StoredHealth = obj({
 	health: ProviderHealth,
 });
 
+export const GameMetaRow = obj({
+	robot: RobotId,
+	game: GameId,
+	title: str(),
+	tags: arr(str()),
+	autoImprove: bool(),
+	lastRunDateKey: str(),
+	lastRunOutcome: OvernightOutcome,
+});
+
 export const ErrorLines = obj({ lines: arr(ErrorLine) });
 export const StringArr = obj({ items: arr(str()) });
 
@@ -100,6 +110,10 @@ export const ArcadeStore = arcadePlugin.local("store", {
 		games: queries(GameRow, {
 			ofRobot: obj({ robot: RobotId }),
 			before: obj({ robot: RobotId, before: EpochMs }),
+		}),
+		gameMeta: queries(GameMetaRow, {
+			ofRobot: obj({ robot: RobotId }),
+			armed: obj({}),
 		}),
 		speeches: queries(StoredSpeech, {
 			one: obj({ speech: str() }),
@@ -175,6 +189,11 @@ export const ArcadeStore = arcadePlugin.local("store", {
 		recordOvernightRun: method(
 			obj({ robot: RobotId, game: GameId, dateKey: str(), outcome: OvernightOutcome, note: str(), disarm: bool() }),
 		),
+		claimOvernightRun: method(
+			obj({ studio: StudioId, robot: RobotId, game: GameId, windowKey: str() }),
+			obj({ claimed: bool(), reason: str(), beforeHtml: str() }),
+		),
+		restoreOvernightSnapshot: method(obj({ robot: RobotId, game: GameId }), bool()),
 		armedGamesForOvernight: method(
 			obj({ dateKey: str() }),
 			arr(
@@ -410,5 +429,19 @@ export const ForgedAssets = arcadePlugin.table("forged-assets", {
 		createdAt: EpochMs,
 	},
 	key: ["hash"],
+	indexes: { by_time: ["createdAt"] },
+});
+
+export const UpgradeSnapshots = arcadePlugin.table("upgrade-snapshots", {
+	version: 1,
+	columns: {
+		robot: RobotCol,
+		game: GameCol,
+		slot: str(),
+		beforeHtml: str(),
+		afterHash: str(),
+		createdAt: EpochMs,
+	},
+	key: ["robot", "game", "slot"],
 	indexes: { by_time: ["createdAt"] },
 });

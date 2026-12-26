@@ -40,7 +40,7 @@ export function playSample(from: SampleFrom, choice: VoiceChoice, language: stri
 			if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
 			const buffer = await context.decodeAudioData(await reply.arrayBuffer());
 			if (playing?.context !== context) {
-				void context.close();
+				if (context.state !== "closed") void context.close().catch(() => {});
 				return;
 			}
 			const source = context.createBufferSource();
@@ -54,7 +54,7 @@ export function playSample(from: SampleFrom, choice: VoiceChoice, language: stri
 		})
 		.catch((error: unknown) => {
 			if (playing?.context === context) playing = undefined;
-			void context.close();
+			if (context.state !== "closed") void context.close().catch(() => {});
 			if (!controller.signal.aborted) reportError("arcade.gamelab: voice sample", error);
 		});
 }
@@ -67,7 +67,7 @@ export function stopSample(): void {
 	try {
 		was.source?.stop();
 	} catch {}
-	void was.context.close();
+	if (was.context.state !== "closed") void was.context.close().catch(() => {});
 }
 
 export function VoiceList({

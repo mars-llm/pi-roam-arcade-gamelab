@@ -269,6 +269,7 @@ export const RobotKind = arcadePlugin.thing("robot", {
 		show: method(obj({ game: union([GameId, nul()]) })),
 		gameUrl: method(obj({ game: GameId }), obj({ url: str() })),
 		voiceUrl: method(obj({}), obj({ url: str() })),
+		manifestUrl: method(obj({ start: opt(str({ max: 256 })) }), obj({ url: str() })),
 		reportErrors: method(obj({ game: GameId, errors: arr(ErrorLine, { min: 1, max: ERRORS_MAX }) })),
 		saveGame: method(
 			obj({
@@ -333,6 +334,7 @@ export const RobotKind = arcadePlugin.thing("robot", {
 				"show",
 				"gameUrl",
 				"voiceUrl",
+				"manifestUrl",
 				"reportErrors",
 			],
 			atLeast: viewer,

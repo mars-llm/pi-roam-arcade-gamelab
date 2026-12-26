@@ -236,9 +236,39 @@ describe("audit.ts", () => {
 				.length > 0,
 		);
 
-		// 8. IPv6 NAT64, IPv4-translated, and full-zero forms must be blocked by SSRF check
+		// 8. IPv6 NAT64, IPv4-translated, IPv4-compatible, 6to4, and full-zero forms must be blocked by SSRF check
 		assert.equal(validateOutboundServiceUrl("http://[64:ff9b::169.254.169.254]/"), null);
+		assert.equal(validateOutboundServiceUrl("http://[64:ff9b:1::169.254.169.254]/"), null);
+		assert.equal(validateOutboundServiceUrl("http://[::169.254.169.254]/"), null);
+		assert.equal(validateOutboundServiceUrl("http://[2002:a9fe:a9fe::1]/"), null);
 		assert.equal(validateOutboundServiceUrl("http://[::ffff:0:a9fe:a9fe]/"), null);
 		assert.equal(validateOutboundServiceUrl("http://[0:0:0:0:0:0:0:0]/"), null);
+		assert.equal(
+			validateOutboundServiceUrl("http://127.0.0.1:8012/api/search?q=hero", { allowQuery: true }),
+			"http://127.0.0.1:8012/api/search?q=hero",
+		);
+	});
+
+	it("blocks JS/CSS escape privacy bypasses, fake binary data URIs, and stays O(N) on 512 KB ReDoS payloads", () => {
+		// JS/CSS escapes, soft-hyphen, ZWSP, and fake PNG base64 text smuggling
+		assert.ok(scanPrivacyLeaks('<script>const n = "\\u0041da";</script>', ["Ada"]).length > 0);
+		assert.ok(scanPrivacyLeaks('<script>const n = "\\x41da";</script>', ["Ada"]).length > 0);
+		assert.ok(scanPrivacyLeaks("<style>.x::after{content:'\\41 da'}</style>", ["Ada"]).length > 0);
+		assert.ok(scanPrivacyLeaks("<p>A&shy;d\u200ba</p>", ["Ada"]).length > 0);
+		const fakePng = Buffer.from("Made by SecretChildName").toString("base64");
+		assert.ok(
+			scanPrivacyLeaks(`<img src="data:image/png;base64,${fakePng}">`, ["SecretChildName"]).length > 0,
+			"non-PNG base64 disguised as data:image/png must be decoded and scanned",
+		);
+
+		// 512 KB ReDoS payloads must finish in well under 200 ms each
+		const tailscalePayload = "a".repeat(500_000);
+		const metaPayload = "<meta ".repeat(75_000);
+		const intervalPayload = "setInterval(".repeat(35_000);
+		const t0 = performance.now();
+		analyzeGameHtml(tailscalePayload, defaultStudioSettings(), ["Ada"]);
+		analyzeGameHtml(metaPayload, defaultStudioSettings(), []);
+		analyzeGameHtml(intervalPayload, defaultStudioSettings(), []);
+		assert.ok(performance.now() - t0 < 500, "512 KB adversarial ReDoS payloads must stay linear");
 	});
 });

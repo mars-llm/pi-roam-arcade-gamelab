@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { BargeInDetector, Pcm16kResampler } from "../voice/barge-in.ts";
 import { classifyKidIntent, phrasesFor } from "../voice/instant-phrases.ts";
-import { meaningful } from "../voice/interruption.ts";
+import { Interruption, meaningful } from "../voice/interruption.ts";
 import {
 	isStopCommand,
 	normalizeForTts,
@@ -155,5 +155,46 @@ describe("voice/instant-phrases.ts", () => {
 			}
 		}
 		assert.equal(triggered, true, "uncorrelated speech must trigger barge-in");
+
+		// Cross-rate echo (24 kHz TTS playback vs 48 kHz mic echo) must NOT trigger barge-in
+		const crossDetector = new BargeInDetector(16000, 0.62, 3);
+		const quiet48 = new Float32Array(480);
+		for (let f = 0; f < 5; f++) crossDetector.observeMic(quiet48, 48000, quietPcm, "listening", false);
+		const ref24 = new Float32Array(240);
+		const echo48 = new Float32Array(480);
+		for (let i = 0; i < 240; i++) ref24[i] = Math.sin((2 * Math.PI * 350 * i) / 24000) * 0.15;
+		for (let i = 0; i < 480; i++) echo48[i] = Math.sin((2 * Math.PI * 350 * i) / 48000) * 0.15;
+		for (let f = 0; f < 10; f++) crossDetector.handlePlaybackAudio(ref24, 24000);
+		for (let f = 0; f < 5; f++) {
+			const r = crossDetector.observeMic(echo48, 48000, quietPcm, "speaking", true);
+			assert.equal(r.triggered, false, "24 kHz TTS echo captured at 48 kHz must not trigger barge-in");
+		}
+	});
+
+	it("keeps active builds alive on spoken interims (cuts TTS only) and escapes $ replacements in normalizeForTts", () => {
+		let cutCount = 0;
+		let stopCount = 0;
+		const intr = new Interruption({
+			state: () => ({ busy: true, speaking: true, chatMode: false, agentName: "Robo", said: () => [] }),
+			cutSpeech: () => cutCount++,
+			stopRun: () => stopCount++,
+			dropStream: () => {},
+			log: () => {},
+		});
+		intr.speechStart();
+		intr.interim("make the rocket blue");
+		assert.equal(cutCount, 1, "normal speech cuts local TTS playback");
+		assert.equal(stopCount, 0, "normal spoken interim must NEVER abort an active game build");
+
+		intr.speechStart();
+		intr.interim("stop");
+		assert.equal(stopCount, 1, "explicit stop command aborts the busy run");
+
+		const literal = normalizeForTts("Hey Robo", {
+			language: "en",
+			robotName: "Robo",
+			spokenRobotName: "$& $$1",
+		});
+		assert.equal(literal, "Hey $& $$1");
 	});
 });

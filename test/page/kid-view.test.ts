@@ -17,7 +17,7 @@ import {
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
-import { BROWSER_SKIP, DESKTOP, openPage, owner } from "@earendil-works/pi-roam/v1/testing";
+import { BROWSER_SKIP, DESKTOP, openPage, owner, person } from "@earendil-works/pi-roam/v1/testing";
 import { Lab, LabApp, type RobotId, RobotKind, type SpeechId, SpeechKind } from "../../contract.ts";
 import { ArcadeStore } from "../../store.ts";
 import { stageCleanPluginCopy } from "./plugin-copy.ts";
@@ -143,6 +143,59 @@ describe("KidView & HomeTile (Pi Roam 1.12 openPage)", { skip: BROWSER_SKIP }, (
 			await page.browser.leave();
 			const nonVoiceErrors = page.browser.errors.filter((e) => !e.includes("[voice]"));
 			assert.deepEqual(nonVoiceErrors, []);
+		} finally {
+			await page.close(context);
+		}
+	});
+
+	it("renders KidView cleanly for a real participant (kid) role with signed PWA manifest and zero errors", async () => {
+		let labWs!: WorkspaceId;
+		let piWs!: WorkspaceId;
+		const page = await openPage(
+			{
+				plugins: [staged.dir],
+				as: async (server) => {
+					const parent = await owner(server, context);
+					await server.host.root(async (root) => {
+						const pi = await root.get(Workspace, { workspace: PI_WORKSPACE });
+						const info = await pi.info.watch(root);
+						piWs = info.value.workspace;
+						await info.stop();
+						const made = await makeWorkspace(
+							await root.get(Things, {}),
+							Lab,
+							{
+								workspace: piWs,
+								name: "Kid Lab",
+								input: { child: "Milo", age: 9, language: "de", theme: "forest", robot: "Leaf", speechUrl: "" },
+								by: parent.kind === "person" ? { kind: "person", person: parent.person } : parent,
+							},
+							root,
+						);
+						labWs = made.workspace as WorkspaceId;
+					}, context);
+					return person(server, { name: "KidPlayer", in: [labWs], role: "participant" }, context);
+				},
+				viewport: DESKTOP,
+			},
+			context,
+		);
+		try {
+			await page.open(`/w/${piWs}/${labWs}/-?app=${LabApp}`);
+			await page.browser.wait(
+				`Boolean(document.querySelector('[data-theme="forest"]')) && document.body.textContent.includes('Hallo Milo!')`,
+			);
+			const checks = await page.browser.evaluate<{ parentBtn: number; manifestHref: string }>(
+				`({ parentBtn: document.querySelectorAll('[data-parent-back]').length, manifestHref: document.querySelector('link[rel="manifest"]')?.getAttribute('href') || '' })`,
+			);
+			assert.equal(checks.parentBtn, 0, "Participant kid must not see parent switch button");
+			assert.ok(
+				checks.manifestHref.includes("/x/arcade.gamelab/manifest/") ||
+					checks.manifestHref === "/manifest.webmanifest",
+				`Expected valid manifest link, got: ${checks.manifestHref}`,
+			);
+			await page.browser.leave();
+			assert.deepEqual(page.browser.errors, []);
 		} finally {
 			await page.close(context);
 		}

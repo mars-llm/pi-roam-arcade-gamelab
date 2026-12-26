@@ -15,10 +15,11 @@ export const MAX_LEVEL = 0.018;
 
 const FLOOR_DECAY_SEC = 0.3;
 const FLOOR_ATTACK_SEC = 8.0;
-const PLAYBACK_HISTORY_SEC = 8;
-const MIN_DELAY_MS = 20;
+const REF_RATE = 16000;
+const PLAYBACK_HISTORY_SEC = 4;
+const MIN_DELAY_MS = 0;
 const MAX_DELAY_MS = 420;
-const DELAY_STEP_MS = 10;
+const COARSE_STEP_SAMPLES = 32; // 2 ms at 16 kHz, refined to 1-sample resolution
 const MIN_SIGNAL_ENERGY = 1e-7;
 
 /** Computes the adaptive RMS trigger level from the current noise floor estimate. */
@@ -77,8 +78,9 @@ export class BargeInDetector {
 	#prerollHead = 0;
 	#prerollCount = 0;
 
-	#refRate = 0;
-	#refRing = new Float32Array(48000 * PLAYBACK_HISTORY_SEC);
+	readonly #refRing = new Float32Array(REF_RATE * PLAYBACK_HISTORY_SEC);
+	readonly #refResampler = new Pcm16kResampler();
+	readonly #micResampler = new Pcm16kResampler();
 	#refTotal = 0;
 
 	#streaming = false;
@@ -132,15 +134,18 @@ export class BargeInDetector {
 	}
 
 	handlePlaybackAudio(samples: Float32Array, sampleRate: number): void {
-		if (sampleRate <= 0) return;
-		if (this.#refRate !== sampleRate) {
-			this.#refRate = sampleRate;
-			this.#refRing = new Float32Array(sampleRate * PLAYBACK_HISTORY_SEC);
-			this.#refTotal = 0;
-		}
+		if (sampleRate <= 0 || samples.length === 0) return;
 		const cap = this.#refRing.length;
-		for (let i = 0; i < samples.length; i++) {
-			this.#refRing[this.#refTotal % cap] = samples[i]!;
+		if (sampleRate === REF_RATE) {
+			for (let i = 0; i < samples.length; i++) {
+				this.#refRing[this.#refTotal % cap] = samples[i]!;
+				this.#refTotal++;
+			}
+			return;
+		}
+		const down = this.#refResampler.push(samples, sampleRate);
+		for (let i = 0; i < down.length; i++) {
+			this.#refRing[this.#refTotal % cap] = down[i]! / 32768;
 			this.#refTotal++;
 		}
 	}
@@ -152,17 +157,44 @@ export class BargeInDetector {
 		phase: BargeInPhase,
 		ttsSpeaking: boolean,
 	): BargeInResult {
-		this.#pushPreroll(pcm);
+		const normal = this.shouldStreamMicNormally(phase);
+		if (normal) {
+			this.#prerollCount = 0;
+		} else {
+			this.#pushPreroll(pcm);
+		}
 		const rms = frameRms(input);
 		const threshold = speechLevel(this.#noiseFloor ?? rms);
 		this.#updateNoiseFloor(rms, input.length / Math.max(1, sampleRate));
 
+		// Keep reference ring wall-clock contiguous across silent gaps between utterances.
+		if (!ttsSpeaking && this.#refTotal > 0) {
+			const padSamples = Math.max(1, Math.round((input.length * REF_RATE) / Math.max(1, sampleRate)));
+			const cap = this.#refRing.length;
+			for (let i = 0; i < padSamples; i++) {
+				this.#refRing[this.#refTotal % cap] = 0;
+				this.#refTotal++;
+			}
+		}
+
 		const needsBargeCheck = !this.#streaming && (phase === "thinking" || phase === "tool" || phase === "speaking");
-		const residualRatio = !needsBargeCheck
-			? undefined
-			: phase === "tool" && !ttsSpeaking
-				? 1
-				: this.#computeEchoResidual(input, sampleRate);
+		let residualRatio: number | undefined;
+		if (needsBargeCheck) {
+			if (phase === "tool" && !ttsSpeaking) {
+				residualRatio = 1;
+			} else {
+				const mic16k =
+					sampleRate === REF_RATE
+						? input
+						: (() => {
+								const down = this.#micResampler.push(input, sampleRate);
+								const out = new Float32Array(down.length);
+								for (let i = 0; i < down.length; i++) out[i] = down[i]! / 32768;
+								return out;
+							})();
+				residualRatio = this.#computeEchoResidual(mic16k, ttsSpeaking);
+			}
+		}
 		const isCandidate = residualRatio !== undefined && rms >= threshold && residualRatio >= this.#residualThreshold;
 		this.#recordWindow(ttsSpeaking, rms, residualRatio, isCandidate);
 
@@ -227,22 +259,25 @@ export class BargeInDetector {
 		}
 	}
 
-	#computeEchoResidual(input: Float32Array, sampleRate: number): number {
-		const n = input.length;
-		if (n === 0 || this.#refRate !== sampleRate || this.#refTotal < n) return 1;
+	#computeEchoResidual(mic16k: Float32Array, ttsSpeaking: boolean): number {
+		const n = mic16k.length;
+		if (n === 0) return 0;
+		// Fail closed during active TTS if playback reference history is not yet warm.
+		if (this.#refTotal < n) return ttsSpeaking ? 0 : 1;
 		let micMeanSq = 0;
 		for (let i = 0; i < n; i++) {
-			const s = input[i]!;
+			const s = mic16k[i]!;
 			micMeanSq += s * s;
 		}
 		micMeanSq /= n;
 		if (micMeanSq < MIN_SIGNAL_ENERGY) return 0;
 
 		const cap = this.#refRing.length;
-		let maxCorr = 0;
-		let bestResidual = 1;
-		for (let delayMs = MIN_DELAY_MS; delayMs <= MAX_DELAY_MS; delayMs += DELAY_STEP_MS) {
-			const lag = Math.round((delayMs / 1000) * sampleRate);
+		const minLag = Math.round((MIN_DELAY_MS / 1000) * REF_RATE);
+		const maxLag = Math.min(Math.round((MAX_DELAY_MS / 1000) * REF_RATE), this.#refTotal - n);
+		if (maxLag < minLag) return ttsSpeaking ? 0 : 1;
+
+		const evalLag = (lag: number): { corr: number; residual: number } => {
 			const base = this.#refTotal - lag - n;
 			let refMeanSq = 0;
 			let cross = 0;
@@ -250,16 +285,35 @@ export class BargeInDetector {
 				const idx = base + i;
 				const r = idx >= 0 && idx < this.#refTotal ? this.#refRing[idx % cap]! : 0;
 				refMeanSq += r * r;
-				cross += input[i]! * r;
+				cross += mic16k[i]! * r;
 			}
 			refMeanSq /= n;
 			cross /= n;
-			if (refMeanSq < MIN_SIGNAL_ENERGY) continue;
+			if (refMeanSq < MIN_SIGNAL_ENERGY) return { corr: 0, residual: 1 };
 			const corr = Math.abs(cross) / Math.sqrt(refMeanSq * micMeanSq);
+			const projected = (cross * cross) / refMeanSq;
+			return { corr, residual: Math.max(0, micMeanSq - projected) / micMeanSq };
+		};
+
+		let bestLag = minLag;
+		let maxCorr = 0;
+		let bestResidual = 1;
+		for (let lag = minLag; lag <= maxLag; lag += COARSE_STEP_SAMPLES) {
+			const { corr, residual } = evalLag(lag);
 			if (corr > maxCorr) {
 				maxCorr = corr;
-				const projected = (cross * cross) / refMeanSq;
-				bestResidual = Math.max(0, micMeanSq - projected) / micMeanSq;
+				bestResidual = residual;
+				bestLag = lag;
+			}
+		}
+		// Fine 1-sample refinement around the best coarse lag (sub-millisecond alignment at 16 kHz).
+		const fineStart = Math.max(minLag, bestLag - COARSE_STEP_SAMPLES);
+		const fineEnd = Math.min(maxLag, bestLag + COARSE_STEP_SAMPLES);
+		for (let lag = fineStart; lag <= fineEnd; lag++) {
+			const { corr, residual } = evalLag(lag);
+			if (corr > maxCorr) {
+				maxCorr = corr;
+				bestResidual = residual;
 			}
 		}
 		return bestResidual;
@@ -267,32 +321,89 @@ export class BargeInDetector {
 }
 
 /**
- * Stateful mono box-filter downsampler from arbitrary browser capture sample rates to 16 kHz PCM16.
- * Preserves fractional phase across consecutive frames so frame boundaries remain click-free.
+ * Stateful anti-aliased mono downsampler (2nd-order Butterworth low-pass at 7.2 kHz + linear interpolation)
+ * from arbitrary browser capture sample rates (44.1 / 48 kHz) to 16 kHz PCM16 with click-free phase continuity.
  */
 export class Pcm16kResampler {
 	#carry = new Float32Array(0);
 	#phase = 0;
 	#inputRate = 0;
+	// 2nd-order Butterworth LPF biquad state (Direct Form II Transposed)
+	#b0 = 1;
+	#b1 = 0;
+	#b2 = 0;
+	#a1 = 0;
+	#a2 = 0;
+	#z1 = 0;
+	#z2 = 0;
+
+	#configureFilter(rate: number): void {
+		this.#z1 = 0;
+		this.#z2 = 0;
+		if (rate <= 16000) {
+			this.#b0 = 1;
+			this.#b1 = 0;
+			this.#b2 = 0;
+			this.#a1 = 0;
+			this.#a2 = 0;
+			return;
+		}
+		const fc = Math.min(7200, rate * 0.45);
+		const w0 = (2 * Math.PI * fc) / rate;
+		const cosW0 = Math.cos(w0);
+		const alpha = Math.sin(w0) / Math.SQRT2;
+		const a0 = 1 + alpha;
+		this.#b0 = (1 - cosW0) / 2 / a0;
+		this.#b1 = (1 - cosW0) / a0;
+		this.#b2 = this.#b0;
+		this.#a1 = (-2 * cosW0) / a0;
+		this.#a2 = (1 - alpha) / a0;
+	}
 
 	push(input: Float32Array, rate: number): Int16Array {
 		if (rate !== this.#inputRate) {
 			this.reset();
 			this.#inputRate = rate;
+			this.#configureFilter(rate);
 		}
+		// Apply anti-aliasing LPF before decimation when rate > 16 kHz.
+		let filtered: Float32Array;
+		if (rate > 16000) {
+			filtered = new Float32Array(input.length);
+			const b0 = this.#b0;
+			const b1 = this.#b1;
+			const b2 = this.#b2;
+			const a1 = this.#a1;
+			const a2 = this.#a2;
+			let z1 = this.#z1;
+			let z2 = this.#z2;
+			for (let i = 0; i < input.length; i++) {
+				const x = input[i]!;
+				const y = b0 * x + z1;
+				z1 = b1 * x - a1 * y + z2;
+				z2 = b2 * x - a2 * y;
+				filtered[i] = y;
+			}
+			this.#z1 = z1;
+			this.#z2 = z2;
+		} else {
+			filtered = input;
+		}
+
 		const step = rate / 16000;
-		const merged = new Float32Array(this.#carry.length + input.length);
+		const merged = new Float32Array(this.#carry.length + filtered.length);
 		merged.set(this.#carry, 0);
-		merged.set(input, this.#carry.length);
+		merged.set(filtered, this.#carry.length);
 
 		const outCount = Math.max(0, Math.floor((merged.length - this.#phase) / step));
 		const pcm = new Int16Array(outCount);
 		for (let i = 0; i < outCount; i++) {
-			const lo = Math.floor(this.#phase + i * step);
-			const hi = Math.min(merged.length, Math.max(lo + 1, Math.floor(this.#phase + (i + 1) * step)));
-			let acc = 0;
-			for (let j = lo; j < hi; j++) acc += merged[j]!;
-			const clamped = Math.max(-1, Math.min(1, acc / (hi - lo)));
+			const pos = this.#phase + i * step;
+			const idx = Math.floor(pos);
+			const frac = pos - idx;
+			const s0 = merged[idx] ?? 0;
+			const s1 = merged[Math.min(merged.length - 1, idx + 1)] ?? s0;
+			const clamped = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
 			pcm[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
 		}
 
@@ -306,5 +417,7 @@ export class Pcm16kResampler {
 	reset(): void {
 		this.#carry = new Float32Array(0);
 		this.#phase = 0;
+		this.#z1 = 0;
+		this.#z2 = 0;
 	}
 }

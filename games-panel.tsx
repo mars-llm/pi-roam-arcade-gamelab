@@ -106,6 +106,8 @@ export function GamesPanel({
 				settings={settings}
 			/>
 
+			{action.error && !sheet.isOpen("game") ? <ErrorLine text={action.error} /> : null}
+
 			{shownRow ? (
 				<div className={styles.screen}>
 					<span className={styles.screenTile}>{shownRow.emoji}</span>
@@ -218,8 +220,11 @@ export function GamesPanel({
 							Icon={ComputerIcon}
 							label={t("showOnScreen", settings.child)}
 							onChoose={() => {
-								void action.overlap((ctx) => configure.show({ game: activeGame.game }, ctx));
-								sheet.close();
+								void action
+									.overlap((ctx) => configure.show({ game: activeGame.game }, ctx))
+									.then((res) => {
+										if (res.kind === "done") sheet.close();
+									});
 							}}
 						/>
 						<ActionRow
@@ -241,18 +246,24 @@ export function GamesPanel({
 							<ActionRow
 								label={t("undo")}
 								onChoose={() => {
-									void action.overlap((ctx) => configure.undoGame({ game: activeGame.game }, ctx));
-									sheet.close();
+									void action
+										.overlap((ctx) => configure.undoGame({ game: activeGame.game }, ctx))
+										.then((res) => {
+											if (res.kind === "done") sheet.close();
+										});
 								}}
 							/>
 						) : null}
 						<ActionRow
 							label={activeGame.hidden ? t("kidShowGame") : t("hiddenFrom", settings.child)}
 							onChoose={() => {
-								void action.overlap((ctx) =>
-									configure.hideGame({ game: activeGame.game, hidden: !activeGame.hidden }, ctx),
-								);
-								sheet.close();
+								void action
+									.overlap((ctx) =>
+										configure.hideGame({ game: activeGame.game, hidden: !activeGame.hidden }, ctx),
+									)
+									.then((res) => {
+										if (res.kind === "done") sheet.close();
+									});
 							}}
 						/>
 						<ActionRow

@@ -60,6 +60,12 @@ export function validateGameHtmlOnServer(
 	const strictSandboxGuard = options.strictSandboxGuard !== false;
 	const enforcePerformanceBudget = options.enforcePerformanceBudget !== false;
 
+	// 0. Fast size pre-check before any parser/regex work (protects against oversized DoS inputs)
+	const byteLen = Buffer.byteLength(html, "utf8");
+	if (byteLen > maxHtmlKb * 1024) {
+		return `GAME GUARDRAIL REJECTED — HTML is ${Math.round(byteLen / 1024)} KB (limit: ${maxHtmlKb} KB). Keep assets compact.`;
+	}
+
 	// 1. Real V8 SyntaxError check on every inline <script> (and unclosed <script> detection)
 	const syntaxErrs = checkScriptsSyntaxV8(html);
 	for (const d of syntaxErrs) {
@@ -80,11 +86,7 @@ export function validateGameHtmlOnServer(
 		}
 	}
 
-	// 4. Size (UTF-8 bytes) & 60-FPS performance guardrails
-	const byteLen = Buffer.byteLength(html, "utf8");
-	if (byteLen > maxHtmlKb * 1024) {
-		problems.push(`HTML is ${Math.round(byteLen / 1024)} KB (limit: ${maxHtmlKb} KB). Keep assets compact.`);
-	}
+	// 4. 60-FPS performance guardrails
 	if (enforcePerformanceBudget && byteLen > 1500) {
 		for (const trap of PERF_TRAPS) {
 			if (trap.re.test(html)) problems.push(trap.msg);

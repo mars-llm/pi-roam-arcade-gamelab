@@ -4,7 +4,7 @@
 
 import { Button, Container, IconButton, Tabs } from "@earendil-works/elanor-react";
 import { ArrowBackIcon, HostedView, RefreshIcon, SmartToyIcon, TitleRow } from "@earendil-works/pi-roam/v1/web";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { LANGUAGES } from "./client-utils.ts";
 import type { GameId, RobotId } from "./contract.ts";
 import { GameFrame } from "./game-frame.tsx";
@@ -49,6 +49,8 @@ export function ParentView({
 	const playingRow = playingGameId === null ? undefined : games.rows.find((g) => g.game === playingGameId);
 	const languageLabel = LANGUAGES.find((l) => l.value === settings.language)?.label ?? settings.language;
 
+	const closePlayer = useEffectEvent(() => route.replace(tabRoute("games")));
+
 	useEffect(() => {
 		if (playingGameId === null) return;
 		const previousFocus = document.activeElement as HTMLElement | null;
@@ -56,7 +58,7 @@ export function ParentView({
 		dialog?.querySelector<HTMLElement>("button")?.focus();
 		const onKey = (e: KeyboardEvent) => {
 			if (e.key === "Escape") {
-				route.replace(tabRoute("games"));
+				closePlayer();
 				return;
 			}
 			if (e.key === "Tab" && dialog) {
@@ -82,7 +84,7 @@ export function ParentView({
 			window.removeEventListener("keydown", onKey);
 			previousFocus?.focus?.();
 		};
-	}, [playingGameId, route]);
+	}, [playingGameId]);
 
 	const chatNode =
 		session === null ? (

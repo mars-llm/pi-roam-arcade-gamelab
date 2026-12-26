@@ -22,9 +22,9 @@ import type { SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { isBlockedIpAddress, validateOutboundServiceUrl } from "../audit.ts";
 import { RobotId, RobotKind } from "../contract.ts";
 
-/** Matches safe external relative asset paths (`packs/...` or `gen/...`). */
+/** Matches safe external relative asset paths (`packs/...` or `gen/...`, bounded to prevent ReDoS). */
 export const SAFE_EXTERNAL_ASSET_RE =
-	/(?<![a-zA-Z0-9_-])(?:packs|gen)\/[^"'`\s<>?#\\]+?\.(?:png|jpg|jpeg|webp|svg|mp3|ogg|wav|js)/gi;
+	/(?<![a-zA-Z0-9_-])(?:packs|gen)\/[^"'`\s<>?#\\]{1,256}?\.(?:png|jpg|jpeg|webp|svg|mp3|ogg|wav|js)/gi;
 
 /** Matches forged Pixel Forge PNG references (either bare `pf-<16hex>.png` or template-built `${FORGE}/pf-<16hex>.png`). */
 export const FORGED_PNG_NAME_RE = /^pf-([0-9a-f]{16})\.png$/i;
@@ -84,10 +84,13 @@ export async function safeOutboundRequest(
 		readonly timeoutMs?: number;
 		readonly maxBytes?: number;
 		readonly prefixOnly?: boolean;
+		readonly allowQuery?: boolean;
+		readonly signal?: AbortSignal;
 	} = {},
 ): Promise<SafeOutboundResponse | null> {
-	const safe = validateOutboundServiceUrl(rawUrl);
+	const safe = validateOutboundServiceUrl(rawUrl, { allowQuery: options.allowQuery === true });
 	if (!safe) return null;
+	if (options.signal?.aborted) return null;
 	let parsed: URL;
 	try {
 		parsed = new URL(safe);
@@ -101,11 +104,24 @@ export async function safeOutboundRequest(
 
 	return new Promise<SafeOutboundResponse | null>((resolve) => {
 		let settled = false;
+		let reqRef: http.ClientRequest | null = null;
+		const onAbort = () => {
+			reqRef?.destroy();
+			finish(null);
+		};
+		const deadline = setTimeout(() => {
+			reqRef?.destroy();
+			finish(null);
+		}, timeoutMs);
+		deadline.unref?.();
 		const finish = (val: SafeOutboundResponse | null) => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(deadline);
+			options.signal?.removeEventListener("abort", onAbort);
 			resolve(val);
 		};
+		options.signal?.addEventListener("abort", onAbort, { once: true });
 
 		const safeLookup: typeof dnsLookupCallback = ((hostname: string, opts: unknown, cb: unknown) => {
 			const callback = (typeof opts === "function" ? opts : cb) as (
@@ -175,6 +191,7 @@ export async function safeOutboundRequest(
 				res.on("error", () => finish(null));
 			},
 		);
+		reqRef = req;
 		req.on("timeout", () => {
 			req.destroy();
 			finish(null);
@@ -186,7 +203,11 @@ export async function safeOutboundRequest(
 }
 
 /** Fetches JSON with socket-level SSRF DNS validation and strict response byte cap. */
-export async function fetchBoundedJson<T>(url: string, init: RequestInit, maxBytes: number): Promise<T | null> {
+export async function fetchBoundedJson<T>(
+	url: string,
+	init: RequestInit & { readonly allowQuery?: boolean },
+	maxBytes: number,
+): Promise<T | null> {
 	const headers: Record<string, string> = {};
 	if (init.headers) {
 		for (const [k, v] of new Headers(init.headers).entries()) headers[k] = v;
@@ -197,6 +218,8 @@ export async function fetchBoundedJson<T>(url: string, init: RequestInit, maxByt
 		body: typeof init.body === "string" ? init.body : undefined,
 		timeoutMs: 10_000,
 		maxBytes,
+		allowQuery: init.allowQuery === true,
+		signal: init.signal ?? undefined,
 	});
 	if (!res || !res.ok) return null;
 	return JSON.parse(res.body.toString("utf8")) as T;

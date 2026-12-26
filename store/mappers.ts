@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
 // Shared row mappers, transaction helpers, privacy-name collector, and live query definitions for `ArcadeStore`.
 
+import { createHash } from "node:crypto";
 import {
 	and,
 	type EpochMs,
@@ -47,8 +48,13 @@ import {
 	Speeches,
 	Studios,
 	Surprises,
+	UpgradeSnapshots,
 	Upgrades,
 } from "./schema.ts";
+
+export function sha256Hex(text: string): string {
+	return createHash("sha256").update(text, "utf8").digest("hex");
+}
 
 export type StoreSelf = PiStoreSelf<PiRoamPrincipal>;
 
@@ -73,6 +79,7 @@ export function openStoreTables(self: StoreSelf) {
 		preferences: self.table(Preferences),
 		audits: self.table(Audits),
 		forgedAssets: self.table(ForgedAssets),
+		upgradeSnapshots: self.table(UpgradeSnapshots),
 	};
 }
 
@@ -283,7 +290,13 @@ export function buildStoreHelpers(tables: StoreTables) {
 	};
 
 	const firstStudio = async (tx: Tx) => {
-		const [row] = (await tx.page(studios, query(Studios), 1)).items;
+		const [row] = (
+			await tx.page(
+				studios,
+				query(Studios).orderBy((r) => r.studio, "asc"),
+				1,
+			)
+		).items;
 		return row;
 	};
 
@@ -409,6 +422,28 @@ export function buildStoreQueries(self: StoreSelf, tables: StoreTables) {
 					query(Games)
 						.where((r) => and(eq(r.robot, robot), lt(r.updatedAt, before)))
 						.orderBy((r) => r.updatedAt, "desc"),
+			},
+		),
+		gameMeta: self.queries(
+			games,
+			{
+				map: (r) => ({
+					robot: r.robot,
+					game: r.game,
+					title: r.title,
+					tags: r.tags.items,
+					autoImprove: r.autoImprove,
+					lastRunDateKey: r.lastRunDateKey,
+					lastRunOutcome: r.lastRunOutcome,
+				}),
+				reads: ["robot", "game", "title", "tags", "autoImprove", "lastRunDateKey", "lastRunOutcome"],
+			},
+			{
+				ofRobot: ({ robot }: { robot: RobotId }) =>
+					query(Games)
+						.where((r) => eq(r.robot, robot))
+						.orderBy((r) => r.updatedAt, "desc"),
+				armed: (_args: Record<string, never>) => query(Games).where((r) => eq(r.autoImprove, true)),
 			},
 		),
 		speeches: self.queries(

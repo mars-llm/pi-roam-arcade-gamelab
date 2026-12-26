@@ -21,7 +21,6 @@
 //
 // A service without interim transcripts interrupts at the final (after the utterance), by the same rule.
 import { isStopCommand } from "./speech-text.ts";
-import { voiceMessage } from "./transcripts.ts";
 
 /** What the engine knows when words arrive. */
 export type InterruptionState = {
@@ -183,9 +182,9 @@ export class Interruption {
 	#consider(text: string, utterance: Utterance): void {
 		if (!meaningful(text) || (!utterance.cut && !utterance.stopped && this.#echo(text, utterance))) return;
 		const state = this.#deps.state();
-		const addressed = voiceMessage(text, state.chatMode, state.agentName).interrupts || isStopCommand(text);
 		const cut = state.speaking && !utterance.cut;
-		const stop = state.busy && addressed && !utterance.stopped && !this.#heldStopped;
+		// Never abort an active 1-4 minute game build on normal spoken interims or short echo — only explicit stop commands abort the run; normal speech cuts local TTS and steers via `whenBusy: "steer"`.
+		const stop = state.busy && isStopCommand(text) && !utterance.stopped && !this.#heldStopped;
 		if (!cut && !stop) return;
 		utterance.cut ||= cut;
 		utterance.stopped ||= stop;

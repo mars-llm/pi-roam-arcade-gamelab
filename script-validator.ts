@@ -116,43 +116,128 @@ type InlineScriptBlock = {
 	readonly isModule: boolean;
 };
 
-/** Replaces HTML comments with whitespace (preserving newlines so reported line numbers stay exact). */
-function maskHtmlComments(html: string): string {
-	return html.replace(/<!--[\s\S]*?(?:--!?>|$)/g, (m) => m.replace(/[^\n]/g, " "));
-}
+/**
+ * Single-pass O(N) HTML `<script>` scanner: skips HTML comments ONLY outside `<script>`/`<style>` bodies
+ * (preventing both quadratic `<script ` ReDoS and false positives on `"<!--"` inside JS strings).
+ */
+function scanHtmlScripts(html: string): {
+	readonly blocks: readonly InlineScriptBlock[];
+	readonly unclosedLine: number | null;
+} {
+	const blocks: InlineScriptBlock[] = [];
+	const lower = html.toLowerCase();
+	const n = html.length;
+	let pos = 0;
+	let line = 1;
 
-/** Detects truncated/unclosed `<script>` tags in HTML (after masking HTML comments). */
-export function findUnclosedScriptLine(html: string): number | null {
-	const masked = maskHtmlComments(html);
-	const stripped = masked.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, (m) => m.replace(/[^\n]/g, " "));
-	const m = /<script\b[^>]*>/i.exec(stripped);
-	if (!m) return null;
-	return stripped.slice(0, m.index).split("\n").length;
-}
-
-/** Extracts inline JavaScript blocks (handles `; charset=...` MIME params, HTML comments, and `</script >` whitespace). */
-export function extractInlineScripts(html: string): readonly InlineScriptBlock[] {
-	const out: InlineScriptBlock[] = [];
-	const masked = maskHtmlComments(html);
-	const re = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
-	for (const m of masked.matchAll(re)) {
-		const attrs = m[1] ?? "";
-		const code = m[2] ?? "";
-		if (/\bsrc\s*=/i.test(attrs)) continue;
-		const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
-		const rawType =
-			(typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-		let isModule = false;
-		if (rawType !== "") {
-			if (rawType === "module") isModule = true;
-			else if (rawType !== "text/javascript" && rawType !== "application/javascript") continue;
+	const advanceTo = (target: number) => {
+		for (let i = pos; i < target; i++) {
+			if (html.charCodeAt(i) === 10) line++;
 		}
-		if (!code.trim()) continue;
-		const prefix = masked.slice(0, m.index ?? 0);
-		const startLine = prefix.split("\n").length;
-		out.push({ code, startLine, isModule });
+		pos = target;
+	};
+
+	while (pos < n) {
+		const lt = lower.indexOf("<", pos);
+		if (lt < 0) break;
+		advanceTo(lt);
+
+		// Skip HTML comments outside script/style bodies
+		if (lower.startsWith("<!--", pos)) {
+			const endStd = lower.indexOf("-->", pos + 4);
+			const endBang = lower.indexOf("--!>", pos + 4);
+			let end = -1;
+			let len = 0;
+			if (endStd >= 0 && (endBang < 0 || endStd <= endBang)) {
+				end = endStd;
+				len = 3;
+			} else if (endBang >= 0) {
+				end = endBang;
+				len = 4;
+			}
+			if (end < 0) break;
+			advanceTo(end + len);
+			continue;
+		}
+
+		// Skip `<style>...</style>` raw text cleanly
+		if (lower.startsWith("<style", pos)) {
+			const after = lower.charCodeAt(pos + 6);
+			if (Number.isNaN(after) || after <= 32 || after === 62 || after === 47) {
+				const openEnd = html.indexOf(">", pos + 6);
+				if (openEnd < 0) break;
+				const closeIdx = lower.indexOf("</style", openEnd + 1);
+				if (closeIdx < 0) break;
+				const closeEnd = html.indexOf(">", closeIdx + 7);
+				if (closeEnd < 0) break;
+				advanceTo(closeEnd + 1);
+				continue;
+			}
+		}
+
+		if (lower.startsWith("<script", pos)) {
+			const after = lower.charCodeAt(pos + 7);
+			if (after <= 32 || after === 62 || after === 47) {
+				const startLine = line;
+				const openEnd = html.indexOf(">", pos + 7);
+				if (openEnd < 0) return { blocks, unclosedLine: startLine };
+				const attrs = html.slice(pos + 7, openEnd);
+				// Find matching `</script` followed by whitespace or `>`
+				let searchFrom = openEnd + 1;
+				let closeStart = -1;
+				let closeEnd = -1;
+				while (searchFrom < n) {
+					const cand = lower.indexOf("</script", searchFrom);
+					if (cand < 0) break;
+					let p = cand + 8;
+					while (p < n && lower.charCodeAt(p) <= 32) p++;
+					if (p < n && lower.charCodeAt(p) === 62) {
+						closeStart = cand;
+						closeEnd = p + 1;
+						break;
+					}
+					searchFrom = cand + 8;
+				}
+				if (closeStart < 0) return { blocks, unclosedLine: startLine };
+
+				const code = html.slice(openEnd + 1, closeStart);
+				if (!/\bsrc\s*=/i.test(attrs)) {
+					const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+					const rawType =
+						(typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+					let isModule = false;
+					let keep = true;
+					if (rawType !== "") {
+						if (rawType === "module") isModule = true;
+						else if (rawType !== "text/javascript" && rawType !== "application/javascript") keep = false;
+					}
+					if (keep && code.trim()) {
+						// Compute exact start line of `code`
+						let codeLine = startLine;
+						for (let i = pos; i <= openEnd; i++) {
+							if (html.charCodeAt(i) === 10) codeLine++;
+						}
+						blocks.push({ code, startLine: codeLine, isModule });
+					}
+				}
+				advanceTo(closeEnd);
+				continue;
+			}
+		}
+
+		advanceTo(pos + 1);
 	}
-	return out;
+	return { blocks, unclosedLine: null };
+}
+
+/** Detects truncated/unclosed `<script>` tags in HTML (O(N) linear pass). */
+export function findUnclosedScriptLine(html: string): number | null {
+	return scanHtmlScripts(html).unclosedLine;
+}
+
+/** Extracts inline JavaScript blocks (O(N) linear pass; handles `; charset=...` MIME params and `</script >`). */
+export function extractInlineScripts(html: string): readonly InlineScriptBlock[] {
+	return scanHtmlScripts(html).blocks;
 }
 
 /** Lightweight JS tokenizer (comments, strings, template literals with `${}` interpolation, regex literals, multi-char ops). */
@@ -654,12 +739,33 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 			continue;
 		}
 
-		// Handle `class [Name] [extends Base] { ... }`: class bodies (fields & methods) evaluate per-instance (deferred)
-		if (t.kind === "id" && t.text === "class") {
-			let p = k + 1;
-			while (p < tokens.length && tokens[p]!.text !== "{") p++;
-			if (tokens[p]?.text === "{") {
-				pendingFnBlock = { deferred: true, params: new Set() };
+		// Handle `class [Name] [extends Base] { ... }` ONLY when real class keyword (never `o.class` or `{ class: 1 }`)
+		if (
+			t.kind === "id" &&
+			t.text === "class" &&
+			tokens[k - 1]?.text !== "." &&
+			tokens[k - 1]?.text !== "?." &&
+			tokens[k + 1]?.text !== ":" &&
+			tokens[k + 1]?.text !== ";" &&
+			tokens[k + 1]?.text !== "," &&
+			tokens[k + 1]?.text !== ")" &&
+			tokens[k + 1]?.text !== "]"
+		) {
+			const nextTok = tokens[k + 1];
+			if (nextTok && (nextTok.kind === "id" || nextTok.text === "{")) {
+				let p = k + 1;
+				const limit = Math.min(tokens.length, k + 64);
+				while (p < limit && tokens[p]!.text !== "{" && tokens[p]!.text !== ";") {
+					if ((tokens[p]!.text === "(" || tokens[p]!.text === "[") && matchClose[p]! >= 0) {
+						p = matchClose[p]! + 1;
+						continue;
+					}
+					p++;
+				}
+				if (p < limit && tokens[p]?.text === "{") {
+					pendingFnBlock = { deferred: true, params: new Set() };
+					k = p - 1;
+				}
 			}
 			continue;
 		}

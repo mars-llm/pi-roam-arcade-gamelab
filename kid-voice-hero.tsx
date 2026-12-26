@@ -134,6 +134,8 @@ export function VoiceHero({
 		if (!text || !magic.canSend || magic.actionPending || sendingTypedRef.current) return;
 		sendingTypedRef.current = true;
 		try {
+			// Mute any active open-mic utterance so stale voice interim cannot race with the typed message.
+			if (engine.running && !engine.muted) engine.setMuted(true);
 			if (speechOutput) engine.playTypedReaction(text);
 			else engine.clearReplyText(text);
 			const ok = await magic.sendToRobot(text);
@@ -378,9 +380,9 @@ function useVoice(
 	const [, changed] = useReducer((count: number) => count + 1, 0);
 	const { overlap: run } = useAction(feed);
 	const { overlap: room } = useAction(play);
-	const now = useRef({ feed, settings, run, room, ttsDictionary });
+	const now = useRef({ feed, settings, run, room, ttsDictionary, speechOutput });
 	useLayoutEffect(() => {
-		now.current = { feed, settings, run, room, ttsDictionary };
+		now.current = { feed, settings, run, room, ttsDictionary, speechOutput };
 	});
 	const instantCache = useMemo(() => new InstantVoiceCache(), []);
 	useEffect(() => () => instantCache.dispose(), [instantCache]);
@@ -417,7 +419,7 @@ function useVoice(
 					};
 				},
 				changed,
-				() => true,
+				() => Boolean(now.current.feed?.can.send?.submit),
 				instantCache,
 			),
 		[play, instantCache],
@@ -432,7 +434,10 @@ function useVoice(
 
 	useEffect(() => {
 		engine.setSpeechOutputEnabled(speechOutput);
-	}, [engine, speechOutput]);
+		if (speechReady && speechOutput && engine.running) {
+			engine.startSpeakerOnly();
+		}
+	}, [engine, speechOutput, speechReady]);
 
 	useEffect(() => {
 		engine.setPlaying(playing);
@@ -444,8 +449,9 @@ function useVoice(
 
 	useEffect(() => {
 		engine.setAutoMuteAfterUtterance(true);
-		if (speechReady && speechOutput) {
-			engine.startSpeakerOnly();
+		if (speechReady) {
+			if (now.current.speechOutput) engine.startSpeakerOnly();
+			else engine.startTextOnly();
 			const touched = () => {
 				if (engine.audioBlocked) engine.unblock();
 				else if (engine.speechOutputEnabled) engine.unlockAudio();
@@ -458,7 +464,7 @@ function useVoice(
 		}
 		engine.startTextOnly();
 		return () => engine.stop();
-	}, [engine, speechReady, speechOutput]);
+	}, [engine, speechReady]);
 
 	useEffect(() => {
 		void feed;

@@ -209,5 +209,25 @@ describe("script-validator.ts & server-validator.ts", () => {
 		assert.ok(detectHtmlScriptDefects(selfTdz).some((d) => d.kind === "tdz" && d.message.includes('"x"')));
 		const deferredSelf = `<!doctype html><html><body><script>const f = () => f(); void f;</script></body></html>`;
 		assert.deepEqual(detectHtmlScriptDefects(deferredSelf), []);
+
+		// 9. O(N) on 540 KB `o.class;` and unclosed `<script ` payloads, plus `o.class` must not mask a following TDZ
+		const t1 = performance.now();
+		detectTdzDefects("o.class;\n".repeat(60_000));
+		detectHtmlScriptDefects("<script ".repeat(50_000));
+		assert.ok(performance.now() - t1 < 500, "o.class and <script scans must stay linear O(N)");
+
+		const oClassThenTdz = `<!doctype html><html><body><script>
+			const o = { class: 1 };
+			void o.class;
+			{ const a = laterVal; const laterVal = 2; void a; }
+		</script></body></html>`;
+		assert.ok(
+			detectHtmlScriptDefects(oClassThenTdz).some((d) => d.kind === "tdz" && d.message.includes('"laterVal"')),
+			"o.class property access must not suppress TDZ in the following block",
+		);
+
+		// 10. HTML comment token inside JS string must NOT cause false-positive unclosed <script>
+		const commentInString = `<!doctype html><html><body><script>const s = "<!-- not a comment"; void s; requestAnimationFrame(() => {});</script></body></html>`;
+		assert.equal(validateGameHtmlOnServer(commentInString), null);
 	});
 });

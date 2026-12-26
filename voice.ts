@@ -18,7 +18,9 @@ import { arcadePlugin } from "./plugin.ts";
 import { resolveSafeOutboundUrl } from "./server/http-utils.ts";
 import { speechAt, withToken } from "./speech.ts";
 
-const COMMANDS = new Set(["reset", "vad", "config", "speak", "cancel"]);
+const OWNER_COMMANDS = new Set(["reset", "vad", "config", "speak", "cancel"]);
+const GUEST_COMMANDS = new Set(["reset", "vad"]);
+const PERMANENT_UPSTREAM_CODES = new Set([1008, 4401, 4403]);
 const MAX_PAYLOAD = 64 * 1024;
 const MAX_UPSTREAM_FRAME = 512 * 1024;
 const MAX_BUFFERED_BYTES = 256 * 1024;
@@ -100,10 +102,11 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 		bumpCount(activeByRobot, robotKey, -1);
 	};
 
-	// Track premature disconnects AND buffer early text commands during async setup awaits so nothing drops or leaks.
+	// Track premature disconnects AND buffer early commands/audio during async setup awaits so nothing drops or leaks.
 	let clientClosedEarly = false;
-	const early: string[] = [];
+	const early: (string | Uint8Array<ArrayBuffer>)[] = [];
 	let earlyBytes = 0;
+	let allowedCommands: ReadonlySet<string> = OWNER_COMMANDS;
 	let upstream: WebSocket | null = null;
 	let safeSendUpstream: ((payload: string | Uint8Array<ArrayBuffer>) => void) | null = null;
 	socket.on("close", () => {
@@ -117,7 +120,13 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 	socket.on("message", (data: Buffer | ArrayBuffer | Buffer[], binary: boolean) => {
 		const buf = normalizeFrame(data);
 		if (binary) {
-			safeSendUpstream?.(Uint8Array.from(buf));
+			const frame = Uint8Array.from(buf);
+			if (upstream !== null && upstream.readyState === WebSocket.OPEN && safeSendUpstream !== null) {
+				safeSendUpstream(frame);
+			} else if (early.length < MAX_EARLY_MSGS && earlyBytes + frame.byteLength <= MAX_EARLY_BYTES) {
+				early.push(frame);
+				earlyBytes += frame.byteLength;
+			}
 			return;
 		}
 		const text = buf.toString("utf8");
@@ -127,7 +136,7 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 		} catch {
 			return;
 		}
-		if (typeof type !== "string" || !COMMANDS.has(type)) return;
+		if (typeof type !== "string" || !allowedCommands.has(type)) return;
 		if (upstream !== null && upstream.readyState === WebSocket.OPEN && safeSendUpstream !== null) {
 			safeSendUpstream(text);
 		} else if (early.length < MAX_EARLY_MSGS && earlyBytes + text.length <= MAX_EARLY_BYTES) {
@@ -156,7 +165,7 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 		safeSpeechUrl = await resolveSafeOutboundUrl(speech.url);
 		if (!safeSpeechUrl) {
 			releaseQuota();
-			socket.close(1011, "Invalid speech service URL");
+			socket.close(4403, "Invalid speech service URL");
 			return;
 		}
 		name = await personName(ctx, principal.person);
@@ -169,8 +178,11 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 	}
 	if (clientClosedEarly) return;
 
-	// Derive participant role strictly from actual ticks (`configure` -> owner, else participant).
-	const role = withTicks(ref, "configure") !== undefined ? "owner" : "participant";
+	// Derive room role strictly from actual ticks (`participate` -> owner so kids can speak/cancel in their own lab; read-only viewers -> guest).
+	const canParticipate = withTicks(ref, "participate") !== undefined;
+	const role = canParticipate ? "owner" : "guest";
+	allowedCommands = canParticipate ? OWNER_COMMANDS : GUEST_COMMANDS;
+	const safeHeaderName = encodeURIComponent(Array.from(name).slice(0, 64).join(""));
 	try {
 		upstream = await withToken(
 			speech,
@@ -181,7 +193,7 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 						Authorization: `Bearer ${token}`,
 						"X-Room": roomOf(robot!),
 						"X-Participant-Id": principal.person.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "person",
-						"X-Participant-Name": encodeURIComponent(name.slice(0, 64)),
+						"X-Participant-Name": safeHeaderName,
 						"X-Participant-Role": role,
 					},
 				} as unknown as string[]),
@@ -233,7 +245,17 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 	};
 	liveUpstream.addEventListener("open", () => {
 		clearTimeout(connectTimer);
-		for (const command of early.splice(0)) safeSendUpstream?.(command);
+		for (const item of early.splice(0)) {
+			if (typeof item === "string") {
+				try {
+					const t = (JSON.parse(item) as { type?: unknown }).type;
+					if (typeof t !== "string" || !allowedCommands.has(t)) continue;
+				} catch {
+					continue;
+				}
+			}
+			safeSendUpstream?.(item);
+		}
 		earlyBytes = 0;
 	});
 	liveUpstream.addEventListener("message", (event) => {
@@ -253,7 +275,10 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 			close();
 		}
 	});
-	liveUpstream.addEventListener("close", () => close(1011, "Speech service closed"));
+	liveUpstream.addEventListener("close", (event) => {
+		const code = PERMANENT_UPSTREAM_CODES.has(event.code) ? event.code : 1011;
+		close(code, event.reason || "Speech service closed");
+	});
 	liveUpstream.addEventListener("error", () => close(1011, "Speech service failed"));
 	socket.on("close", () => close());
 	socket.on("error", () => close());

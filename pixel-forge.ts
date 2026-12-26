@@ -15,6 +15,12 @@ import { AN_B64, AT_B64, WASM_B64 } from "./pixel-forge-data.ts";
 
 const MAX_PNG_DIM = 1024;
 const MAX_PNG_INFLATE_BYTES = 16 * 1024 * 1024;
+const FORGE_CACHE_VERSION = createHash("sha256")
+	.update(WASM_B64)
+	.update(AT_B64)
+	.update(AN_B64)
+	.digest("hex")
+	.slice(0, 8);
 
 type RgbaTuple = readonly [number, number, number, number];
 type RolePalette = readonly [
@@ -230,7 +236,22 @@ function getWasmRuntime(): Promise<WasmRuntime> {
 			const wasmBytes = Buffer.from(WASM_B64, "base64");
 			const atBytes = Buffer.from(AT_B64, "base64");
 			const anBytes = Buffer.from(AN_B64, "base64");
-			const memory = new WebAssembly.Memory({ initial: 4 });
+			if (
+				wasmBytes.byteLength < 8 ||
+				wasmBytes[0] !== 0x00 ||
+				wasmBytes[1] !== 0x61 ||
+				wasmBytes[2] !== 0x73 ||
+				wasmBytes[3] !== 0x6d
+			) {
+				throw new Error("pixel-forge: invalid WASM binary header");
+			}
+			if (atBytes.subarray(0, 4).toString("ascii") !== "AT40" || atBytes.byteLength > OFF_AN_W - OFF_AT_W) {
+				throw new Error(`pixel-forge: invalid AT40 weight payload (${atBytes.byteLength} bytes)`);
+			}
+			if (anBytes.subarray(0, 4).toString("ascii") !== "AN40" || anBytes.byteLength > OFF_INP - OFF_AN_W) {
+				throw new Error(`pixel-forge: invalid AN40 weight payload (${anBytes.byteLength} bytes)`);
+			}
+			const memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });
 			const table = new WebAssembly.Table({ initial: 0, element: "anyfunc" });
 			const sp = new WebAssembly.Global({ value: "i32", mutable: true }, 262144);
 			const { instance } = await WebAssembly.instantiate(wasmBytes, {
@@ -1041,15 +1062,22 @@ export async function forgePixelAsset(
 	const actions: ForgeAction[] =
 		req.actions && req.actions.length > 0 ? [...new Set(req.actions)] : ["walk", "jump", "attack"];
 	const paletteName = req.palette ?? (req.kind === "autotile" ? "overworld_moss" : "hero_orange");
-	const customColors = req.customColors ? [...req.customColors] : [];
+	const customColors = req.customColors ? req.customColors.map((c) => c.trim().replace(/^#/, "").toLowerCase()) : [];
 	const cachePaletteKey =
 		req.kind === "quantize" && req.palette === undefined && customColors.length === 0 ? "__source__" : paletteName;
 	const sourcePath = (req.sourcePath ?? "").trim().replace(/^\/+/, "");
 
+	let quantizeSrcBuf: Buffer | null = null;
+	let quantizeSrcHash: string | null = null;
 	if (req.kind === "quantize") {
 		if (!sourcePath || sourcePath.includes("..") || !/^(?:packs|gen|pf-)[A-Za-z0-9._/@ -]+\.png$/i.test(sourcePath)) {
 			throw new Error("pixel-forge: sourcePath must be a valid local PNG path");
 		}
+		quantizeSrcBuf = options.readSourcePng ? await options.readSourcePng(sourcePath) : null;
+		if (quantizeSrcBuf === null) {
+			throw new Error(`pixel-forge: source PNG not found: ${sourcePath}`);
+		}
+		quantizeSrcHash = createHash("sha256").update(quantizeSrcBuf).digest("hex").slice(0, 16);
 	}
 
 	const frameNames: string[] =
@@ -1064,7 +1092,7 @@ export async function forgePixelAsset(
 	const hashKey = createHash("sha256")
 		.update(
 			JSON.stringify({
-				v: "pf1",
+				v: FORGE_CACHE_VERSION,
 				kind: req.kind,
 				frameSize,
 				material: req.kind === "autotile" ? material : null,
@@ -1074,6 +1102,7 @@ export async function forgePixelAsset(
 				customColors,
 				seed: req.kind === "quantize" ? null : seed,
 				sourcePath: req.kind === "quantize" ? sourcePath : null,
+				sourceHash: quantizeSrcHash,
 			}),
 		)
 		.digest("hex")
@@ -1149,11 +1178,7 @@ export async function forgePixelAsset(
 			}
 		}
 	} else {
-		const srcBuf = options.readSourcePng ? await options.readSourcePng(sourcePath) : null;
-		if (srcBuf === null) {
-			throw new Error(`pixel-forge: source PNG not found: ${sourcePath}`);
-		}
-		const decoded = decodePngRgba(srcBuf);
+		const decoded = decodePngRgba(quantizeSrcBuf!);
 		const quantized = quantizeRgbaToRoles(decoded.rgba, decoded.width, decoded.height, frameSize);
 		if (req.palette === undefined && customColors.length === 0) {
 			palette = quantized.customPalette;
@@ -1260,7 +1285,7 @@ let rtP=null;
 function ready(){
 if(!rtP){
 rtP=(async()=>{
-const mem=new WebAssembly.Memory({initial:4});
+const mem=new WebAssembly.Memory({initial:4,maximum:4});
 const tbl=new WebAssembly.Table({initial:0,element:"anyfunc"});
 const sp=new WebAssembly.Global({value:"i32",mutable:true},262144);
 const {instance}=await WebAssembly.instantiate(b64u8(WASM_B64),{env:{__linear_memory:mem,__indirect_function_table:tbl,__stack_pointer:sp}});
