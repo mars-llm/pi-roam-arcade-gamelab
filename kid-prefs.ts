@@ -76,7 +76,8 @@ export function useKidBranding(lab: WorkspaceId, robot: RobotId, child: string, 
 			document.head.appendChild(manifestEl);
 		}
 		manifestEl.setAttribute("crossorigin", "use-credentials");
-		manifestEl.setAttribute("href", `${MANIFEST_PATH}/${lab}/${robot}`);
+		const startPath = `${window.location.pathname}${window.location.search}`;
+		manifestEl.setAttribute("href", `${MANIFEST_PATH}/${lab}/${robot}?start=${encodeURIComponent(startPath)}`);
 		return () => {
 			document.title = prevTitle;
 			if (created) {

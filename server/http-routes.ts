@@ -575,9 +575,11 @@ async function dynamicManifestRoute(request: HttpRequest, ctx: Ctx): Promise<Htt
 		kind: "json",
 		status: 200,
 		value: {
+			id: `/gamelab/${auth.robot}`,
 			name,
 			short_name: s.robot || "GameLab",
 			display: "standalone",
+			scope: "/",
 			background_color: bg,
 			theme_color: bg,
 			start_url: safeStart,
