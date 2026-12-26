@@ -1,361 +1,329 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
-// Speech output: one PCM stream per spoken answer, scheduled back-to-back on the playback AudioContext through
-// a voice EQ/compressor chain (high-pass 150 Hz, low-pass 7.2 kHz, +3.5 dB presence at 2.6 kHz, compressor, gain 0.98)
-// and fed to the barge-in reference bus (covering both agent speech and other room participants).
-// Adaptive underrun rebuffering + a stalled-context watchdog keep playback crisp on mobile & Chromebook browsers.
+// Web Audio PCM playback scheduler with voice EQ/compressor chain, instant filler handoff,
+// adaptive underrun rebuffering, barge-in reference tap, and stalled-context watchdog.
 
-// Low-latency 100 ms initial prebuffer (down from 400 ms, saving 300 ms per reply);
-// adaptive `pcmRebufferSeconds` still protects automatically if Wi-Fi ever jitters.
-const pcmInitialPrebufferSeconds = 0.1;
-/** How far ahead a person's audio is scheduled when its stream starts: room relay jitter. */
-const humanPrebufferSeconds = 0.15;
-/** Each underrun of a person's audio adds this much delay, up to the most: a jittery link settles on enough. */
-const humanPrebufferStepSeconds = 0.1;
-const humanPrebufferMaxSeconds = 0.6;
-const pcmScheduleLeadSeconds = 0.02;
-/**
- * After an underrun of the agent's speech, the next chunk is scheduled this far ahead (more with each underrun, up to
- * the most), so the chunks after it join without gaps instead of each arriving just too late.
- */
-const pcmRebufferSeconds = 0.15;
-const pcmRebufferStepSeconds = 0.1;
-const pcmRebufferMaxSeconds = 0.5;
-/** A stream not finished this long after its last scheduled audio is taken as finished. */
-const WATCHDOG_SLACK_MS = 2000;
+const INITIAL_PREBUFFER_SEC = 0.1;
+const SCHEDULE_LEAD_SEC = 0.02;
+const REBUFFER_BASE_SEC = 0.15;
+const REBUFFER_STEP_SEC = 0.1;
+const REBUFFER_MAX_SEC = 0.5;
+const FILLER_BREATH_SEC = 0.04;
+const HUMAN_PREBUFFER_SEC = 0.15;
+const HUMAN_PREBUFFER_STEP_SEC = 0.1;
+const HUMAN_PREBUFFER_MAX_SEC = 0.6;
+const WATCHDOG_MARGIN_MS = 2000;
+const POST_SPEECH_MIC_GUARD_MS = 500;
 
 export type PlaybackDeps = {
-	log: (message: string) => void;
-	setMicInputBlockedUntil: (time: number) => void;
-	onSpeakingChange: (speaking: boolean) => void;
-	onPlaybackAudio: (samples: Float32Array, sampleRate: number) => void;
-	/** The watchdog ended a stream whose context does not run. */
-	onStalled: (context: AudioContext) => void;
-	/** The playback context changed state (also called once when it is created). */
-	onContextState: (context: AudioContext) => void;
+	readonly log: (message: string) => void;
+	readonly setMicInputBlockedUntil: (timestampMs: number) => void;
+	readonly onSpeakingChange: (speaking: boolean) => void;
+	readonly onPlaybackAudio: (samples: Float32Array, sampleRate: number) => void;
+	readonly onStalled: (context: AudioContext) => void;
+	readonly onContextState: (context: AudioContext) => void;
 };
 
-interface ActivePcmStream {
-	generation: number;
-	sampleRate: number;
-	nextPlayTime: number | undefined;
-	pendingSources: number;
-	doneRequested: boolean;
-	finishResolve: (() => void) | undefined;
-	nodes: AudioNode[];
-	lastChunkWallTime: number | undefined;
+type PcmStreamState = {
+	readonly sampleRate: number;
+	nextStartSec: number | undefined;
+	activeSources: number;
+	finishRequested: boolean;
+	resolveFinish: (() => void) | undefined;
+	readonly chainNodes: AudioNode[];
+	lastArrivalMs: number | undefined;
 	underruns: number;
 	chunks: number;
-	afterFiller: boolean;
-	watchdog: ReturnType<typeof setTimeout> | undefined;
+	followedFiller: boolean;
+	watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+};
+
+type HumanRelayBus = {
+	readonly gain: GainNode;
+	readonly nextSec: Map<string, number>;
+	readonly leadSec: Map<string, number>;
+};
+
+function decodePcm16Mono(ctx: AudioContext, bytes: Uint8Array, sampleRate: number): AudioBuffer {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const frames = Math.floor(bytes.byteLength / 2);
+	const buf = ctx.createBuffer(1, frames, sampleRate);
+	const ch = buf.getChannelData(0);
+	for (let i = 0; i < frames; i++) ch[i] = view.getInt16(i * 2, true) / 32768;
+	return buf;
+}
+
+function createVoiceFilterChain(ctx: AudioContext, referenceBus: AudioNode | undefined): AudioNode[] {
+	const hp = ctx.createBiquadFilter();
+	hp.type = "highpass";
+	hp.frequency.value = 150;
+
+	const lp = ctx.createBiquadFilter();
+	lp.type = "lowpass";
+	lp.frequency.value = 7200;
+
+	const presence = ctx.createBiquadFilter();
+	presence.type = "peaking";
+	presence.frequency.value = 2600;
+	presence.Q.value = 0.9;
+	presence.gain.value = 3.5;
+
+	const comp = ctx.createDynamicsCompressor();
+	comp.threshold.value = -24;
+	comp.knee.value = 18;
+	comp.ratio.value = 3;
+	comp.attack.value = 0.006;
+	comp.release.value = 0.12;
+
+	const out = ctx.createGain();
+	out.gain.value = 0.98;
+
+	hp.connect(lp);
+	lp.connect(presence);
+	presence.connect(comp);
+	comp.connect(out);
+	out.connect(ctx.destination);
+	if (referenceBus) out.connect(referenceBus);
+	return [hp, lp, presence, comp, out];
 }
 
 export class SpeechPlayback {
 	readonly #deps: PlaybackDeps;
-	#audioContext: AudioContext | undefined;
-	#ttsGeneration = 0;
-	#activePcmStream: ActivePcmStream | undefined;
-	/** What plays into the barge-in reference (Pi and people); created with the context. */
-	#reference: AudioNode | undefined;
-	/** People's audio: their bus, and when each one's next chunk starts (on the context's clock). */
-	#humans: { bus: GainNode; next: Map<string, number>; delay: Map<string, number> } | undefined;
+	#ctx: AudioContext | undefined;
+	#stream: PcmStreamState | undefined;
+	#refBus: GainNode | undefined;
+	#humans: HumanRelayBus | undefined;
 
 	constructor(deps: PlaybackDeps) {
 		this.#deps = deps;
 	}
 
-	/** The playback context, created on first use. */
-	context(): AudioContext {
-		if (this.#audioContext) return this.#audioContext;
-		const context = new AudioContext();
-		this.#audioContext = context;
-		context.onstatechange = () => this.#deps.onContextState(context);
-		// Playback tap on the shared audio bus so the barge-in detector can cancel speaker echo.
-		const reference = context.createGain();
-		const referenceTap = context.createScriptProcessor(1024, 1, 1);
-		const silentReference = context.createGain();
-		silentReference.gain.value = 0;
-		referenceTap.onaudioprocess = (event) => {
-			if (!this.speaking && this.#humans === undefined) return;
-			const input = event.inputBuffer.getChannelData(0);
-			this.#deps.onPlaybackAudio(input, event.inputBuffer.sampleRate);
-		};
-		reference.connect(referenceTap);
-		referenceTap.connect(silentReference);
-		silentReference.connect(context.destination);
-		this.#reference = reference;
-		this.#deps.onContextState(context);
-		return context;
-	}
-
-	/** The playback context if it exists (for diagnostics and resuming). */
 	get existingContext(): AudioContext | undefined {
-		return this.#audioContext;
+		return this.#ctx;
 	}
 
-	/** A stream is open: speech is scheduled or more is expected. */
 	get speaking(): boolean {
-		return this.#activePcmStream !== undefined;
+		return this.#stream !== undefined;
 	}
 
-	#clearActivePcmStream(resolveFinished: boolean): void {
-		const stream = this.#activePcmStream;
-		this.#activePcmStream = undefined;
-		if (!stream) return;
-		clearTimeout(stream.watchdog);
-		for (const node of stream.nodes) node.disconnect();
-		if (resolveFinished) stream.finishResolve?.();
+	/** Returns the shared playback AudioContext, creating it and its barge-in reference tap lazily. */
+	context(): AudioContext {
+		if (this.#ctx) return this.#ctx;
+		const ctx = new AudioContext();
+		this.#ctx = ctx;
+		ctx.onstatechange = () => this.#deps.onContextState(ctx);
+
+		const refBus = ctx.createGain();
+		const tap = ctx.createScriptProcessor(1024, 1, 1);
+		const muteSink = ctx.createGain();
+		muteSink.gain.value = 0;
+		tap.onaudioprocess = (ev) => {
+			if (!this.speaking && !this.#humans) return;
+			this.#deps.onPlaybackAudio(ev.inputBuffer.getChannelData(0), ev.inputBuffer.sampleRate);
+		};
+		refBus.connect(tap);
+		tap.connect(muteSink);
+		muteSink.connect(ctx.destination);
+		this.#refBus = refBus;
+		this.#deps.onContextState(ctx);
+		return ctx;
 	}
 
-	#maybeFinishPcmStream(stream: ActivePcmStream): void {
-		if (this.#activePcmStream !== stream || !stream.doneRequested || stream.pendingSources > 0) return;
-		this.#clearActivePcmStream(true);
-		this.#deps.onSpeakingChange(false);
-		this.#deps.setMicInputBlockedUntil(Date.now() + 500);
-		this.#deps.log(`PCM stream finished (${stream.chunks} chunks, ${stream.underruns} underruns)`);
-	}
-
-	#interruptTtsOnly(resolvePcmFinished = true): void {
-		this.#ttsGeneration++;
-		this.#clearActivePcmStream(resolvePcmFinished);
-	}
-
-	cancelSpeech(reason: string): void {
-		const was = this.speaking;
-		this.#interruptTtsOnly();
-		this.#deps.onSpeakingChange(false);
-		this.#deps.setMicInputBlockedUntil(Date.now() + 500);
-		if (was) this.#deps.log(`TTS cancelled: ${reason}`);
-	}
-
-	cancelSpeechForBargeIn(): void {
-		this.#interruptTtsOnly(false);
-		this.#deps.onSpeakingChange(false);
-		this.#deps.setMicInputBlockedUntil(0);
-		this.#deps.log("TTS cancelled: barge-in");
-	}
-
+	/** Opens a new speech playback stream through the voice EQ/compressor chain. */
 	startPcmStream(sampleRate: number): void {
-		this.#interruptTtsOnly();
-		const context = this.context();
-		void context.resume();
-		const highpass = context.createBiquadFilter();
-		highpass.type = "highpass";
-		highpass.frequency.value = 150;
-		const lowpass = context.createBiquadFilter();
-		lowpass.type = "lowpass";
-		lowpass.frequency.value = 7200;
-		const presence = context.createBiquadFilter();
-		presence.type = "peaking";
-		presence.frequency.value = 2600;
-		presence.Q.value = 0.9;
-		presence.gain.value = 3.5;
-		const compressor = context.createDynamicsCompressor();
-		compressor.threshold.value = -24;
-		compressor.knee.value = 18;
-		compressor.ratio.value = 3;
-		compressor.attack.value = 0.006;
-		compressor.release.value = 0.12;
-		const output = context.createGain();
-		output.gain.value = 0.98;
-		highpass.connect(lowpass);
-		lowpass.connect(presence);
-		presence.connect(compressor);
-		compressor.connect(output);
-		output.connect(context.destination);
-		if (this.#reference) output.connect(this.#reference);
-		this.#activePcmStream = {
-			generation: ++this.#ttsGeneration,
+		this.#teardownStream(true);
+		const ctx = this.context();
+		void ctx.resume();
+		const chainNodes = createVoiceFilterChain(ctx, this.#refBus);
+		this.#stream = {
 			sampleRate,
-			nextPlayTime: undefined,
-			pendingSources: 0,
-			doneRequested: false,
-			finishResolve: undefined,
-			nodes: [highpass, lowpass, presence, compressor, output],
-			lastChunkWallTime: undefined,
+			nextStartSec: undefined,
+			activeSources: 0,
+			finishRequested: false,
+			resolveFinish: undefined,
+			chainNodes,
+			lastArrivalMs: undefined,
 			underruns: 0,
 			chunks: 0,
-			afterFiller: false,
-			watchdog: undefined,
+			followedFiller: false,
+			watchdogTimer: undefined,
 		};
 		this.#deps.onSpeakingChange(true);
 		this.#deps.setMicInputBlockedUntil(0);
-		this.#deps.log(
-			`PCM stream started sampleRate=${sampleRate} prebufferMs=${pcmInitialPrebufferSeconds * 1000} context ${context.state} ${context.sampleRate} Hz`,
-		);
+		this.#deps.log(`playback stream started (${sampleRate} Hz, ctx=${ctx.state})`);
 	}
 
-	/**
-	 * Plays an instant pre-cached AudioBuffer reaction (< 10 ms start) on the exact same voice chain
-	 * and barge-in reference bus as live TTS. Leaves `nextPlayTime` cleanly positioned right after the
-	 * filler (+40 ms natural breath) so incoming live LLM audio chains cleanly with zero overlap.
-	 */
-	playInstantFiller(audioBuffer: AudioBuffer): void {
-		if (!this.#activePcmStream) this.startPcmStream(audioBuffer.sampleRate);
-		const stream = this.#activePcmStream;
-		const audioContext = this.#audioContext;
-		if (!stream || !audioContext) return;
-		stream.doneRequested = false;
-		stream.afterFiller = true;
-		stream.chunks++;
-		const startAt = Math.max(audioContext.currentTime + 0.01, stream.nextPlayTime ?? audioContext.currentTime + 0.01);
-		const source = audioContext.createBufferSource();
-		source.buffer = audioBuffer;
-		source.connect(stream.nodes[0] ?? audioContext.destination);
-		stream.pendingSources++;
-		source.onended = () => {
-			source.disconnect();
-			stream.pendingSources--;
-			this.#maybeFinishPcmStream(stream);
-		};
-		source.start(startAt);
-		// Natural 40 ms breath pause before live LLM TTS chains cleanly onto the tail.
-		stream.nextPlayTime = startAt + audioBuffer.duration + 0.04;
-		this.#armWatchdog(stream, audioContext);
-		this.#deps.log(`Instant filler started durationMs=${Math.round(audioBuffer.duration * 1000)}`);
+	/** Schedules a pre-decoded instant reaction clip (< 10 ms start) onto the shared voice chain. */
+	playInstantFiller(buffer: AudioBuffer): void {
+		if (!this.#stream) this.startPcmStream(buffer.sampleRate);
+		const stream = this.#stream;
+		const ctx = this.#ctx;
+		if (!stream || !ctx) return;
+
+		stream.finishRequested = false;
+		stream.followedFiller = true;
+		stream.chunks += 1;
+
+		const startSec = Math.max(ctx.currentTime + 0.01, stream.nextStartSec ?? ctx.currentTime + 0.01);
+		this.#scheduleSource(stream, ctx, buffer, startSec);
+		stream.nextStartSec = startSec + buffer.duration + FILLER_BREATH_SEC;
+		this.#armWatchdog(stream, ctx);
 	}
 
-	/** PCM16LE mono; `sampleRate` defaults to the stream's (a later sentence may come from another engine). */
+	/** Decodes and queues a PCM16LE mono speech chunk onto the active stream. */
 	pushPcmAudio(pcm: Uint8Array, sampleRate?: number): void {
-		const stream = this.#activePcmStream;
-		const audioContext = this.#audioContext;
-		if (!stream || !audioContext || pcm.byteLength < 2) return;
-		const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
-		const sampleCount = Math.floor(pcm.byteLength / 2);
-		const audioBuffer = audioContext.createBuffer(1, sampleCount, sampleRate ?? stream.sampleRate);
-		const channel = audioBuffer.getChannelData(0);
-		for (let index = 0; index < sampleCount; index++) channel[index] = view.getInt16(index * 2, true) / 32768;
-		this.pushAudioBuffer(audioBuffer, pcm.byteLength);
+		const stream = this.#stream;
+		const ctx = this.#ctx;
+		if (!stream || !ctx || pcm.byteLength < 2) return;
+		const decoded = decodePcm16Mono(ctx, pcm, sampleRate ?? stream.sampleRate);
+		this.pushAudioBuffer(decoded, pcm.byteLength);
 	}
 
-	/** Schedules decoded audio chunks on the active PCM stream (shared by `pushPcmAudio`). */
-	pushAudioBuffer(audioBuffer: AudioBuffer, bytes = audioBuffer.length * 2): void {
-		const stream = this.#activePcmStream;
-		const audioContext = this.#audioContext;
-		if (!stream || !audioContext) return;
-		// More audio after the end was asked for: the stream goes on (the next sentence arrived in time).
-		stream.doneRequested = false;
-		const wasAfterFiller = stream.afterFiller;
-		stream.afterFiller = false;
-		const now = performance.now();
-		stream.chunks++;
-		const arrivalGapMs = stream.lastChunkWallTime === undefined ? 0 : now - stream.lastChunkWallTime;
-		stream.lastChunkWallTime = now;
-		if (stream.nextPlayTime === undefined)
-			stream.nextPlayTime = audioContext.currentTime + pcmInitialPrebufferSeconds;
-		const queuedMs = (stream.nextPlayTime - audioContext.currentTime) * 1000;
-		if (stream.chunks === 1 || queuedMs < 50 || arrivalGapMs > 250) {
-			this.#deps.log(
-				`PCM chunk #${stream.chunks} bytes=${bytes} durationMs=${(audioBuffer.duration * 1000).toFixed(1)} queuedMs=${queuedMs.toFixed(1)} arrivalGapMs=${arrivalGapMs.toFixed(1)} pending=${stream.pendingSources}`,
-			);
+	/** Schedules a decoded AudioBuffer onto the active stream with adaptive underrun protection. */
+	pushAudioBuffer(buffer: AudioBuffer, _byteLength = buffer.length * 2): void {
+		const stream = this.#stream;
+		const ctx = this.#ctx;
+		if (!stream || !ctx) return;
+
+		stream.finishRequested = false;
+		const afterFiller = stream.followedFiller;
+		stream.followedFiller = false;
+		stream.chunks += 1;
+		stream.lastArrivalMs = performance.now();
+
+		if (stream.nextStartSec === undefined) {
+			stream.nextStartSec = ctx.currentTime + INITIAL_PREBUFFER_SEC;
 		}
-		const source = audioContext.createBufferSource();
-		source.buffer = audioBuffer;
-		source.connect(stream.nodes[0] ?? audioContext.destination);
-		stream.pendingSources++;
-		source.onended = () => {
-			source.disconnect();
-			stream.pendingSources--;
-			this.#maybeFinishPcmStream(stream);
-		};
-		const underrunMs = (audioContext.currentTime + pcmScheduleLeadSeconds - stream.nextPlayTime) * 1000;
-		let startAt = stream.nextPlayTime;
-		if (underrunMs > 0) {
-			// If an instant filler finished before live LLM token #1 arrived, start cleanly with minimal
-			// initial prebuffer; real mid-stream underruns always trigger adaptive rebuffering.
-			if (wasAfterFiller && stream.pendingSources <= 1) {
-				startAt = audioContext.currentTime + pcmInitialPrebufferSeconds;
+		let startSec = stream.nextStartSec;
+		const lateSec = ctx.currentTime + SCHEDULE_LEAD_SEC - startSec;
+		if (lateSec > 0) {
+			if (afterFiller && stream.activeSources === 0) {
+				startSec = ctx.currentTime + INITIAL_PREBUFFER_SEC;
 			} else {
-				stream.underruns++;
-				const rebuffer = Math.min(
-					pcmRebufferMaxSeconds,
-					pcmRebufferSeconds + (stream.underruns - 1) * pcmRebufferStepSeconds,
-				);
-				startAt = audioContext.currentTime + rebuffer;
-				this.#deps.log(
-					`PCM underrun #${stream.underruns}: lateByMs=${underrunMs.toFixed(1)} chunk=${stream.chunks} arrivalGapMs=${arrivalGapMs.toFixed(1)} rebufferMs=${Math.round(rebuffer * 1000)}`,
-				);
+				stream.underruns += 1;
+				const pad = Math.min(REBUFFER_MAX_SEC, REBUFFER_BASE_SEC + (stream.underruns - 1) * REBUFFER_STEP_SEC);
+				startSec = ctx.currentTime + pad;
+				this.#deps.log(`playback underrun #${stream.underruns} (+${Math.round(pad * 1000)} ms)`);
 			}
 		}
-		source.start(startAt);
-		stream.nextPlayTime = startAt + audioBuffer.duration;
-		this.#armWatchdog(stream, audioContext);
+
+		this.#scheduleSource(stream, ctx, buffer, startSec);
+		stream.nextStartSec = startSec + buffer.duration;
+		this.#armWatchdog(stream, ctx);
 	}
 
+	/** Marks the active stream finished and resolves once all scheduled chunks finish playing. */
 	async finishPcmStream(): Promise<void> {
-		const stream = this.#activePcmStream;
+		const stream = this.#stream;
 		if (!stream) return;
-		stream.doneRequested = true;
-		if (stream.pendingSources === 0) {
-			this.#maybeFinishPcmStream(stream);
+		stream.finishRequested = true;
+		if (stream.activeSources === 0) {
+			this.#completeIfDrained(stream);
 			return;
 		}
 		await new Promise<void>((resolve) => {
-			stream.finishResolve = resolve;
+			stream.resolveFinish = resolve;
 		});
 	}
 
-	/** A person's microphone audio from the room (PCM16LE mono at `sampleRate`), played on that person's schedule. */
+	/** Stops speech playback immediately and guards the microphone briefly against residual room echo. */
+	cancelSpeech(reason: string): void {
+		const active = this.speaking;
+		this.#teardownStream(true);
+		this.#deps.onSpeakingChange(false);
+		this.#deps.setMicInputBlockedUntil(Date.now() + POST_SPEECH_MIC_GUARD_MS);
+		if (active) this.#deps.log(`playback cancelled: ${reason}`);
+	}
+
+	/** Stops speech playback for user barge-in without blocking the microphone. */
+	cancelSpeechForBargeIn(): void {
+		this.#teardownStream(false);
+		this.#deps.onSpeakingChange(false);
+		this.#deps.setMicInputBlockedUntil(0);
+		this.#deps.log("playback cancelled: barge-in");
+	}
+
+	/** Plays relayed microphone audio from another participant on a per-speaker jitter buffer. */
 	pushHumanAudio(participant: string, pcm: Uint8Array, sampleRate: number): void {
 		if (pcm.byteLength < 2) return;
-		const context = this.context();
-		void context.resume();
+		const ctx = this.context();
+		void ctx.resume();
 		if (!this.#humans) {
-			const bus = context.createGain();
-			bus.connect(context.destination);
-			if (this.#reference) bus.connect(this.#reference);
-			this.#humans = { bus, next: new Map(), delay: new Map() };
+			const gain = ctx.createGain();
+			gain.connect(ctx.destination);
+			if (this.#refBus) gain.connect(this.#refBus);
+			this.#humans = { gain, nextSec: new Map(), leadSec: new Map() };
 		}
-		const { bus, next, delay } = this.#humans;
-		const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
-		const count = Math.floor(pcm.byteLength / 2);
-		const buffer = context.createBuffer(1, count, sampleRate);
-		const channel = buffer.getChannelData(0);
-		for (let index = 0; index < count; index++) channel[index] = view.getInt16(index * 2, true) / 32768;
-		const source = context.createBufferSource();
-		source.buffer = buffer;
-		source.connect(bus);
-		source.onended = () => source.disconnect();
-		// Behind (a gap, or the first chunk): start again a little ahead, so the next chunks join without gaps. A gap
-		// while the person talks on (an underrun, not a pause) makes the buffer larger for the rest of the room.
-		let startAt = next.get(participant);
-		if (startAt === undefined || startAt < context.currentTime + pcmScheduleLeadSeconds) {
-			const late = startAt === undefined ? 0 : context.currentTime - startAt;
-			let ahead = delay.get(participant) ?? humanPrebufferSeconds;
-			if (late > 0 && late < 1 && ahead < humanPrebufferMaxSeconds) {
-				ahead = Math.min(humanPrebufferMaxSeconds, ahead + humanPrebufferStepSeconds);
-				this.#deps.log(`voice ${participant}: underrun, delay now ${Math.round(ahead * 1000)} ms`);
+		const buf = decodePcm16Mono(ctx, pcm, sampleRate);
+		const src = ctx.createBufferSource();
+		src.buffer = buf;
+		src.connect(this.#humans.gain);
+		src.onended = () => src.disconnect();
+
+		let startSec = this.#humans.nextSec.get(participant);
+		if (startSec === undefined || startSec < ctx.currentTime + SCHEDULE_LEAD_SEC) {
+			const late = startSec === undefined ? 0 : ctx.currentTime - startSec;
+			let ahead = this.#humans.leadSec.get(participant) ?? HUMAN_PREBUFFER_SEC;
+			if (late > 0 && late < 1 && ahead < HUMAN_PREBUFFER_MAX_SEC) {
+				ahead = Math.min(HUMAN_PREBUFFER_MAX_SEC, ahead + HUMAN_PREBUFFER_STEP_SEC);
 			}
-			delay.set(participant, ahead);
-			startAt = context.currentTime + ahead;
+			this.#humans.leadSec.set(participant, ahead);
+			startSec = ctx.currentTime + ahead;
 		}
-		source.start(startAt);
-		next.set(participant, startAt + buffer.duration);
+		src.start(startSec);
+		this.#humans.nextSec.set(participant, startSec + buf.duration);
 	}
 
-	/** Ends everything and closes the context (voice mode off). */
+	/** Releases all audio nodes and closes the AudioContext. */
 	close(): void {
-		this.#interruptTtsOnly();
-		this.#reference = undefined;
+		this.#teardownStream(true);
+		this.#refBus = undefined;
 		this.#humans = undefined;
-		if (this.#audioContext) this.#audioContext.onstatechange = null;
-		void this.#audioContext?.close().catch(() => {});
-		this.#audioContext = undefined;
+		if (this.#ctx) this.#ctx.onstatechange = null;
+		void this.#ctx?.close().catch(() => {});
+		this.#ctx = undefined;
 	}
 
-	/** Ends the stream when its scheduled audio should long have played out (re-armed by every chunk). */
-	#armWatchdog(stream: ActivePcmStream, context: AudioContext): void {
-		clearTimeout(stream.watchdog);
-		const remainingMs = Math.max(0, ((stream.nextPlayTime ?? context.currentTime) - context.currentTime) * 1000);
-		stream.watchdog = setTimeout(() => {
-			if (this.#activePcmStream !== stream || stream.pendingSources === 0) return;
-			this.#deps.log(
-				`PCM stream watchdog: ${stream.pendingSources} chunks never ended, context ${context.state} at ${context.currentTime.toFixed(2)} s`,
-			);
-			this.#clearActivePcmStream(true);
+	#scheduleSource(stream: PcmStreamState, ctx: AudioContext, buffer: AudioBuffer, startSec: number): void {
+		const src = ctx.createBufferSource();
+		src.buffer = buffer;
+		src.connect(stream.chainNodes[0] ?? ctx.destination);
+		stream.activeSources += 1;
+		src.onended = () => {
+			src.disconnect();
+			stream.activeSources -= 1;
+			this.#completeIfDrained(stream);
+		};
+		src.start(startSec);
+	}
+
+	#completeIfDrained(stream: PcmStreamState): void {
+		if (this.#stream !== stream || !stream.finishRequested || stream.activeSources > 0) return;
+		this.#teardownStream(true);
+		this.#deps.onSpeakingChange(false);
+		this.#deps.setMicInputBlockedUntil(Date.now() + POST_SPEECH_MIC_GUARD_MS);
+		this.#deps.log(`playback finished (${stream.chunks} chunks, ${stream.underruns} underruns)`);
+	}
+
+	#teardownStream(resolveFinish: boolean): void {
+		const stream = this.#stream;
+		this.#stream = undefined;
+		if (!stream) return;
+		clearTimeout(stream.watchdogTimer);
+		for (const node of stream.chainNodes) node.disconnect();
+		if (resolveFinish) stream.resolveFinish?.();
+	}
+
+	#armWatchdog(stream: PcmStreamState, ctx: AudioContext): void {
+		clearTimeout(stream.watchdogTimer);
+		const remainingMs = Math.max(0, ((stream.nextStartSec ?? ctx.currentTime) - ctx.currentTime) * 1000);
+		stream.watchdogTimer = setTimeout(() => {
+			if (this.#stream !== stream || stream.activeSources === 0) return;
+			this.#deps.log(`playback watchdog triggered (ctx=${ctx.state})`);
+			this.#teardownStream(true);
 			this.#deps.onSpeakingChange(false);
-			this.#deps.setMicInputBlockedUntil(Date.now() + 500);
-			if (context.state !== "running") this.#deps.onStalled(context);
-		}, remainingMs + WATCHDOG_SLACK_MS);
+			this.#deps.setMicInputBlockedUntil(Date.now() + POST_SPEECH_MIC_GUARD_MS);
+			if (ctx.state !== "running") this.#deps.onStalled(ctx);
+		}, remainingMs + WATCHDOG_MARGIN_MS);
 	}
 }

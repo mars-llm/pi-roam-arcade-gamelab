@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
-// Optional Speech service make rows & Settings part.
-// Empty URL is valid and the default — fresh labs work immediately in typing mode with zero sidecars!
+// Optional speech-service form rows and Thing Settings panel for Arcade GameLab.
+// An empty speech URL is valid and the default so new labs start in zero-sidecar typing mode.
 
 import {
 	InputRow,
@@ -22,9 +22,8 @@ import { messages } from "./plugin.ts";
 import { useLabLanguage, useLabMessages } from "./use-lab-messages.ts";
 import { stopSample, VoiceList } from "./voice-list.tsx";
 
-/** Empty string (optional voice disabled) OR a valid http(s) URL. */
 export const ADDRESS = /^(|https?:\/\/[^\s/]+(\/\S*)?)$/;
-const normalizeAddress = (text: string) => text.trim().replace(/\/+$/, "");
+export const SETTINGS_READ = ["url", "tokenSet"] as const;
 
 export type SpeechEntry = { readonly url: string; readonly token: string };
 export const SPEECH_ENTRY: SpeechEntry = { url: DEFAULT_SPEECH_URL, token: "" };
@@ -34,26 +33,72 @@ export type SpeechMakeState =
 	| { readonly kind: "missing"; readonly line: string }
 	| { readonly kind: "waiting" };
 
-export function useSpeechMake(entry: SpeechEntry): SpeechMakeState {
-	const { t } = useMessages(messages);
-	const staging = useStaged(entry.url.trim() === "" ? "" : entry.token);
-	return useMemo((): SpeechMakeState => {
-		const trimmed = entry.url.trim();
-		if (!ADDRESS.test(trimmed)) return { kind: "missing", line: t("addressInvalid") };
-		const speechUrl = normalizeAddress(trimmed);
-		if (entry.token === "" || speechUrl === "") return { kind: "ready", input: { speechUrl } };
-		if (staging.kind === "failed") return { kind: "missing", line: staging.error };
-		if (staging.kind === "waiting") return { kind: "waiting" };
-		return { kind: "ready", input: { speechUrl, speechAttempt: staging.attempt } };
-	}, [entry, staging, t]);
+type TokenStageResult =
+	| { readonly kind: "waiting" }
+	| { readonly kind: "staged"; readonly attempt: string }
+	| { readonly kind: "failed"; readonly error: string };
+
+const EMPTY_PARAMS = {};
+const EMPTY_READ = [] as const;
+const VOICE_SHEET_KEY = "voices";
+const STAGE_DEBOUNCE_MS = 300;
+
+const cleanSpeechUrl = (raw: string): string => raw.trim().replace(/\/+$/, "");
+
+function useTokenStaging(token: string): TokenStageResult {
+	const hold = useHeld(SpeechAttempts, EMPTY_PARAMS, EMPTY_READ);
+	const service = hold.kind === "ready" ? hold.held.plain : undefined;
+	const job = useMemo(() => (service && token !== "" ? { service, token } : undefined), [service, token]);
+	const [result, setResult] = useState<{ readonly job: object; readonly state: TokenStageResult }>();
+	const action = useAction(service);
+	const overlap = useEffectEvent(action.overlap);
+
+	useEffect(() => {
+		if (!job) return;
+		let cancelled = false;
+		const timer = setTimeout(() => {
+			void overlap((ctx) => job.service.stage({ token: job.token }, ctx)).then((res) => {
+				if (cancelled) return;
+				setResult({
+					job,
+					state:
+						res.kind === "done"
+							? { kind: "staged", attempt: res.value.attempt }
+							: { kind: "failed", error: res.error },
+				});
+			});
+		}, STAGE_DEBOUNCE_MS);
+		return () => {
+			cancelled = true;
+			clearTimeout(timer);
+		};
+	}, [job]);
+
+	return job && result?.job === job ? result.state : { kind: "waiting" };
 }
 
+/** Validates optional speech URL and stages any non-empty bearer token before lab creation. */
+export function useSpeechMake(entry: SpeechEntry): SpeechMakeState {
+	const { t } = useMessages(messages);
+	const staged = useTokenStaging(entry.url.trim() === "" ? "" : entry.token);
+	return useMemo((): SpeechMakeState => {
+		const rawUrl = entry.url.trim();
+		if (!ADDRESS.test(rawUrl)) return { kind: "missing", line: t("addressInvalid") };
+		const speechUrl = cleanSpeechUrl(rawUrl);
+		if (speechUrl === "" || entry.token === "") return { kind: "ready", input: { speechUrl } };
+		if (staged.kind === "failed") return { kind: "missing", line: staged.error };
+		if (staged.kind === "waiting") return { kind: "waiting" };
+		return { kind: "ready", input: { speechUrl, speechAttempt: staged.attempt } };
+	}, [entry, staged, t]);
+}
+
+/** Form rows for configuring an optional external `sts-server` during lab creation. */
 export function SpeechMakeRows({
 	entry,
 	onChange,
 }: {
 	readonly entry: SpeechEntry;
-	readonly onChange: (entry: SpeechEntry) => void;
+	readonly onChange: (next: SpeechEntry) => void;
 }) {
 	const { t } = useMessages(messages);
 	return (
@@ -75,79 +120,41 @@ export function SpeechMakeRows({
 	);
 }
 
-type Staging =
-	| { readonly kind: "waiting" }
-	| { readonly kind: "staged"; readonly attempt: string }
-	| { readonly kind: "failed"; readonly error: string };
-const WAITING: Staging = { kind: "waiting" };
-const NO_PARAMS = {};
-const NO_READ = [] as const;
-
-function useStaged(token: string): Staging {
-	const hold = useHeld(SpeechAttempts, NO_PARAMS, NO_READ);
-	const attempts = hold.kind === "ready" ? hold.held.plain : undefined;
-	const request = useMemo(
-		() => (attempts === undefined || token === "" ? undefined : { attempts, token }),
-		[attempts, token],
-	);
-	const [staged, setStaged] = useState<{ readonly request: object; readonly staging: Staging }>();
-	const action = useAction(attempts);
-	const run = useEffectEvent(action.overlap);
-	useEffect(() => {
-		if (request === undefined) return;
-		let gone = false;
-		const timer = setTimeout(() => {
-			void run((ctx) => request.attempts.stage({ token: request.token }, ctx)).then((answer) => {
-				if (gone) return;
-				setStaged({
-					request,
-					staging:
-						answer.kind === "done"
-							? { kind: "staged", attempt: answer.value.attempt }
-							: { kind: "failed", error: answer.error },
-				});
-			});
-		}, 300);
-		return () => {
-			gone = true;
-			clearTimeout(timer);
-		};
-	}, [request]);
-	return request !== undefined && staged?.request === request ? staged.staging : WAITING;
-}
-
-export const SETTINGS_READ = ["url", "tokenSet"] as const;
-
+/** Settings panel for editing a lab's optional speech URL, bearer token, and voice catalog. */
 export function SpeechSettings({
 	workspace,
 	thing,
 	held,
 	readOnly,
 }: ThingSettingsProps<typeof SpeechKind, typeof SETTINGS_READ>) {
-	const labLanguage = useLabLanguage(workspace);
-	const { t } = useLabMessages(labLanguage);
+	const labLang = useLabLanguage(workspace);
+	const { t } = useLabMessages(labLang);
 	const sheet = useSheet();
 	const manage = readOnly ? undefined : held.can.manage;
 	const { url, tokenSet } = held.data;
-	const [tokenSeq, setTokenSeq] = useState(0);
-	const voices = useVoiceCatalog(
+	const [tokenRevision, setTokenRevision] = useState(0);
+
+	const catalog = useVoiceCatalog(
 		manage,
 		url !== "" && tokenSet,
 		(m, ctx) => m.listVoices({}, ctx),
-		`${url}:${tokenSeq}`,
+		`${url}:${tokenRevision}`,
 	);
-	const count =
-		voices === undefined || voices === null ? voices : voices.engines.reduce((sum, e) => sum + e.voices.length, 0);
+	const voiceTotal =
+		catalog === undefined || catalog === null
+			? catalog
+			: catalog.engines.reduce((acc, engine) => acc + engine.voices.length, 0);
+
 	return (
 		<>
 			<RowList data={{ "data-speech-settings": "" }}>
 				<AutosaveRow
-					check={(text) => (ADDRESS.test(text) ? undefined : t("addressInvalid"))}
+					check={(val) => (ADDRESS.test(val) ? undefined : t("addressInvalid"))}
 					data={{ "data-speech-address": "" }}
 					description={t("addressDesc")}
 					label={t("address")}
-					language={labLanguage}
-					normalize={normalizeAddress}
+					language={labLang}
+					normalize={cleanSpeechUrl}
 					of={manage}
 					placeholder="https://voice.example.com"
 					save={manage && ((nextUrl, ctx) => manage.setUrl({ url: nextUrl }, ctx))}
@@ -158,30 +165,30 @@ export function SpeechSettings({
 					label={t("token")}
 					value={tokenSet ? t("tokenSet") : t("tokenNotSet")}
 				/>
-				{manage === undefined ? null : (
+				{manage ? (
 					<AutosaveRow
 						data={{ "data-speech-new-token": "" }}
 						label={t("tokenNew")}
-						language={labLanguage}
+						language={labLang}
 						of={manage}
 						save={async (token, ctx) => {
 							await manage.setToken({ token }, ctx);
-							setTokenSeq((n) => n + 1);
+							setTokenRevision((rev) => rev + 1);
 						}}
 						secret
 						value=""
 					/>
-				)}
-				{manage === undefined || url === "" ? null : (
+				) : null}
+				{manage && url !== "" ? (
 					<ValueRow
-						data={{ "data-speech-voices": count === undefined ? "" : String(count) }}
+						data={{ "data-speech-voices": voiceTotal === undefined ? "" : String(voiceTotal) }}
 						label={t("voices")}
-						onChoose={voices === undefined || voices === null ? undefined : () => sheet.open(VOICES)}
-						value={count === undefined ? "…" : count === null ? t("voicesNone") : String(count)}
+						onChoose={catalog ? () => sheet.open(VOICE_SHEET_KEY) : undefined}
+						value={voiceTotal === undefined ? "…" : voiceTotal === null ? t("voicesNone") : String(voiceTotal)}
 					/>
-				)}
+				) : null}
 			</RowList>
-			{voices !== undefined && voices !== null && sheet.isOpen(VOICES) ? (
+			{catalog && sheet.isOpen(VOICE_SHEET_KEY) ? (
 				<SheetFrame
 					onClose={() => {
 						stopSample();
@@ -189,16 +196,9 @@ export function SpeechSettings({
 					}}
 					title={t("voices")}
 				>
-					<VoiceList
-						from={{ workspace, kind: "speech", thing }}
-						language={labLanguage}
-						speed={1}
-						voices={voices}
-					/>
+					<VoiceList from={{ workspace, kind: "speech", thing }} language={labLang} speed={1} voices={catalog} />
 				</SheetFrame>
 			) : null}
 		</>
 	);
 }
-
-const VOICES = "voices";

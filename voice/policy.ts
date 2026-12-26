@@ -1,33 +1,30 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
-// When the barge-in detector listens (the engine's rule, apart so it can be tested without a browser).
-//
-// Barge-in listens only while the agent's speech actually plays: then the microphone is buffered, and sound the
-// playback does not explain streams the speaker to the room. While the agent only works (nothing plays) the
-// microphone streams as usual. In both cases only words the room recognizes interrupt the agent (interruption.ts).
+// Pure voice capture policy helpers for barge-in gating and headphone echo-cancellation selection.
+
 import type { BargeInPhase } from "./barge-in.ts";
 
-/** Detector phase: reports "speaking" only while speech plays so barge-in checks run only during playback. */
-export function bargeInPhase(state: { hearing: boolean; playing: boolean }): BargeInPhase {
-	if (state.hearing) return "hearing";
-	return state.playing ? "speaking" : "listening";
+export type AudioOutput = {
+	readonly kind: string;
+	readonly deviceId: string;
+	readonly label: string;
+};
+
+const HEADPHONE_LABEL_RE = /\b(head ?phones?|ear ?phones?|headset|ear ?buds?|airpods|in-ear|kopfh[oö]rer)\b/i;
+
+/** Maps live voice playback/capture state to the acoustic barge-in detector phase. */
+export function bargeInPhase(input: { readonly hearing: boolean; readonly playing: boolean }): BargeInPhase {
+	if (input.hearing) return "hearing";
+	return input.playing ? "speaking" : "listening";
 }
 
-/** An audio output as `enumerateDevices` lists it (its label is readable once the microphone is allowed). */
-export type AudioOutput = { readonly kind: string; readonly deviceId: string; readonly label: string };
-
-/** Output labels that are worn: no speaker the microphone can hear. */
-const WORN = /head ?phones?|ear ?phones?|headset|ear ?buds?|airpods|in-ear|kopfh[oö]rer/i;
-
 /**
- * Whether the microphone should run with the browser's echo canceller, for the outputs listed (the playback uses the
- * default one: Chrome's `default` entry, else the first). Off for headphones and earphones: there is no echo to
- * cancel, and Chrome's desktop canceller suppresses the speaker's own voice while the agent's speech plays, so talking
- * over it only worked close to the microphone. On for speakers and whenever the output is unknown (no labels yet, a
- * generic name): the barge-in detector's residual check then still sees through what is left of the echo.
+ * Enables browser echo cancellation for speakers and unknown outputs; disables it when the active output
+ * device is worn headphones so browser AEC cannot attenuate the child's voice during playback.
  */
 export function echoCancellationFor(devices: readonly AudioOutput[]): boolean {
-	const outputs = devices.filter((device) => device.kind === "audiooutput");
-	const used = outputs.find((device) => device.deviceId === "default") ?? outputs[0];
-	return !(used && WORN.test(used.label));
+	const outputs = devices.filter((d) => d.kind === "audiooutput");
+	const active = outputs.find((d) => d.deviceId === "default") ?? outputs[0];
+	if (!active) return true;
+	return !HEADPHONE_LABEL_RE.test(active.label);
 }

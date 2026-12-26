@@ -110,7 +110,7 @@ Copy `.env.example` to `.env` if you want local test or privacy-scanner override
 
 ### Credits and Inspiration
 
-- **Mario Zechner ([@badlogic](https://github.com/badlogic))**: Arcade GameLab builds on Mario Zechner's original GameLab user plugin for Pi Roam ([`badlogic/pi-gamelab`](https://github.com/badlogic/pi-gamelab))—the robot-face and voice-loop game studio that pioneered the child/parent role split, opaque-origin HTML5 game sandbox, builder-subagent workflow, gamepad bridge, and STS voice loop. Arcade GameLab extends that foundation with typing-first zero-sidecar operation, embedded C/WASM Pixel Forge sprites, pre-flight V8/TDZ validation, multi-lab Arcade Studio quotas, one-shot Overnight Auto-Improve with snapshot revert, taste-driven Surprise Me!, 6 visual themes, 4 languages (`en`, `de`, `es`, `ja`), and privacy-vetted offline HTML export.
+- **Mario Zechner ([@badlogic](https://github.com/badlogic))**: Arcade GameLab is an independent MIT plugin inspired by Mario Zechner's original GameLab concept for Pi Roam ([`badlogic/pi-gamelab`](https://github.com/badlogic/pi-gamelab))—the playful robot-face and voice-loop studio for building sandboxed HTML5 games with kids. Arcade GameLab expands that inspiration with typing-first zero-sidecar operation, embedded C/WASM Pixel Forge sprites, pre-flight V8/TDZ validation, multi-lab Arcade Studio quotas, one-shot Overnight Auto-Improve with snapshot revert, taste-driven Surprise Me!, 6 visual themes, 4 languages (`en`, `de`, `es`, `ja`), and privacy-vetted offline HTML export.
 - **Earendil Inc.**: Creators of [Pi Roam](https://github.com/earendil-works/pi-roam), whose plugin, Chord storage, workspace permission, and session architecture power every view and server handler here.
 - **License and Project Policies**:
   - Owned code, documentation, graphics, screenshots, and Pixel Forge assets: [LICENSE](LICENSE) (MIT, Copyright (c) 2026 Marsmensch).
@@ -136,7 +136,7 @@ pi-roam-arcade-gamelab/
 ├── scripts/              # build-wasm.sh, build-pixel-forge.mjs, check-privacy-hygiene.mjs
 ├── server/               # Server handlers: things-lab, thing-studio, http-routes, http-utils, automation, external-assets
 ├── store/                # Chord SQLite schema (13 tables), mappers, robots-games, studio mutations
-├── test/                 # 47 unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
+├── test/                 # 55 unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
 │   └── page/             # 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ├── voice/                # Client VoiceEngine, 16 kHz Butterworth barge-in DSP, PCM playback, instant reaction cache
 ├── contract.ts           # Shared Chord schemas, ticks, and constants
@@ -169,7 +169,7 @@ npm run format           # Format code with Biome
 npm run check            # TypeScript + Biome (zero warnings) + pi-roam plugin check
 npm run check:privacy    # Scan tracked files for private hosts, IPs, paths, secrets, and auto-learned store names
 npm run check:licenses   # Audit production dependency licenses
-npm test                 # Run 47 unit, server, worker, audit, voice, and Pixel Forge tests
+npm test                 # Run 55 unit, server, worker, audit, voice, and Pixel Forge tests
 npm run test:page        # Run 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ./scripts/build-wasm.sh  # Rebuild pixel-forge/*.wasm and regenerate pixel-forge-data.ts
 ```

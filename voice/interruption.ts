@@ -1,56 +1,31 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
-// When the person talking interrupts the agent: only once the speech service heard real words. The barge-in
-// detector (barge-in.ts) and the service's VAD may both take noise (windshield wipers, a door) for speech, so neither
-// stops anything on its own:
-//
-// - A barge-in trigger while the agent's speech plays only opens a candidate: the microphone (from a second before)
-//   streams to the room while the agent goes on speaking. No `speech_start` from the room within CANDIDATE_START_MS:
-//   the candidate is dropped (`dropStream`) and the microphone goes back to being buffered.
-// - Words decide: the first interim (or final) transcript with a real word (not empty, not a filler such as "um", not
-//   the agent's own words picked up from the speaker) interrupts at once: the agent's speech is cut and its run is
-//   stopped, as the Stop button would (in chat mode only when the words are for the agent, or a stop command; there
-//   people talking with each other cut the agent's speech, never its work). This holds while the agent only works
-//   too: the speaker no longer waits for the end of the utterance.
-// - A final without such words is dropped: never sent as a message, and nothing was interrupted.
-// - Utterances overlap on the wire: the next one's `speech_start` often arrives before the previous one's final (its
-//   decode takes a moment; the service also splits speech at 30 s). So the state is kept per utterance, in order: a
-//   final belongs to the oldest open one, interim transcripts to the newest. A final whose next utterance has already
-//   started is held and sent joined with it: one dictation is one message, never stopping the run of its own first
-//   half.
-//
-// A service without interim transcripts interrupts at the final (after the utterance), by the same rule.
+// Speech-confirmed barge-in and utterance coordination for Arcade GameLab.
+// Acoustic triggers open a candidate stream; real words cut local TTS immediately, while only explicit
+// 4-language stop commands abort an active game-building run.
+
 import { isStopCommand } from "./speech-text.ts";
 
-/** What the engine knows when words arrive. */
+export const CANDIDATE_START_MS = 1500;
+
 export type InterruptionState = {
-	/** The agent works (its run is live). */
-	busy: boolean;
-	/** The agent's speech is asked for or plays. */
-	speaking: boolean;
-	chatMode: boolean;
-	agentName: string | undefined;
-	/** What the agent said lately (its latest answers' text), to tell an echo from the speaker's words. */
-	said: () => readonly string[];
+	readonly busy: boolean;
+	readonly speaking: boolean;
+	readonly chatMode: boolean;
+	readonly agentName: string | undefined;
+	readonly said: () => readonly string[];
 };
 
 export type InterruptionDeps = {
-	state: () => InterruptionState;
-	/** Cuts the agent's speech (for the room) and never reads the rest of the answers known so far. */
-	cutSpeech: () => void;
-	/** Stops the run (`PendingTranscripts.stopping`: sends wait for it, withdrawn messages go with the next one). */
-	stopRun: () => void;
-	/** Ends the candidate's stream: back to buffering, the room's VAD reset. */
-	dropStream: () => void;
-	log: (message: string) => void;
-	now?: () => number;
+	readonly state: () => InterruptionState;
+	readonly cutSpeech: () => void;
+	readonly stopRun: () => void;
+	readonly dropStream: () => void;
+	readonly log: (message: string) => void;
+	readonly now?: () => number;
 };
 
-/** How long a barge-in candidate may stream before the room reports speech; past it, it was noise. */
-export const CANDIDATE_START_MS = 1500;
-
-/** Words that are no message: hesitation and backchannel sounds, as Parakeet writes them for noise or breath. */
-const FILLERS = new Set([
+const HESITATION_WORDS = new Set([
 	"uh",
 	"uhm",
 	"um",
@@ -71,143 +46,153 @@ const FILLERS = new Set([
 	"ha",
 ]);
 
-const wordsOf = (text: string): string[] =>
-	(text.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu) ?? []).filter((word) => !FILLERS.has(word));
+function extractContentWords(input: string): string[] {
+	const tokens = input.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu);
+	if (!tokens) return [];
+	return tokens.filter((token) => !HESITATION_WORDS.has(token));
+}
 
-/** Whether a transcript holds a real word: no filler, and >1 char unless numeric or a single CJK ideograph. */
+/** Returns true when `text` contains at least one meaningful word, digit, or CJK character. */
 export function meaningful(text: string): boolean {
-	return wordsOf(text).some((word) => word.length > 1 || /[\p{N}\p{Script=Han}]/u.test(word));
+	return extractContentWords(text).some((w) => w.length > 1 || /[\p{N}\p{Script=Han}]/u.test(w));
 }
 
 /**
- * Whether `text` is the agent's speech heard back through the speaker: three words or more, every one of them among
- * the words the agent said. Shorter replies ("yes", "no, stop") are the speaker's, even when the agent used them.
+ * Detects speaker echo: three or more words where every word already appeared in recent robot speech.
+ * Short replies ("yes", "stop") are never rejected as echo.
  */
-export function isEcho(text: string, said: readonly string[]): boolean {
-	const words = wordsOf(text);
+export function isEcho(text: string, recentRobotSpeech: readonly string[]): boolean {
+	const words = extractContentWords(text);
 	if (words.length < 3) return false;
-	const known = new Set(said.flatMap(wordsOf));
-	return words.every((word) => known.has(word));
+	const spoken = new Set<string>();
+	for (const line of recentRobotSpeech) {
+		for (const w of extractContentWords(line)) spoken.add(w);
+	}
+	return words.every((w) => spoken.has(w));
 }
 
-/** One utterance the room reported (`speech_start`) and has not finished (`final`): what it did already, once each. */
-type Utterance = { candidate: boolean; cut: boolean; stopped: boolean };
+type OpenTurn = {
+	fromCandidate: boolean;
+	speechCut: boolean;
+	runStopped: boolean;
+};
 
 export class Interruption {
 	readonly #deps: InterruptionDeps;
-	/** A barge-in trigger the room has not reported speech for yet: when it fired. */
-	#candidate: { at: number } | undefined;
-	/** Utterances started and not yet final, oldest first. */
-	readonly #utterances: Utterance[] = [];
-	/** Finals held for the utterance that followed them without a pause (with whether they stopped the run). */
-	readonly #held: string[] = [];
-	#heldStopped = false;
+	#candidateStartedAt: number | null = null;
+	readonly #openTurns: OpenTurn[] = [];
+	readonly #bufferedFinals: string[] = [];
+	#bufferedStopped = false;
 
 	constructor(deps: InterruptionDeps) {
 		this.#deps = deps;
 	}
 
-	/** A candidate streams and waits for the room to hear speech: the microphone keeps streaming while the agent speaks. */
 	get pending(): boolean {
-		return this.#candidate !== undefined;
+		return this.#candidateStartedAt !== null;
 	}
 
-	/** The barge-in detector fired: its stream starts, nothing is interrupted yet. */
+	/** Opens a barge-in candidate stream without cutting playback yet. */
 	trigger(): void {
-		if (this.#candidate) return;
-		this.#candidate = { at: this.#now() };
-		this.#deps.log("barge-in candidate: streaming, waiting for words");
+		if (this.#candidateStartedAt !== null) return;
+		this.#candidateStartedAt = this.#clock();
+		this.#deps.log("barge-in candidate opened");
 	}
 
-	/** The room heard speech start: a new utterance (the candidate's, if one waits). */
+	/** Records a confirmed speech start from the speech service VAD. */
 	speechStart(): void {
-		this.#utterances.push({ candidate: this.#candidate !== undefined, cut: false, stopped: false });
-		this.#candidate = undefined;
+		this.#openTurns.push({
+			fromCandidate: this.#candidateStartedAt !== null,
+			speechCut: false,
+			runStopped: false,
+		});
+		this.#candidateStartedAt = null;
 	}
 
-	/** Called with each microphone frame: a candidate the room never heard as speech is dropped. */
+	/** Drops a candidate stream if the room VAD reports no speech before `CANDIDATE_START_MS`. */
 	tick(): void {
-		const candidate = this.#candidate;
-		if (!candidate || this.#now() - candidate.at < CANDIDATE_START_MS) return;
-		this.#candidate = undefined;
-		this.#drop("no speech heard");
+		if (this.#candidateStartedAt === null) return;
+		if (this.#clock() - this.#candidateStartedAt < CANDIDATE_START_MS) return;
+		this.#candidateStartedAt = null;
+		this.#cancelCandidate("candidate timed out");
 	}
 
-	/** An interim transcript of the utterance in progress. */
+	/** Evaluates an interim transcript against the newest open turn. */
 	interim(text: string): void {
-		const current = this.#utterances.at(-1);
-		if (current) this.#consider(text, current);
+		const newest = this.#openTurns.at(-1);
+		if (newest) this.#evaluate(text, newest);
 	}
 
 	/**
-	 * The oldest open utterance's final transcript. `text`: what to send now, if anything (words, not the agent's own
-	 * heard back; with the finals held for it); `stopped`: whether those utterances stopped the run. It interrupts first
-	 * if its interim transcripts did not. Held when the next utterance already started.
+	 * Completes the oldest open turn. Holds finalized text when a subsequent turn already started so
+	 * continuous dictation delivers as one combined message.
 	 */
-	final(text: string): { text: string | undefined; stopped: boolean } {
-		const utterance = this.#utterances.shift() ?? { candidate: false, cut: false, stopped: false };
-		const words = meaningful(text) && (utterance.cut || utterance.stopped || !this.#echo(text, utterance));
-		if (words) this.#consider(text, utterance);
-		else if (utterance.candidate) this.#drop(text.trim() ? "no words, or the agent's own" : "nothing recognized");
-		else if (text.trim()) this.#deps.log(`final dropped: no words (${text.trim().length} chars)`);
-		if (words) {
-			this.#held.push(text);
-			this.#heldStopped ||= utterance.stopped;
+	final(text: string): { readonly text: string | undefined; readonly stopped: boolean } {
+		const turn = this.#openTurns.shift() ?? { fromCandidate: false, speechCut: false, runStopped: false };
+		const usable = meaningful(text) && (turn.speechCut || turn.runStopped || !this.#isSpeakerEcho(text, turn));
+		if (usable) {
+			this.#evaluate(text, turn);
+			this.#bufferedFinals.push(text);
+			this.#bufferedStopped ||= turn.runStopped;
+		} else if (turn.fromCandidate) {
+			this.#cancelCandidate(text.trim() ? "ignored filler or echo" : "empty transcript");
+		} else if (text.trim()) {
+			this.#deps.log(`dropped non-speech final (${text.trim().length} chars)`);
 		}
-		// Still talking: what was said goes with what follows.
-		if (this.#utterances.length > 0) {
-			if (words) this.#deps.log("final held: the next utterance already started");
+		if (this.#openTurns.length > 0) {
 			return { text: undefined, stopped: false };
 		}
-		return this.#release();
+		return this.#flushBuffered();
 	}
 
-	/**
-	 * Forgets the utterances in progress (the room's connection ended, the microphone was muted); held finals are
-	 * returned to be sent.
-	 */
-	reset(): { text: string | undefined; stopped: boolean } {
-		this.#candidate = undefined;
-		this.#utterances.length = 0;
-		return this.#release();
+	/** Clears open turns on mute or disconnect and returns any already-finalized text. */
+	reset(): { readonly text: string | undefined; readonly stopped: boolean } {
+		this.#candidateStartedAt = null;
+		this.#openTurns.length = 0;
+		return this.#flushBuffered();
 	}
 
-	#release(): { text: string | undefined; stopped: boolean } {
-		const text = this.#held.length > 0 ? this.#held.splice(0).join(" ") : undefined;
-		const stopped = this.#heldStopped;
-		this.#heldStopped = false;
-		return { text, stopped };
-	}
-
-	#consider(text: string, utterance: Utterance): void {
-		if (!meaningful(text) || (!utterance.cut && !utterance.stopped && this.#echo(text, utterance))) return;
-		const state = this.#deps.state();
-		const cut = state.speaking && !utterance.cut;
-		// Never abort an active 1-4 minute game build on normal spoken interims or short echo — only explicit stop commands abort the run; normal speech cuts local TTS and steers via `whenBusy: "steer"`.
-		const stop = state.busy && isStopCommand(text) && !utterance.stopped && !this.#heldStopped;
-		if (!cut && !stop) return;
-		utterance.cut ||= cut;
-		utterance.stopped ||= stop;
+	#evaluate(text: string, turn: OpenTurn): void {
+		if (!meaningful(text)) return;
+		if (!turn.speechCut && !turn.runStopped && this.#isSpeakerEcho(text, turn)) return;
+		const st = this.#deps.state();
+		const shouldCut = st.speaking && !turn.speechCut;
+		// Keep active game builds running on normal spoken feedback; abort only on explicit stop words.
+		const shouldStop = st.busy && isStopCommand(text) && !turn.runStopped && !this.#bufferedStopped;
+		if (!shouldCut && !shouldStop) return;
+		if (shouldCut) {
+			turn.speechCut = true;
+			this.#deps.cutSpeech();
+		}
+		if (shouldStop) {
+			turn.runStopped = true;
+			this.#deps.stopRun();
+		}
 		this.#deps.log(
-			`interrupted by speech: ${[cut && "speech cut", stop && "run stopped"].filter(Boolean).join(", ")}`,
+			`speech interrupt (${[shouldCut && "tts-cut", shouldStop && "run-stop"].filter(Boolean).join(", ")})`,
 		);
-		if (cut) this.#deps.cutSpeech();
-		if (stop) this.#deps.stopRun();
 	}
 
-	/** Words heard while the agent speaks (or from a barge-in candidate) that are all the agent's own. */
-	#echo(text: string, utterance: Utterance): boolean {
-		const state = this.#deps.state();
-		return (state.speaking || utterance.candidate) && isEcho(text, state.said());
+	#isSpeakerEcho(text: string, turn: OpenTurn): boolean {
+		const st = this.#deps.state();
+		return (st.speaking || turn.fromCandidate) && isEcho(text, st.said());
 	}
 
-	#drop(reason: string): void {
-		this.#deps.log(`barge-in candidate dropped (${reason}); the agent goes on`);
-		// An utterance in progress (or a new candidate) keeps the stream and the room's VAD.
-		if (this.#utterances.length === 0 && !this.#candidate) this.#deps.dropStream();
+	#cancelCandidate(reason: string): void {
+		this.#deps.log(`barge-in candidate cleared: ${reason}`);
+		if (this.#openTurns.length === 0 && this.#candidateStartedAt === null) {
+			this.#deps.dropStream();
+		}
 	}
 
-	#now(): number {
-		return this.#deps.now?.() ?? Date.now();
+	#flushBuffered(): { readonly text: string | undefined; readonly stopped: boolean } {
+		const joined = this.#bufferedFinals.length > 0 ? this.#bufferedFinals.splice(0).join(" ") : undefined;
+		const stopped = this.#bufferedStopped;
+		this.#bufferedStopped = false;
+		return { text: joined, stopped };
+	}
+
+	#clock(): number {
+		return this.#deps.now ? this.#deps.now() : Date.now();
 	}
 }

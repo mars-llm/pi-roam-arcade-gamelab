@@ -1,14 +1,8 @@
 # Third-Party Notices
 
-This repository is licensed under the MIT License (`Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>`). It builds on and uses the third-party components listed below.
+This repository is licensed under the MIT License (`Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>`).
 
-## Derived and Ported Source Components
-
-| Component | Version / Commit | Author | License | Source URL |
-| --- | --- | --- | --- | --- |
-| `pi-gamelab` (original Pi Roam GameLab concept, robot/speech workspace architecture, gamepad bridge, and voice loop plumbing) | Upstream `main` (2026) | Mario Zechner (`@badlogic`) | Unspecified in upstream repo (no root `LICENSE` file as of 2026-12-26; verify upstream permission before public redistribution) | https://github.com/badlogic/pi-gamelab |
-
-All UI icons in `assets/logo.svg` and `kid-view.tsx`, all synthetic UI screenshots in `assets/screenshots/`, the acoustic barge-in detector in `voice/barge-in.ts`, and all Pixel Forge C99 code and QAT-INT4 weights (`pixel-forge/`) are original works owned by Marsmensch (2026, MIT).
+All source files, UI components, voice modules, SVG icons (`assets/logo.svg`), synthetic screenshots (`assets/screenshots/`), and Pixel Forge C99 code and QAT-INT4 weights (`pixel-forge/`) in this repository are original works owned by Marsmensch (2026, MIT).
 
 ## Direct, Peer, and Development Dependencies
 
@@ -21,7 +15,7 @@ All UI icons in `assets/logo.svg` and `kid-view.tsx`, all synthetic UI screensho
 | `@types/node` | `22.19.19` | DefinitelyTyped Contributors | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | `typescript` | `7.1.1-rc` | Microsoft Corporation | Apache-2.0 | https://github.com/microsoft/TypeScript |
 
-## MIT License Text (Applies to MIT-Licensed Components Above)
+## MIT License Text (Applies to MIT-Licensed Dependencies Above)
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining a copy

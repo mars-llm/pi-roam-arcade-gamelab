@@ -1,232 +1,216 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
-// What voice mode heard and has yet to deliver: each final transcript waits here until the conversation accepted it.
-// Sends go one at a time in the order spoken; a send that fails because the link is down (the reference is gone, a
-// ping timeout) is kept and tried again, through whatever reference the conversation has by then. Each transcript keeps
-// its request ID across attempts, so one the server already admitted is not placed twice.
+// Ordered, idempotent transcript delivery queue with transient retry and stop serialization.
+
 import { isChordError } from "@earendil-works/pi-roam/v1";
 
-/** Where transcripts go: the conversation's current reference. */
 export type TranscriptTarget = {
 	send(text: string, requestId: string): Promise<unknown>;
-	/** Aborts the run; inputs still queued are withdrawn, and the caller's own come back as text. */
 	stop(): Promise<{ readonly restored: readonly string[] }>;
 };
 
 export type TranscriptOptions = {
-	/** The conversation's reference now; undefined while there is none. */
-	target: () => TranscriptTarget | undefined;
-	/** Whether the agent works now (its run is stopped before each new message that interrupts it). */
-	busy: () => boolean;
-	log: (message: string) => void;
-	/** A transcript is lost (refused, or too many waiting). */
-	onError: (message: string) => void;
-	onChange: () => void;
-	/** At most this many wait; beyond, the oldest not being sent is dropped. */
-	limit?: number;
-	/** After a failed attempt, the next one (unless `flush()` comes first, as after a new reference). */
-	retryMs?: number;
-	/** How long withdrawn messages wait for the next one before they are sent alone (`carry`). */
-	carryMs?: number;
-	/** A send that has not settled by then counts as waiting for the link (it still completes or fails). */
-	slowMs?: number;
+	readonly target: () => TranscriptTarget | undefined;
+	readonly busy: () => boolean;
+	readonly log: (message: string) => void;
+	readonly onError: (message: string) => void;
+	readonly onChange: () => void;
+	readonly limit?: number;
+	readonly retryMs?: number;
+	readonly carryMs?: number;
+	readonly slowMs?: number;
 };
 
-type Pending = { text: string; requestId: string; attempted: boolean; attempts: number; interrupts: boolean };
+type QueuedEntry = {
+	text: string;
+	readonly requestId: string;
+	sentOnce: boolean;
+	attempts: number;
+	readonly interrupts: boolean;
+};
 
-const MAX_RETRIES = 5;
-const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const MAX_ATTEMPTS = 5;
+const TRANSIENT_CHORD_CODES = new Set(["unavailable", "gone", "released", "not_ready", "superseded", "aborted"]);
 
-/** What a transcript becomes as a message: the lab has no chat mode, so every message is for the robot. */
+const formatError = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Every finalized utterance in Arcade GameLab addresses the lab robot directly. */
 export function voiceMessage(text: string, _chatMode: boolean, _name?: string): { text: string; interrupts: boolean } {
 	return { text, interrupts: true };
 }
 
-/** A failure of the link rather than of the message: worth another attempt. */
+/** Returns true for transient connection/Chord errors that should be retried with the same requestId. */
 export function isTransient(error: unknown): boolean {
 	if (typeof error === "object" && error !== null && (error as { nonTransient?: boolean }).nonTransient === true) {
 		return false;
 	}
 	if (!isChordError(error)) return true;
-	return ["unavailable", "gone", "released", "not_ready", "superseded", "aborted"].includes(error.code);
+	return TRANSIENT_CHORD_CODES.has(error.code);
 }
 
 export class PendingTranscripts {
-	readonly #options: TranscriptOptions;
-	readonly #items: Pending[] = [];
-	#flushing: Promise<void> | undefined;
-	#again = false;
-	#retry: ReturnType<typeof setTimeout> | undefined;
-	#waiting = false;
-	readonly #carried: string[] = [];
+	readonly #opts: TranscriptOptions;
+	readonly #queue: QueuedEntry[] = [];
+	readonly #restoredBuffer: string[] = [];
+	#flushPromise: Promise<void> | null = null;
+	#needsAnotherPass = false;
+	#retryTimer: ReturnType<typeof setTimeout> | undefined;
 	#carryTimer: ReturnType<typeof setTimeout> | undefined;
-	/** A stop in flight (`stopping`): sends wait for it, so a message is not withdrawn by the stop meant for its run. */
-	#stop: Promise<void> | undefined;
+	#inFlightStop: Promise<void> | null = null;
+	#linkWaiting = false;
 
 	constructor(options: TranscriptOptions) {
-		this.#options = options;
+		this.#opts = options;
 	}
 
 	get size(): number {
-		return this.#items.length;
+		return this.#queue.length;
 	}
 
-	/** Transcripts held back by the link (none while the link works and sends simply take a moment). */
 	get waiting(): number {
-		return this.#waiting ? this.#items.length : 0;
+		return this.#linkWaiting ? this.#queue.length : 0;
 	}
 
-	/**
-	 * Messages of this person that a stop withdrew (a barge-in's): they go with the next message, or on their own after
-	 * a few seconds without one.
-	 */
+	/** Holds messages restored from an aborted run so they prepend cleanly onto the next utterance. */
 	carry(texts: readonly string[]): void {
-		const kept = texts.filter((text) => text.trim());
-		if (kept.length === 0) return;
-		this.#carried.push(...kept);
+		const valid = texts.filter((line) => line.trim().length > 0);
+		if (valid.length === 0) return;
+		this.#restoredBuffer.push(...valid);
 		clearTimeout(this.#carryTimer);
 		this.#carryTimer = setTimeout(() => {
-			const alone = this.#carried.splice(0);
-			if (alone.length > 0) this.push(alone.join("\n\n"), false);
-		}, this.#options.carryMs ?? 10_000);
+			const pending = this.#restoredBuffer.splice(0);
+			if (pending.length > 0) this.push(pending.join("\n\n"), false);
+		}, this.#opts.carryMs ?? 10_000);
 	}
 
-	/**
-	 * The run is being stopped (the speaker's words interrupted it): sends wait until the stop settled, and this
-	 * person's messages it withdrew go with the next message.
-	 */
-	stopping(stop: Promise<{ readonly restored: readonly string[] }>): void {
-		const settled = stop
+	/** Serializes subsequent sends behind an in-flight stop and captures any withdrawn messages. */
+	stopping(stopPromise: Promise<{ readonly restored: readonly string[] }>): void {
+		const tracked = stopPromise
 			.then(({ restored }) => {
-				if (restored.length > 0) this.#options.log(`stopped; ${restored.length} queued message(s) kept`);
+				if (restored.length > 0) this.#opts.log(`stop restored ${restored.length} queued message(s)`);
 				this.carry(restored);
 			})
-			.catch((error: unknown) => this.#options.log(`stop failed: ${messageOf(error)}`))
+			.catch((err: unknown) => this.#opts.log(`stop failed: ${formatError(err)}`))
 			.finally(() => {
-				if (this.#stop === settled) this.#stop = undefined;
+				if (this.#inFlightStop === tracked) this.#inFlightStop = null;
 			});
-		this.#stop = settled;
+		this.#inFlightStop = tracked;
 	}
 
-	/** Queues `text`; one that `interrupts` stops a busy run before it is sent (`voiceMessage`). */
+	/** Enqueues a transcript with a stable UUID so retries never duplicate messages on the server. */
 	push(text: string, interrupts = true): void {
-		if (this.#carried.length > 0) {
+		let merged = text;
+		if (this.#restoredBuffer.length > 0) {
 			clearTimeout(this.#carryTimer);
-			text = [...this.#carried.splice(0), text].join("\n\n");
+			merged = [...this.#restoredBuffer.splice(0), text].join("\n\n");
 		}
-		const limit = this.#options.limit ?? 10;
-		if (this.#items.length >= limit) {
-			// The one being sent may already be placed; the next oldest goes.
-			const dropAt = this.#items.length > 1 ? 1 : 0;
-			this.#items.splice(dropAt, 1);
-			this.#options.onError("Too many messages waiting; dropped one");
+		const maxQueue = this.#opts.limit ?? 10;
+		if (this.#queue.length >= maxQueue) {
+			const dropIndex = this.#queue.length > 1 ? 1 : 0;
+			this.#queue.splice(dropIndex, 1);
+			this.#opts.onError("Too many messages waiting; dropped oldest queued entry");
 		}
-		// A random id per message, kept across its retries: the session takes a repeated one once.
-		this.#items.push({ text, requestId: crypto.randomUUID(), attempted: false, attempts: 0, interrupts });
-		this.#options.log(`transcript queued (${this.#items.length} waiting)`);
+		this.#queue.push({
+			text: merged,
+			requestId: crypto.randomUUID(),
+			sentOnce: false,
+			attempts: 0,
+			interrupts,
+		});
+		this.#opts.log(`queued transcript (${this.#queue.length} pending)`);
 		void this.flush();
 	}
 
-	/** Sends what waits, in order; one flush at a time (a call during one makes it go round again). */
+	/** Drains the queue sequentially; concurrent calls schedule one follow-up pass. */
 	flush(): Promise<void> {
-		clearTimeout(this.#retry);
-		this.#retry = undefined;
-		if (this.#flushing) {
-			this.#again = true;
-			return this.#flushing;
+		clearTimeout(this.#retryTimer);
+		this.#retryTimer = undefined;
+		if (this.#flushPromise !== null) {
+			this.#needsAnotherPass = true;
+			return this.#flushPromise;
 		}
-		this.#flushing = this.#run().finally(() => {
-			this.#flushing = undefined;
-			this.#options.onChange();
+		this.#flushPromise = this.#drain().finally(() => {
+			this.#flushPromise = null;
+			this.#opts.onChange();
 		});
-		return this.#flushing;
+		return this.#flushPromise;
 	}
 
+	/** Cancels timers and drops all pending transcripts when voice mode stops. */
 	clear(): void {
-		clearTimeout(this.#retry);
+		clearTimeout(this.#retryTimer);
 		clearTimeout(this.#carryTimer);
-		this.#carried.length = 0;
-		this.#retry = undefined;
-		if (this.#items.length > 0) this.#options.log(`${this.#items.length} transcripts dropped (voice mode off)`);
-		this.#items.length = 0;
-		this.#waiting = false;
+		this.#retryTimer = undefined;
+		this.#restoredBuffer.length = 0;
+		if (this.#queue.length > 0) this.#opts.log(`cleared ${this.#queue.length} queued transcript(s)`);
+		this.#queue.length = 0;
+		this.#linkWaiting = false;
 	}
 
-	async #run(): Promise<void> {
-		const { target, busy, log, onError, onChange } = this.#options;
+	async #drain(): Promise<void> {
+		const { target, busy, log, onError, onChange } = this.#opts;
 		do {
-			this.#again = false;
-			for (let item = this.#items[0]; item; item = this.#items[0]) {
-				// A stop in flight first: a message sent meanwhile would be withdrawn by it.
-				if (this.#stop) await this.#stop;
-				if (!item.attempted && this.#carried.length > 0) {
+			this.#needsAnotherPass = false;
+			while (this.#queue.length > 0) {
+				const head = this.#queue[0]!;
+				if (this.#inFlightStop !== null) await this.#inFlightStop;
+				if (!head.sentOnce && this.#restoredBuffer.length > 0) {
 					clearTimeout(this.#carryTimer);
-					item.text = [...this.#carried.splice(0), item.text].join("\n\n");
+					head.text = [...this.#restoredBuffer.splice(0), head.text].join("\n\n");
 				}
-				const chat = target();
-				if (!chat) {
+				const ref = target();
+				if (!ref) {
 					this.#setWaiting(true);
-					log(`waiting for the conversation (${this.#items.length} transcripts)`);
+					log(`waiting for conversation reference (${this.#queue.length} pending)`);
 					return;
 				}
-				// As typing and pressing Stop: a message for Pi while it works stops that run first (a retry does not stop
-				// again: its first attempt may have been placed).
-				const stopFirst = item.interrupts && !item.attempted && busy();
-				const retry = item.attempted;
-				item.attempted = true;
-				item.attempts++;
-				log(`send${retry ? " (again)" : ""}${stopFirst ? " (stopping the run first)" : ""}`);
-				const slow = setTimeout(() => {
-					log("send is slow; waiting for the link");
+				const shouldStopFirst = head.interrupts && !head.sentOnce && busy();
+				head.sentOnce = true;
+				head.attempts += 1;
+				const slowTimer = setTimeout(() => {
+					log("transcript delivery slow; waiting on link");
 					this.#setWaiting(true);
-				}, this.#options.slowMs ?? 5000);
+				}, this.#opts.slowMs ?? 5000);
 				try {
-					if (stopFirst) {
-						const stopped = await chat.stop().catch((error: unknown) => {
-							log(`stop before send failed: ${messageOf(error)}`);
+					if (shouldStopFirst) {
+						const stopRes = await ref.stop().catch((err: unknown) => {
+							log(`pre-send stop failed: ${formatError(err)}`);
 							return undefined;
 						});
-						// This person's messages still queued were withdrawn by the stop: they go with this one, not lost.
-						const restored = stopped?.restored.filter((text) => text.trim()) ?? [];
-						if (restored.length > 0) {
-							item.text = [...restored, item.text].join("\n\n");
-							log(`stopped; ${restored.length} queued message(s) of yours go with this one`);
-						} else log("stopped");
+						const restored = stopRes?.restored.filter((line) => line.trim().length > 0) ?? [];
+						if (restored.length > 0) head.text = [...restored, head.text].join("\n\n");
 					}
-					await chat.send(item.text, item.requestId);
-					const at = this.#items.indexOf(item);
-					if (at >= 0) this.#items.splice(at, 1);
+					await ref.send(head.text, head.requestId);
+					const idx = this.#queue.indexOf(head);
+					if (idx >= 0) this.#queue.splice(idx, 1);
 					this.#setWaiting(false);
-					log(`sent (${this.#items.length} waiting)`);
-				} catch (error) {
-					if (isTransient(error) && item.attempts < MAX_RETRIES) {
-						log(
-							`send failed (attempt ${item.attempts}/${MAX_RETRIES}), kept for another try: ${messageOf(error)}`,
-						);
+					log(`delivered transcript (${this.#queue.length} pending)`);
+				} catch (err) {
+					if (isTransient(err) && head.attempts < MAX_ATTEMPTS) {
+						log(`transient send error (${head.attempts}/${MAX_ATTEMPTS}): ${formatError(err)}`);
 						this.#setWaiting(true);
-						// A new reference arrived meanwhile: try it at once.
-						if (this.#again) {
-							this.#again = false;
+						if (this.#needsAnotherPass) {
+							this.#needsAnotherPass = false;
 							continue;
 						}
-						this.#retry = setTimeout(() => void this.flush(), this.#options.retryMs ?? 3000);
+						this.#retryTimer = setTimeout(() => void this.flush(), this.#opts.retryMs ?? 3000);
 						return;
 					}
-					const at = this.#items.indexOf(item);
-					if (at >= 0) this.#items.splice(at, 1);
-					if (this.#items.length === 0) this.#setWaiting(false);
-					onError(`Send failed: ${messageOf(error)}`);
+					const idx = this.#queue.indexOf(head);
+					if (idx >= 0) this.#queue.splice(idx, 1);
+					if (this.#queue.length === 0) this.#setWaiting(false);
+					onError(`Send failed: ${formatError(err)}`);
 				} finally {
-					clearTimeout(slow);
+					clearTimeout(slowTimer);
 					onChange();
 				}
 			}
-		} while (this.#again);
+		} while (this.#needsAnotherPass);
 	}
 
-	#setWaiting(waiting: boolean): void {
-		if (this.#waiting === waiting) return;
-		this.#waiting = waiting;
-		this.#options.onChange();
+	#setWaiting(next: boolean): void {
+		if (this.#linkWaiting === next) return;
+		this.#linkWaiting = next;
+		this.#opts.onChange();
 	}
 }
