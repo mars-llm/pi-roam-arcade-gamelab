@@ -7,7 +7,7 @@ Build, play, and upgrade 60 FPS HTML5 arcade games with an AI robot inside [Pi R
 </p>
 
 <p align="center">
-  <a href="https://github.com/Marsmensch/pi-roam-arcade-gamelab/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Marsmensch/pi-roam-arcade-gamelab/ci.yml?branch=main" alt="CI" /></a>
+  <a href="https://github.com/mars-llm/pi-roam-arcade-gamelab/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/mars-llm/pi-roam-arcade-gamelab/ci.yml?branch=main" alt="CI" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Node-%3E%3D26.15.0-339933.svg" alt="Node >= 26.15.0" />
   <img src="https://img.shields.io/badge/Pi%20Roam-%3E%3D1.12.0-6366f1.svg" alt="Pi Roam >= 1.12.0" />
@@ -76,7 +76,7 @@ Arcade GameLab solves this inside [Pi Roam](https://github.com/earendil-works/pi
 ### Installation
 
 ```bash
-git clone https://github.com/Marsmensch/pi-roam-arcade-gamelab.git
+git clone https://github.com/mars-llm/pi-roam-arcade-gamelab.git
 cd pi-roam-arcade-gamelab
 npm install --ignore-scripts
 npm run check

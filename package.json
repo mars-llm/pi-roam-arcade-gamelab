@@ -6,11 +6,11 @@
 	"license": "MIT",
 	"repository": {
 		"type": "git",
-		"url": "https://github.com/Marsmensch/pi-roam-arcade-gamelab.git"
+		"url": "https://github.com/mars-llm/pi-roam-arcade-gamelab.git"
 	},
-	"homepage": "https://github.com/Marsmensch/pi-roam-arcade-gamelab#readme",
+	"homepage": "https://github.com/mars-llm/pi-roam-arcade-gamelab#readme",
 	"bugs": {
-		"url": "https://github.com/Marsmensch/pi-roam-arcade-gamelab/issues"
+		"url": "https://github.com/mars-llm/pi-roam-arcade-gamelab/issues"
 	},
 	"type": "module",
 	"keywords": [

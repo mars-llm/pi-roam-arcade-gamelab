@@ -17,4 +17,4 @@ Arcade GameLab serves children and families who self-host Pi Roam. Security and 
 
 ## Reporting a Vulnerability
 
-Report security vulnerabilities privately through GitHub Security Advisories at https://github.com/Marsmensch/pi-roam-arcade-gamelab/security/advisories/new. Do not open public issues for security bugs. Include reproduction steps and affected versions.
+Report security vulnerabilities privately through GitHub Security Advisories at https://github.com/mars-llm/pi-roam-arcade-gamelab/security/advisories/new. Do not open public issues for security bugs. Include reproduction steps and affected versions.
