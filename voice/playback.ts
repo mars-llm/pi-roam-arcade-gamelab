@@ -188,7 +188,7 @@ export class SpeechPlayback {
 	/**
 	 * Plays an instant pre-cached AudioBuffer reaction (< 10 ms start) on the exact same voice chain
 	 * and barge-in reference bus as live TTS. Leaves `nextPlayTime` cleanly positioned right after the
-	 * filler (+40 ms natural breath) so incoming live LLM audio chains seamlessly with zero overlap.
+	 * filler (+40 ms natural breath) so incoming live LLM audio chains cleanly with zero overlap.
 	 */
 	playInstantFiller(audioBuffer: AudioBuffer): void {
 		if (!this.#activePcmStream) this.startPcmStream(audioBuffer.sampleRate);
@@ -209,7 +209,7 @@ export class SpeechPlayback {
 			this.#maybeFinishPcmStream(stream);
 		};
 		source.start(startAt);
-		// Natural 40 ms breath pause before live LLM TTS chains seamlessly onto the tail.
+		// Natural 40 ms breath pause before live LLM TTS chains cleanly onto the tail.
 		stream.nextPlayTime = startAt + audioBuffer.duration + 0.04;
 		this.#armWatchdog(stream, audioContext);
 		this.#deps.log(`Instant filler started durationMs=${Math.round(audioBuffer.duration * 1000)}`);

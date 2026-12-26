@@ -6,18 +6,65 @@ Build, play, and upgrade 60 FPS HTML5 arcade games with an AI robot inside [Pi R
   <img src="assets/logo.svg" width="160" alt="Arcade GameLab" />
 </p>
 
-![CI](https://img.shields.io/github/actions/workflow/status/Marsmensch/pi-roam-arcade-gamelab/ci.yml?branch=main)
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![Node >= 26.15.0](https://img.shields.io/badge/Node-%3E%3D26.15.0-339933.svg)
-![Pi Roam >= 1.12.0](https://img.shields.io/badge/Pi%20Roam-%3E%3D1.12.0-6366f1.svg)
+<p align="center">
+  <a href="https://github.com/Marsmensch/pi-roam-arcade-gamelab/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Marsmensch/pi-roam-arcade-gamelab/ci.yml?branch=main" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Node-%3E%3D26.15.0-339933.svg" alt="Node >= 26.15.0" />
+  <img src="https://img.shields.io/badge/Pi%20Roam-%3E%3D1.12.0-6366f1.svg" alt="Pi Roam >= 1.12.0" />
+</p>
+
+---
+
+## Interface Showcase
+
+All screenshots below use synthetic example profiles (`Ada` / `Byte` and `Milo` / `Nova`) captured on a clean Pi Roam `1.12.0` instance with zero external sidecars.
+
+### FIG. 01 — Kid View, Daily Quota, Surprise Me!, and Overnight Upgrade Banner
+
+![Kid View with Cyber Arcade theme, Surprise Me button, overnight Rainbow Magnet upgrade banner, and game shelf](assets/screenshots/01-kid-view.png)
+
+*Ada opens her Cyber Arcade screen (`~child`). She sees her daily game counter (`2 left`), the **Surprise me!** generator, a typing bar for Byte, a morning upgrade banner for **Star Hopper** (`Try first`, `Awesome! Keep it`, `Change back`), and her game shelf with **Robo Rally** armed for tonight (`Night Extra ON`).*
+
+### FIG. 02 — Sandboxed 60 FPS HTML5 Game Player
+
+![Live Star Hopper HTML5 Canvas game inside an opaque sandboxed iframe](assets/screenshots/02-live-game.png)
+
+*Clicking **Try first** launches **Star Hopper** inside an opaque-origin sandboxed iframe. Floating `← Byte` and reload controls stay clear of the game HUD, while pre-flight V8 and temporal dead zone (TDZ) checks block broken builds before they reach the screen.*
+
+### FIG. 03 — Parent View, Taste Insights, and Single-File Offline Export
+
+![Parent View showing Overnight Auto-Improve summary, daily quota bonus button, learned likes and avoids, active screen status, and game cards](assets/screenshots/03-parent-view.png)
+
+*Parents monitor each lab from `~games`. The top insights bar summarizes overnight runs, daily quota usage (`1/3`) with a one-click `+1 game today` bonus, learned likes and dislikes, and the game currently on screen. Each game card supports rename, undo, hide, delete, and privacy-vetted offline HTML export.*
+
+### FIG. 04 — Multi-Lab Arcade Studio
+
+![Arcade Studio showing Ada and Milo lab cards with distinct themes, game counts, armed overnight counts, learned tastes, and 4-language switcher](assets/screenshots/04-arcade-studio.png)
+
+*Arcade Studio (`~studio`) manages all labs from one screen: per-lab themes (`Cyber Arcade`, `Celestial Glow`), game and overnight counters, learned player tastes, global pipeline limits, HTML audits, and instant `EN / DE / ES / 日本語` switching.*
 
 ---
 
 ## For Humans
 
-### Purpose
+### Why Arcade GameLab Exists
 
-Arcade GameLab turns Pi Roam into a parent-supervised game studio for children. Children build playable HTML5 Canvas games by typing or speaking. Parents control daily quotas, overnight upgrades, privacy blocklists, and single-file offline HTML exports. All core features work without external sidecar servers.
+Children love inventing games, but raw chat prompts break easily: missing assets, JavaScript syntax errors, uncapped API spend, and unguarded HTML exports turn play sessions into debugging sessions.
+
+Arcade GameLab solves this inside [Pi Roam](https://github.com/earendil-works/pi-roam) as a standalone plugin (`arcade.gamelab`):
+
+- **Works out of the box with zero sidecars.** Typing, 60 FPS Canvas games, embedded WebAssembly (WASM) pixel-art generation, daily quotas, overnight upgrades, and offline HTML export all run locally inside Pi Roam.
+- **Protects game quality before saving.** Every generated HTML file passes a V8 syntax parse, an O(N) TDZ reference check, an unclosed-`<script>` check, sprite-slicing validation, and a 60 FPS/privacy audit before it overwrites a playable game.
+- **Learns what each child enjoys.** When a child keeps or reverts an overnight upgrade, the plugin updates per-lab taste tags (`double-jump`, `rainbow-magnet`, `boss-rush`). Future **Surprise me!** ideas and overnight features adapt to those tastes automatically.
+- **Keeps exports private.** Single-file offline HTML exports strip metadata, inline sprites, inject an ephemeral storage shim and strict Content Security Policy (CSP), and block child names, robot names, private hosts, and custom blocklist entries across all visible labs.
+
+### Practical Everyday Flows
+
+1. **Create a lab in 30 seconds:** Open **Arcade GameLab** from Pi Home and click **New GameLab**. Enter a child name, age, language (`en`, `de`, `es`, or `ja`), robot name, and theme (`auto`, `cyber`, `celestial`, `classic`, `forest`, or `ocean`). Leave the speech fields blank to start in typing-first mode.
+2. **Build from an idea or hit Surprise me!:** Open the Child Screen (`~child`) on a tablet, Chromebook, or desktop (installable as a Progressive Web App). The child types an idea or taps **Surprise me!** to let the robot pitch and build a fresh game based on observed tastes.
+3. **Arm one overnight feature:** On any game card, the child taps **Night Extra**. During the configured overnight window, the robot adds one focused feature, snapshots the previous HTML in SQLite, verifies the new build, and disarms the toggle automatically so it never loops.
+4. **Try, Keep, or Revert the next morning:** When the child opens the lab, the upgrade banner lets them **Try first**, **Keep it**, or **Change back** with one tap. Reverting restores the exact pre-upgrade snapshot unless the child already made newer edits.
+5. **Share a game offline with friends:** In Parent View (`~games`), open a game menu and choose **Export offline HTML**. The server verifies privacy rules, bundles the embedded Pixel Forge runtime and assets into one standalone `.html` file, and adds a clean **Download Game** button for friends.
 
 ### Prerequisites
 
@@ -29,6 +76,8 @@ Arcade GameLab turns Pi Roam into a parent-supervised game studio for children. 
 ### Installation
 
 ```bash
+git clone https://github.com/Marsmensch/pi-roam-arcade-gamelab.git
+cd pi-roam-arcade-gamelab
 npm install --ignore-scripts
 npm run check
 npm test
@@ -37,33 +86,18 @@ pi-roam plugin install . --yes
 
 ### Configuration
 
-Copy `.env.example` to `.env` to set local test or hygiene overrides. Runtime settings (lab profiles, daily quotas, speech URLs, tokens, and optional asset sidecars) live inside Pi Roam SQLite (`ArcadeStore`) and Pi Roam `Secrets`.
-
-### Startup and Usage
-
-1. Open **Arcade GameLab** from Pi Home.
-2. Create a lab with a robot name, child name, age, language (`en`, `de`, `es`, or `ja`), and visual theme (`auto`, `cyber`, `celestial`, `classic`, `forest`, or `ocean`).
-3. Open the Child Screen (`~child`). Typing works immediately with no speech server.
-4. Click **Surprise Me!** to generate an original game concept from observed player tastes.
-5. Toggle **Night Extra** or **Night Upgrade** on any game card to queue one overnight feature upgrade. Keep or revert the upgrade the next day.
-6. Open **Arcade Studio** (`~studio`) from the lab list or parent bar to manage quotas, upgrades, model routing, privacy blocklists, and HTML audits.
+Copy `.env.example` to `.env` if you want local test or privacy-scanner overrides. All runtime settings—lab profiles, daily quotas, overnight schedule, privacy blocklists, speech service URLs, tokens, and optional external asset sidecars—are stored inside Pi Roam SQLite (`ArcadeStore`) and Pi Roam `Secrets`.
 
 ### Built-In Features vs. Optional Add-Ons
 
 | Capability | Built-In (Zero Sidecars) | Optional Add-On |
 | --- | --- | --- |
-| **Kid and Parent Views** | Three-zone KidView (6 themes), ParentView, in-app Studio (`~studio`), 4-language UI (`en`, `de`, `es`, `ja`) | None |
-| **Typing and Voice** | Typing-first mode (`speechUrl = ""`) | Connect `sts-server` in **Speech service** for hands-free voice and pre-cached reaction audio |
+| **Kid and Parent Views** | Three-zone KidView (6 themes), ParentView, in-app Arcade Studio (`~studio`), 4-language UI (`en`, `de`, `es`, `ja`) | None |
+| **Typing and Voice** | Typing-first mode (`speechUrl = ""`) | Connect `sts-server` in **Speech service** for hands-free voice, 16 kHz Butterworth barge-in DSP, and pre-cached reaction audio |
 | **Pixel Art and Sprites** | Embedded C/WASM Pixel Forge (`118.7 KiB` WASM + QAT-INT4 weights) with SQLite cache and zero-fetch browser runtime | Set `sidecars.assetApiUrl` and `sidecars.assetBaseUrl` in Studio for an external asset catalog |
 | **Pre-Flight Validator** | V8 syntax parser, O(N) TDZ analyzer, unclosed-`<script>` guard, sprite-slicing check, 60 FPS and privacy auditor | None |
 | **Offline Export** | Single-file HTML export with inlined assets, Pixel Forge runtime, ephemeral storage shim, strict CSP, and Download button | None |
 | **Schedulers** | Disabled by default (`overnightEnabled = false`, `dailyResetEnabled = false`) | Enable in **Pipeline & Safety** with an IANA timezone |
-
-### Examples
-
-- **Zero-sidecar setup**: Leave `speechUrl` and `sidecars` blank. Kids type ideas and generate sprites with WASM Pixel Forge.
-- **Offline game sharing**: Open **Games** in ParentView and click **Export offline HTML**. The exporter strips metadata, scans for child names and private hosts, and bundles a standalone `.html` file.
-- **Rebuild WASM Pixel Forge**: Run `./scripts/build-wasm.sh` (it compiles the C99 kernel and regenerates `pixel-forge-data.ts`).
 
 ### Roles and Permissions
 
@@ -72,15 +106,18 @@ Copy `.env.example` to `.env` to set local test or hygiene overrides. Runtime se
 | **Viewer** | Read accessible labs, quotas, upgrades, preferences, HTML audit, and export preview | Read profile and games, play and open/close games (`show`), report errors, join voice stream | Read speech URL and token status |
 | **Participant** | Trigger `Surprise Me`, toggle `Auto-Improve`, keep/revert upgrades, record ideas/preferences/audits, report lab errors (scoped to labs with `participate` on `Robot`), forge sprites, and propose upgrades (requires `build` on `Robot`) | Play and interact in the lab (`participate`); save, edit, and undo games (`build` for robot agents and editors) | Read speech URL and token status |
 | **Editor** | Grant `+1` bonus slot, run overnight upgrades, apply model routing, reset lab context, and clear lab alerts (scoped to labs with `configure` on `Robot`) | Rename, hide, and delete games; configure lab settings; use ParentView and offline export | Read speech URL and token status |
-| **Admin** | All Editor permissions, plus update Studio settings, delete ideas, and read root Studio streams | All Editor permissions, plus member and role management | Configure speech URL, token, and voice previews |
+| **Admin** | All Editor permissions, plus update Studio settings, delete ideas, and read multi-lab Studio streams | All Editor permissions, plus member and role management | Configure speech URL, token, and voice previews |
 
-### License and Credits
+### Credits and Inspiration
 
-- Owned code, docs, graphics, and Pixel Forge assets: [LICENSE](LICENSE) (MIT, Copyright (c) 2026 Marsmensch).
-- Third-party components and attributions: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- Security policy and disclosure process: [SECURITY.md](SECURITY.md).
-- Contribution rules: [CONTRIBUTING.md](CONTRIBUTING.md).
-- Release history: [CHANGELOG.md](CHANGELOG.md).
+- **Mario Zechner ([@badlogic](https://github.com/badlogic))**: Arcade GameLab builds directly on the original GameLab idea and initial implementation created by Mario Zechner ([`badlogic/pi-gamelab`](https://github.com/badlogic/pi-gamelab)). His concept—giving children a playful robot companion inside Pi Roam to invent and play their own browser games—made this project possible.
+- **Earendil Inc.**: Creators of [Pi Roam](https://github.com/earendil-works/pi-roam), whose plugin, Chord storage, workspace permission, and session architecture power every view and server handler here.
+- **License and Project Policies**:
+  - Owned code, documentation, graphics, screenshots, and Pixel Forge assets: [LICENSE](LICENSE) (MIT, Copyright (c) 2026 Marsmensch).
+  - Third-party components and attributions: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+  - Security policy and disclosure process: [SECURITY.md](SECURITY.md).
+  - Contribution guidelines: [CONTRIBUTING.md](CONTRIBUTING.md).
+  - Release history: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -88,20 +125,20 @@ Copy `.env.example` to `.env` to set local test or hygiene overrides. Runtime se
 
 ### Repository Purpose
 
-Standalone Pi Roam plugin (`arcade.gamelab`) providing multi-lab HTML5 game creation, pre-flight V8/TDZ validation, embedded WASM Pixel Forge, optional real-time voice, and privacy-vetted offline HTML export.
+Standalone Pi Roam plugin (`arcade.gamelab`) providing multi-lab HTML5 game creation, pre-flight V8/TDZ validation, embedded WASM Pixel Forge, optional real-time voice with 16 kHz barge-in DSP, one-shot overnight upgrades with snapshot revert, and privacy-vetted offline HTML export.
 
 ### Directory Tree
 
 ```text
 pi-roam-arcade-gamelab/
-├── assets/               # Release SVG logo (assets/logo.svg)
+├── assets/               # Release SVG logo (assets/logo.svg) and synthetic UI screenshots (assets/screenshots/)
 ├── pixel-forge/          # C99 SIMD128 kernel, QAT-INT4 weights, MODEL_CARD.md
 ├── scripts/              # build-wasm.sh, build-pixel-forge.mjs, check-privacy-hygiene.mjs
 ├── server/               # Server handlers: things-lab, thing-studio, http-routes, http-utils, automation, external-assets
-├── store/                # Chord SQLite schema (12 tables), mappers, robots-games, studio mutations
-├── test/                 # Unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
-│   └── page/             # Real-Chromium Pi Roam 1.12 openPage browser tests
-├── voice/                # Client VoiceEngine, barge-in detector, PCM playback, instant reaction cache, TTS text helpers
+├── store/                # Chord SQLite schema (13 tables), mappers, robots-games, studio mutations
+├── test/                 # 47 unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
+│   └── page/             # 3 real-Chromium Pi Roam 1.12 openPage browser tests
+├── voice/                # Client VoiceEngine, 16 kHz Butterworth barge-in DSP, PCM playback, instant reaction cache
 ├── contract.ts           # Shared Chord schemas, ticks, and constants
 ├── plugin.ts             # Pi Roam plugin definition
 ├── server.ts             # Server facet entry point
@@ -116,13 +153,13 @@ pi-roam-arcade-gamelab/
 flowchart LR
   UI["Web Facet (web.tsx)\nLabList · KidView · ParentView · StudioView"] <--> Server["Server Facet (server.ts)\nRobotKind · StudioKind · SpeechKind · HTTP/WS Routes"]
   Worker["Worker Facet (worker.ts)\n22 Agent Tools · Prompt Sections"] <--> Server
-  Server <--> SQLite["ArcadeStore (SQLite, 12 Tables)\nGames · Quotas · Preferences · Upgrades · Forged Cache"]
+  Server <--> SQLite["ArcadeStore (SQLite, 13 Tables)\nGames · Quotas · Preferences · Upgrades · Snapshots · Forged Cache"]
   Server -. "Optional" .-> Sidecars["Optional Sidecars\nsts-server (Voice) · External Asset Catalog"]
 ```
 
 - **Entry points**: `plugin.ts` (manifest contract), `server.ts` (server facet), `store.ts` (SQLite store), `web.tsx` (React UI facet), `worker.ts` (agent tools).
-- **Data flow**: UI and worker tools call Chord things (`RobotKind`, `StudioKind`, `SpeechKind`). Server handlers enforce permissions and V8/TDZ validation before writing to SQLite (`ArcadeStore`). `GameFrame` loads games from `/x/arcade.gamelab/game/:workspace/:robot/:game` inside an opaque-origin sandboxed iframe.
-- **External interfaces**: Optional `sts-server` WebSocket bridge (`/x/arcade.gamelab/voice/...`), optional asset catalog HTTP API (`sidecars.assetApiUrl`), public Pixel Forge routes (`/x/arcade.gamelab/forge/*`), and dynamic PWA manifest (`/x/arcade.gamelab/manifest/:workspace/:robot`).
+- **Data flow**: UI and worker tools call Chord things (`RobotKind`, `StudioKind`, `SpeechKind`). Server handlers enforce per-lab authorization and V8/TDZ validation before writing to SQLite (`ArcadeStore`). `GameFrame` renders games from `/x/arcade.gamelab/game/:workspace/:robot/:game` inside an opaque-origin sandboxed iframe with CSP injected into `<head>`.
+- **External interfaces**: Optional `sts-server` WebSocket bridge (`/x/arcade.gamelab/voice/...`), optional asset catalog HTTP API (`sidecars.assetApiUrl`), public Pixel Forge routes (`/x/arcade.gamelab/forge/*`), and signed dynamic PWA manifest (`/x/arcade.gamelab/manifest/:workspace/:robot`).
 
 ### Setup, Lint, and Test Commands
 
@@ -130,10 +167,10 @@ flowchart LR
 npm install --ignore-scripts
 npm run format           # Format code with Biome
 npm run check            # TypeScript + Biome (zero warnings) + pi-roam plugin check
-npm run check:privacy    # Scan tracked files for private hosts, IPs, paths, and secrets
+npm run check:privacy    # Scan tracked files for private hosts, IPs, paths, secrets, and auto-learned store names
 npm run check:licenses   # Audit production dependency licenses
-npm test                 # Run unit, server, worker, audit, voice, and Pixel Forge tests
-npm run test:page        # Run real-Chromium Pi Roam 1.12 openPage browser tests
+npm test                 # Run 47 unit, server, worker, audit, voice, and Pixel Forge tests
+npm run test:page        # Run 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ./scripts/build-wasm.sh  # Rebuild pixel-forge/*.wasm and regenerate pixel-forge-data.ts
 ```
 
@@ -141,22 +178,24 @@ npm run test:page        # Run real-Chromium Pi Roam 1.12 openPage browser tests
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
+| `ARCADE_PRIVACY_BLOCKLIST_FILE` | No | Optional path to a local newline-delimited private blocklist file for `npm run check:privacy` |
+| `ARCADE_PRIVACY_STORE_DB` | No | Optional path to a local Pi Roam `store.sqlite` for autonomous lab/privacy-name discovery |
 | `ARCADE_PRIVACY_EXTRA` | No | Comma-separated extra private terms (min 3 chars) blocked by `npm run check:privacy` |
 | `CHROMIUM_BIN` | No | Override Chrome or Chromium binary path for `npm run test:page` |
 | `PI_ROAM_BROWSER_TESTS` | No | Set to `1` to run real-Chromium `openPage` tests (set automatically by `npm run test:page`) |
 
 ### Conventions
 
-- Write all documentation, templates, code, and comments in English using ASD-STE100 style.
+- Write all documentation, templates, code, and comments in English using ASD-STE100 style (short sentences, active voice, zero marketing clichés).
 - Keep functions small, typed, and free of Biome warnings.
 - Keep runtime UI localization bundles (`messages.ts`, `voice/instant-phrases.ts`, `voice/speech-text.ts`) in 100% parity across `en`, `de`, `es`, and `ja`.
-- Separate synthetic test fixtures from real user data. Never commit personal names, live UUIDs, or private hosts.
+- Separate synthetic test fixtures and screenshots from real user data. Never commit personal names, live UUIDs, or private hosts.
 
 ### Boundaries and Restricted Zones
 
 - Do not hand-edit `pixel-forge-data.ts`. Regenerate it with `npm run build:forge`.
-- Do not change the 12-table SQLite schema in `store/schema.ts` without an explicit migration plan.
-- Do not weaken CSP headers, socket-level SSRF checks (`server/http-utils.ts`), cross-lab authorization (`server/thing-studio.ts`), V8/TDZ validation, or privacy export filters.
+- Do not change the 13-table SQLite schema in `store/schema.ts` without an explicit migration plan.
+- Do not weaken CSP headers, socket-level IPv4/IPv6 SSRF checks (`server/http-utils.ts`), cross-lab authorization (`server/thing-studio.ts`), V8/TDZ validation, or privacy export filters.
 - Never commit `.env`, secrets, build artifacts, or external asset packs.
 - Never run destructive Git commands without explicit user approval.
 - Edit `LICENSE` or `THIRD_PARTY_NOTICES.md` only with verified upstream source proof.

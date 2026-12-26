@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
 // Persistent Chord SQLite schema and contract (`ArcadeStore`) for Arcade GameLab (`arcade.gamelab`).
-// IMPORTANT: Keep all 12 table names, versions, columns, keys, and indexes backwards-compatible so existing
+// IMPORTANT: Keep all original table names, versions, columns, keys, and indexes backwards-compatible so existing
 // installations survive plugin upgrades with zero data migration.
 
 import {
@@ -253,7 +253,7 @@ export const ArcadeStore = arcadePlugin.local("store", {
 });
 
 // ============================================================================
-// SQLITE TABLES (12 tables — schema frozen for zero-migration compatibility)
+// SQLITE TABLES (13 tables — existing 12 tables frozen for zero-migration compatibility)
 // ============================================================================
 
 export const Robots = arcadePlugin.table("robots", {

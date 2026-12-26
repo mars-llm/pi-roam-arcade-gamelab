@@ -8,7 +8,7 @@ This repository is licensed under the MIT License (`Copyright (c) 2026 Marsmensc
 | --- | --- | --- | --- | --- |
 | `pi-gamelab` (initial lab and voice plumbing) | Upstream `main` (2026) | Mario Zechner / Earendil Inc. | MIT | https://github.com/badlogic/pi-gamelab |
 
-All UI icons in `assets/logo.svg` and `kid-view.tsx`, the acoustic barge-in detector in `voice/barge-in.ts`, and all Pixel Forge C99 code and QAT-INT4 weights (`pixel-forge/`) are original works owned by Marsmensch (2026, MIT).
+All UI icons in `assets/logo.svg` and `kid-view.tsx`, all synthetic UI screenshots in `assets/screenshots/`, the acoustic barge-in detector in `voice/barge-in.ts`, and all Pixel Forge C99 code and QAT-INT4 weights (`pixel-forge/`) are original works owned by Marsmensch (2026, MIT).
 
 ## Direct, Peer, and Development Dependencies
 

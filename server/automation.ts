@@ -170,6 +170,7 @@ export async function dispatchOvernightUpgrades(
 			safeDislikes.length > 0 ? `Avoid previously disliked tags: ${safeDislikes.join(", ")}.` : "",
 			"Task: Add EXACTLY ONE joyful, high-impact gameplay feature (power-up, bonus mode, mini-boss, secret, or visual/audio polish) to this existing game.",
 			"Keep 60 FPS, strict sandbox safety (no localStorage/network), and zero personal names.",
+			"Do NOT call open during overnight Auto-Improve — leave the robot face visible so the player sees the morning upgrade banner first.",
 			`After updating the game, call ${agentTool(StudioKind.name, "propose-upgrade")} with studio "${studio}", robot "${r.robot}", game "${meta.game}", gameTitle "${safeTitle}", a short featureTitle in ${r.settings.language}, a 1-sentence featureSummary in ${r.settings.language}, and 2-4 featureTags.`,
 		]
 			.filter(Boolean)

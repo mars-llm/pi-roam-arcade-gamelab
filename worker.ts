@@ -8,7 +8,7 @@
 // - `arcade__gamelab__studio__*`: forge-sprite, propose-upgrade, record-preference, add-idea, audit
 // - 2-role shaping prompt (`## The robot` + `## The builder` subagent architecture) so a child can keep talking
 //   and barge in while a fresh builder subagent creates/edits games in the background — works 100% out of the box
-//   with zero sidecars (built-in Pixel Forge + Canvas/SVG + WebAudio) AND seamlessly uses an optional external
+//   with zero sidecars (built-in Pixel Forge + Canvas/SVG + WebAudio) AND supports an optional external
 //   CC0 asset catalog when `Studio.settings.sidecars.assetBaseUrl` is configured!
 
 import {

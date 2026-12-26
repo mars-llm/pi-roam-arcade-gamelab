@@ -89,7 +89,8 @@ export function serveStudioThing(
 				wsRows: { readonly rows: readonly { readonly robot: RobotId }[] },
 				answers: Readonly<Record<string, { readonly ticks: readonly string[] } | undefined>>,
 			): T[] => {
-				if (wsRows.rows.length === 0) return canSeeAllLabs ? [...rows] : [];
+				if (canSeeAllLabs) return [...rows];
+				if (wsRows.rows.length === 0) return [];
 				const allowed = new Set(
 					wsRows.rows.filter((r) => answers[r.robot]?.ticks.includes("play")).map((r) => r.robot),
 				);

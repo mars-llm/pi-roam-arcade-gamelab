@@ -1138,7 +1138,7 @@ export class VoiceEngine {
 		// its words stopped it already), so it is answered now. Work handed to a doer subagent keeps going.
 		this.#transcripts.push(message.text, message.interrupts && !stopped);
 		if (this.#autoMuteAfterUtterance) this.setMuted(true);
-		// Instant < 10 ms pre-cached robot reaction while Gemini streams token #1 (live TTS chains seamlessly onto its tail).
+		// Instant < 10 ms pre-cached robot reaction while Gemini streams token #1 (live TTS chains cleanly onto its tail).
 		if (message.interrupts && this.#producer()) {
 			void this.#playInstantReaction(classifyKidIntent(text));
 		}
