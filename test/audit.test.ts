@@ -271,4 +271,75 @@ describe("audit.ts", () => {
 		analyzeGameHtml(intervalPayload, defaultStudioSettings(), []);
 		assert.ok(performance.now() - t0 < 500, "512 KB adversarial ReDoS payloads must stay linear");
 	});
+
+	it("autonomously learns child & Studio privacy terms from a Pi Roam SQLite store without echoing leaked terms", async () => {
+		const { execFileSync } = await import("node:child_process");
+		const fs = await import("node:fs");
+		const os = await import("node:os");
+		const path = await import("node:path");
+		const { DatabaseSync } = await import("node:sqlite");
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "arcade-privacy-test-"));
+		try {
+			const dbPath = path.join(tmpDir, "store.sqlite");
+			const db = new DatabaseSync(dbPath);
+			db.exec(`
+				CREATE TABLE "arcade.gamelab.store:arcade.gamelab.robots" (robot TEXT PRIMARY KEY, settings TEXT);
+				CREATE TABLE "arcade.gamelab.store:arcade.gamelab.studios" (studio TEXT PRIMARY KEY, settings TEXT);
+			`);
+			const secretChild = "ZephiraTestKid";
+			const secretSchool = "OakwoodAcademyTest";
+			db.prepare(`INSERT INTO "arcade.gamelab.store:arcade.gamelab.robots" VALUES (?, ?)`).run(
+				"r1",
+				JSON.stringify({ child: secretChild, robot: "Beeper", spokenRobotName: "" }),
+			);
+			db.prepare(`INSERT INTO "arcade.gamelab.store:arcade.gamelab.studios" VALUES (?, ?)`).run(
+				"s1",
+				JSON.stringify({ privacyBlocklist: [secretSchool] }),
+			);
+			db.close();
+
+			const scanDir = path.join(tmpDir, "repo");
+			fs.mkdirSync(scanDir);
+			fs.writeFileSync(path.join(scanDir, "clean.ts"), "export const ok = true;\n");
+			const scriptPath = path.resolve(import.meta.dirname, "..", "scripts", "check-privacy-hygiene.mjs");
+
+			// Clean dir passes and reports learned terms without printing them
+			const passOut = execFileSync(process.execPath, [scriptPath], {
+				env: {
+					...process.env,
+					ARCADE_PRIVACY_SCAN_ROOT: scanDir,
+					ARCADE_PRIVACY_STORE_DB: dbPath,
+					ARCADE_PRIVACY_EXTRA: "",
+				},
+				encoding: "utf8",
+			});
+			assert.ok(passOut.includes("PRIVACY HYGIENE CHECK PASSED"));
+			assert.ok(!passOut.includes(secretChild));
+			assert.ok(!passOut.includes(secretSchool));
+
+			// Leaked child name triggers failure and masks the secret term in stderr
+			fs.writeFileSync(path.join(scanDir, "leak.md"), `Game built for ${secretChild}'s class at ${secretSchool}\n`);
+			let stderr = "";
+			try {
+				execFileSync(process.execPath, [scriptPath], {
+					env: {
+						...process.env,
+						ARCADE_PRIVACY_SCAN_ROOT: scanDir,
+						ARCADE_PRIVACY_STORE_DB: dbPath,
+						ARCADE_PRIVACY_EXTRA: "",
+					},
+					encoding: "utf8",
+					stdio: "pipe",
+				});
+				assert.fail("Expected privacy scanner to fail on learned child/school leak");
+			} catch (err) {
+				stderr = String((err as { stderr?: string }).stderr ?? "");
+			}
+			assert.ok(stderr.includes("learned-privacy-term-#"));
+			assert.ok(!stderr.includes(secretChild), "Scanner stderr must never echo leaked personal names");
+			assert.ok(!stderr.includes(secretSchool), "Scanner stderr must never echo leaked blocklist terms");
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

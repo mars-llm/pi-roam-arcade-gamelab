@@ -25,7 +25,16 @@ import {
 	slugifyGameTitle,
 	stripMetadataForExport,
 } from "../audit.ts";
-import { DEFAULT_SOURCES, FORGE_PATH, GAME_MESSAGE, GAME_PATH, GameId, LabApp, MANIFEST_PATH } from "../contract.ts";
+import {
+	DEFAULT_SOURCES,
+	FORGE_PATH,
+	GAME_MESSAGE,
+	GAME_PATH,
+	GameId,
+	LabApp,
+	MANIFEST_PATH,
+	RobotKind,
+} from "../contract.ts";
 import { formatLabTitle } from "../messages.ts";
 import { buildPixelForgeRuntimeJs } from "../pixel-forge.ts";
 import { arcadePlugin } from "../plugin.ts";
@@ -294,10 +303,22 @@ async function runExportGamePage(
 	const store = await ctx.get(ArcadeStore, {});
 	const page = await store.page({ robot, game }, ctx);
 	if (page === null) return { kind: "error", status: 404 };
-	const rRow = (await store.robots.one.page({ robot }, 1, ctx)).items[0];
+	const allRobots = (await store.robots.all.page({}, 100, ctx)).items;
+	const rRow = allRobots.find((r) => r.robot === robot);
 	const { settings: studioSettings } = await activeStudioSettings(ctx);
-	// Scope dynamic privacy names strictly to this lab (never expose unrelated labs' names as a cross-lab oracle).
-	const childNames = rRow ? collectPrivacyNames([rRow]) : [];
+	// Auto-learn child/robot names across all labs visible to this parent/editor (blocks sibling names in shared exports too!).
+	const visibleRobots = [];
+	for (const candidate of allRobots) {
+		if (candidate.robot === robot) {
+			visibleRobots.push(candidate);
+			continue;
+		}
+		try {
+			const cRef = await ctx.get(RobotKind.contract, { workspace: candidate.workspace, thing: candidate.robot });
+			if (withTicks(cRef, "play") !== undefined) visibleRobots.push(candidate);
+		} catch {}
+	}
+	const childNames = collectPrivacyNames(visibleRobots);
 	const blocklist = studioSettings.strictPrivacyFilter ? [...studioSettings.privacyBlocklist, ...childNames] : [];
 
 	const rawRename = [...(request.query.get("renameTitle") ?? "")]

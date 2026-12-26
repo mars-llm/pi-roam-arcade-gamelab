@@ -183,16 +183,15 @@ describe("KidView & HomeTile (Pi Roam 1.12 openPage)", { skip: BROWSER_SKIP }, (
 		try {
 			await page.open(`/w/${piWs}/${labWs}/-?app=${LabApp}`);
 			await page.browser.wait(
-				`Boolean(document.querySelector('[data-theme="forest"]')) && document.body.textContent.includes('Hallo Milo!')`,
+				`Boolean(document.querySelector('[data-theme="forest"]')) && document.body.textContent.includes('Hallo Milo!') && (document.querySelector('link[rel="manifest"]')?.getAttribute('href') || '').includes('/x/arcade.gamelab/manifest/')`,
 			);
 			const checks = await page.browser.evaluate<{ parentBtn: number; manifestHref: string }>(
 				`({ parentBtn: document.querySelectorAll('[data-parent-back]').length, manifestHref: document.querySelector('link[rel="manifest"]')?.getAttribute('href') || '' })`,
 			);
 			assert.equal(checks.parentBtn, 0, "Participant kid must not see parent switch button");
 			assert.ok(
-				checks.manifestHref.includes("/x/arcade.gamelab/manifest/") ||
-					checks.manifestHref === "/manifest.webmanifest",
-				`Expected valid manifest link, got: ${checks.manifestHref}`,
+				checks.manifestHref.includes("/x/arcade.gamelab/manifest/"),
+				`Expected signed manifest link, got: ${checks.manifestHref}`,
 			);
 			await page.browser.leave();
 			assert.deepEqual(page.browser.errors, []);
