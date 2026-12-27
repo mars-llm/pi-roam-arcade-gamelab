@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>Template: Top-Down Adventure</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;user-select:none}
+  html,body{width:100%;height:100%;overflow:hidden;background:#0b1220;font-family:system-ui,sans-serif;color:#f8fafc}
+  canvas{display:block;width:100%;height:100%;image-rendering:pixelated}
+  #hud{position:fixed;top:12px;left:50%;transform:translateX(-50%);display:flex;gap:14px;background:rgba(11,18,32,.82);border:1px solid rgba(148,163,184,.35);padding:8px 16px;border-radius:999px;font-weight:700;z-index:10}
+  #overlay{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:rgba(11,18,32,.86);z-index:20;text-align:center}
+  #overlay button{background:#22c55e;color:#052e16;border:0;border-radius:14px;padding:14px 32px;font-size:20px;font-weight:800;cursor:pointer}
+  #dpad{position:fixed;bottom:16px;left:16px;display:grid;grid-template-columns:repeat(3,54px);gap:6px;z-index:15}
+  .db{width:54px;height:54px;border-radius:14px;border:2px solid rgba(255,255,255,.3);background:rgba(15,23,42,.7);color:#fff;font-size:20px;font-weight:800;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud"><span>🗝️ <b id="keys">0/3</b></span><span>💎 <b id="gems">0</b></span></div>
+<div id="overlay">
+  <h1>🗺️ Schatz-Labyrinth</h1>
+  <p>Sammle 3 Schlüssel, weiche den Wachen aus und öffne die Schatztruhe!</p>
+  <button id="startBtn">Start</button>
+</div>
+<div id="dpad">
+  <div></div><button class="db" id="bU">▲</button><div></div>
+  <button class="db" id="bL">◀</button><button class="db" id="bD">▼</button><button class="db" id="bR">▶</button>
+</div>
+<script src="/assets/packs/libs/gamelab-kit.min.js"></script>
+<script>
+(() => {
+  const { ctx, state } = GameKit.setupCanvas(document.getElementById("game"), { pixelated: true });
+  const input = GameKit.createInput();
+  input.bindTouch(document.getElementById("bL"), "left");
+  input.bindTouch(document.getElementById("bR"), "right");
+  input.bindTouch(document.getElementById("bU"), "up");
+  input.bindTouch(document.getElementById("bD"), "down");
+
+  const imgs = GameKit.loadImages({
+    hero: "/assets/packs/extra/svg-arcade/hero-knight.svg",
+    guard: "/assets/packs/extra/svg-arcade/enemy-ghost.svg",
+    key: "/assets/packs/extra/svg-arcade/item-key.svg",
+    gem: "/assets/packs/extra/svg-arcade/item-gem.svg",
+    chest: "/assets/packs/extra/svg-arcade/item-chest.svg",
+  });
+
+  const walls = [
+    { x: 240, y: 120, w: 40, h: 320 },
+    { x: 520, y: 260, w: 40, h: 340 },
+    { x: 820, y: 100, w: 40, h: 360 },
+  ];
+  let started = false, keysFound = 0, gems = 0;
+  const hero = { x: 110, y: 360, r: 20 };
+  const guards = [
+    { x: 400, y: 180, vy: 130, r: 20 },
+    { x: 700, y: 520, vy: -150, r: 20 },
+  ];
+  const keys = [
+    { x: 160, y: 140, got: false },
+    { x: 400, y: 580, got: false },
+    { x: 960, y: 180, got: false },
+  ];
+  const chest = { x: 1120, y: 580 };
+  const keysEl = document.getElementById("keys");
+  const gemsEl = document.getElementById("gems");
+
+  function hitsWall(nx, ny, r) {
+    return walls.some((w) => nx + r > w.x && nx - r < w.x + w.w && ny + r > w.y && ny - r < w.y + w.h);
+  }
+
+  function update(dt) {
+    if (!started) return;
+    let dx = (input.keys.right ? 1 : 0) - (input.keys.left ? 1 : 0);
+    let dy = (input.keys.down ? 1 : 0) - (input.keys.up ? 1 : 0);
+    const len = Math.hypot(dx, dy) || 1;
+    dx = (dx / len) * 260 * dt;
+    dy = (dy / len) * 260 * dt;
+    if (!hitsWall(hero.x + dx, hero.y, hero.r)) hero.x = Math.max(30, Math.min(1250, hero.x + dx));
+    if (!hitsWall(hero.x, hero.y + dy, hero.r)) hero.y = Math.max(30, Math.min(690, hero.y + dy));
+
+    for (const g of guards) {
+      g.y += g.vy * dt;
+      if (g.y < 90 || g.y > 630) g.vy = -g.vy;
+      if (Math.hypot(g.x - hero.x, g.y - hero.y) < g.r + hero.r) {
+        hero.x = 110; hero.y = 360;
+      }
+    }
+    for (const k of keys) {
+      if (!k.got && Math.hypot(k.x - hero.x, k.y - hero.y) < 34) {
+        k.got = true;
+        keysFound++;
+        keysEl.textContent = keysFound + "/3";
+      }
+    }
+    if (keysFound >= 3 && Math.hypot(chest.x - hero.x, chest.y - hero.y) < 42) {
+      gems += 100;
+      gemsEl.textContent = String(gems);
+      keysFound = 0;
+      keysEl.textContent = "0/3";
+      for (const k of keys) k.got = false;
+      hero.x = 110; hero.y = 360;
+    }
+  }
+
+  function drawImg(img, x, y, s, col) {
+    if (img && img.complete && img.naturalWidth > 0) ctx.drawImage(img, x - s / 2, y - s / 2, s, s);
+    else { ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, s / 2, 0, Math.PI * 2); ctx.fill(); }
+  }
+
+  function render() {
+    ctx.fillStyle = "#0b1220";
+    ctx.fillRect(0, 0, state.w, state.h);
+    ctx.save();
+    ctx.scale(state.w / 1280, state.h / 720);
+    ctx.fillStyle = "#1e293b";
+    for (const w of walls) ctx.fillRect(w.x, w.y, w.w, w.h);
+    for (const k of keys) if (!k.got) drawImg(imgs.key, k.x, k.y, 34, "#facc15");
+    drawImg(imgs.chest, chest.x, chest.y, 46, "#f59e0b");
+    for (const g of guards) drawImg(imgs.guard, g.x, g.y, 42, "#ef4444");
+    drawImg(imgs.hero, hero.x, hero.y, 44, "#38bdf8");
+    ctx.restore();
+  }
+
+  document.getElementById("startBtn").addEventListener("click", () => {
+    started = true;
+    document.getElementById("overlay").style.display = "none";
+  });
+  GameKit.createLoop((dt) => { update(dt); render(); }).start();
+})();
+</script>
+</body>
+</html>

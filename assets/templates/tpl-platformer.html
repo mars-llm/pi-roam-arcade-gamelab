@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>Template: Platformer + Tiny Brain</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;user-select:none;-webkit-user-select:none}
+  html,body{width:100%;height:100%;overflow:hidden;background:#0f172a;font-family:system-ui,sans-serif;color:#f8fafc}
+  canvas{display:block;width:100%;height:100%;image-rendering:pixelated}
+  #hud{position:fixed;top:12px;left:50%;transform:translateX(-50%);display:flex;gap:14px;background:rgba(15,23,42,.78);border:1px solid rgba(148,163,184,.3);padding:8px 16px;border-radius:999px;font-weight:700;z-index:10}
+  #overlay{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:rgba(15,23,42,.82);z-index:20;text-align:center;padding:24px}
+  #overlay button{background:#38bdf8;color:#0f172a;border:0;border-radius:14px;padding:14px 32px;font-size:20px;font-weight:800;cursor:pointer}
+  #touch{position:fixed;bottom:16px;left:16px;right:16px;display:flex;justify-content:space-between;pointer-events:none;z-index:15}
+  .tgrp{display:flex;gap:10px;pointer-events:auto}
+  .tbtn{width:62px;height:62px;border-radius:16px;border:2px solid rgba(255,255,255,.35);background:rgba(15,23,42,.65);color:#fff;font-size:24px;font-weight:800;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud"><span>⭐ <b id="score">0</b></span><span>❤️ <b id="hp">3</b></span><span>🤖 KI aktiv</span></div>
+<div id="overlay">
+  <h1>🏰 Sternen-Platformer</h1>
+  <p>Sammle Sterne und weiche dem schlauen KI-Wächter aus — dein KI-Begleiter hilft dir!</p>
+  <button id="startBtn">Start</button>
+</div>
+<div id="touch">
+  <div class="tgrp"><button class="tbtn" id="bLeft">◀</button><button class="tbtn" id="bRight">▶</button></div>
+  <div class="tgrp"><button class="tbtn" id="bJump">▲</button></div>
+</div>
+<script src="/assets/packs/libs/gamelab-kit.min.js"></script>
+<script src="/assets/packs/libs/gamelab-brain.min.js"></script>
+<script src="/assets/packs/libs/brains/platformer-chaser.v1.js"></script>
+<script src="/assets/packs/libs/brains/platformer-companion.v1.js"></script>
+<script>
+(() => {
+  const { ctx, state } = GameKit.setupCanvas(document.getElementById("game"), { pixelated: true });
+  const input = GameKit.createInput();
+  input.bindTouch(document.getElementById("bLeft"), "left");
+  input.bindTouch(document.getElementById("bRight"), "right");
+  input.bindTouch(document.getElementById("bJump"), "jump");
+
+  const chaserBrain = GameBrain.load("platformer-chaser");
+  const buddyBrain = GameBrain.load("platformer-companion");
+  const imgs = GameKit.loadImages({
+    hero: "/assets/packs/extra/svg-arcade/hero-knight.svg",
+    enemy: "/assets/packs/extra/svg-arcade/enemy-slime.svg",
+    buddy: "/assets/packs/extra/svg-arcade/buddy-owl.svg",
+    star: "/assets/packs/extra/svg-arcade/item-star.svg",
+  });
+
+  const plats = [
+    { x: 0, y: 520, w: 360, h: 32 },
+    { x: 430, y: 520, w: 360, h: 32 },
+    { x: 860, y: 520, w: 380, h: 32 },
+    { x: 240, y: 390, w: 280, h: 24 },
+    { x: 640, y: 350, w: 300, h: 24 },
+  ];
+  let started = false, score = 0, hp = 3, invuln = 0;
+  const player = { x: 120, y: 460, vx: 0, vy: 0, w: 36, h: 42, onGround: false, coyote: 0 };
+  const enemy = { x: 960, y: 460, vx: 0, vy: 0, w: 36, h: 36, onGround: false, dashCd: 0 };
+  const buddy = { x: 180, y: 460, vx: 0, vy: 0, w: 30, h: 30, onGround: false };
+  const star = { x: 760, y: 295, r: 18 };
+
+  const hasGroundAt = (px, py) => plats.some((p) => px >= p.x && px <= p.x + p.w && Math.abs(py - p.y) <= 22);
+  const scoreEl = document.getElementById("score");
+  const hpEl = document.getElementById("hp");
+
+  function stepBody(b, dt) {
+    b.vy = Math.min(720, b.vy + 1450 * dt);
+    const prevBot = b.y + b.h;
+    b.x = Math.max(10, Math.min(1200, b.x + b.vx * dt));
+    b.y += b.vy * dt;
+    b.onGround = false;
+    if (b.vy >= 0) {
+      for (const p of plats) {
+        if (b.x + b.w > p.x && b.x < p.x + p.w && prevBot <= p.y + 10 && b.y + b.h >= p.y) {
+          b.y = p.y - b.h;
+          b.vy = 0;
+          b.onGround = true;
+          break;
+        }
+      }
+    }
+    if (b.y > 680) { b.x = 120; b.y = 420; b.vx = 0; b.vy = 0; }
+  }
+
+  function update(dt) {
+    input.tick(dt);
+    if (!started) return;
+    if (invuln > 0) invuln -= dt;
+
+    // Player physics with coyote time + jump buffer
+    const move = (input.keys.right ? 1 : 0) - (input.keys.left ? 1 : 0);
+    player.vx = player.vx * 0.78 + move * 360 * 0.22;
+    player.coyote = player.onGround ? 0.1 : Math.max(0, player.coyote - dt);
+    if (input.consumeJump() && player.coyote > 0) {
+      player.vy = -590;
+      player.onGround = false;
+      player.coyote = 0;
+    }
+    stepBody(player, dt);
+
+    // Chaser enemy driven by TinyBrain
+    const eDir = enemy.vx >= 0 ? 1 : -1;
+    const eAct = chaserBrain.step([
+      (player.x - enemy.x) / 400, (player.y - enemy.y) / 200,
+      enemy.vx / 360, enemy.vy / 720, enemy.onGround ? 1 : -1,
+      hasGroundAt(enemy.x + eDir * 36, enemy.y + enemy.h) ? 1 : -1,
+      hasGroundAt(enemy.x - 36, enemy.y + enemy.h) ? 1 : -1,
+      hasGroundAt(enemy.x + 36, enemy.y + enemy.h) ? 1 : -1,
+      plats.some((p) => enemy.x >= p.x - 40 && enemy.x <= p.x + p.w + 40 && p.y < enemy.y - 20 && p.y > enemy.y - 160) ? 1 : -1,
+      enemy.dashCd <= 0 ? 1 : -1,
+    ]);
+    enemy.vx = enemy.vx * 0.8 + eAct.moveX * 260 * 0.2;
+    if (eAct.jump > 0.25 && enemy.onGround) { enemy.vy = -560; enemy.onGround = false; }
+    if (eAct.dash > 0.5 && enemy.dashCd <= 0) { enemy.vx += (eAct.moveX >= 0 ? 1 : -1) * 200; enemy.dashCd = 1.1; }
+    if (enemy.dashCd > 0) enemy.dashCd -= dt;
+    stepBody(enemy, dt);
+
+    // Companion driven by TinyBrain
+    const bDir = buddy.vx >= 0 ? 1 : -1;
+    const bAct = buddyBrain.step([
+      (player.x - buddy.x) / 400, (player.y - buddy.y) / 200,
+      (star.x - buddy.x) / 400, (star.y - buddy.y) / 200,
+      buddy.vx / 360, buddy.vy / 720, buddy.onGround ? 1 : -1,
+      hasGroundAt(buddy.x + bDir * 34, buddy.y + buddy.h) ? 1 : -1,
+      hasGroundAt(buddy.x - 34, buddy.y + buddy.h) ? 1 : -1,
+      hasGroundAt(buddy.x + 34, buddy.y + buddy.h) ? 1 : -1,
+    ]);
+    buddy.vx = buddy.vx * 0.8 + bAct.moveX * 290 * 0.2;
+    if (bAct.jump > 0.25 && buddy.onGround) { buddy.vy = -560; buddy.onGround = false; }
+    stepBody(buddy, dt);
+
+    // Collect star (player or buddy!)
+    if (Math.hypot(player.x - star.x, player.y - star.y) < 42 || Math.hypot(buddy.x - star.x, buddy.y - star.y) < 38) {
+      score += 10;
+      scoreEl.textContent = String(score);
+      const p = plats[Math.floor(Math.random() * plats.length)];
+      star.x = p.x + 40 + Math.random() * Math.max(40, p.w - 80);
+      star.y = p.y - 42;
+    }
+    if (invuln <= 0 && Math.hypot(player.x - enemy.x, player.y - enemy.y) < 34) {
+      hp = Math.max(0, hp - 1);
+      hpEl.textContent = String(hp);
+      invuln = 1.2;
+      if (hp === 0) { hp = 3; score = 0; hpEl.textContent = "3"; scoreEl.textContent = "0"; }
+    }
+  }
+
+  function drawSprite(img, x, y, w, h, fallbackColor) {
+    if (img && img.complete && img.naturalWidth > 0) ctx.drawImage(img, x, y, w, h);
+    else { ctx.fillStyle = fallbackColor; ctx.fillRect(x, y, w, h); }
+  }
+
+  function render() {
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(0, 0, state.w, state.h);
+    const sx = state.w / 1280, sy = state.h / 720;
+    ctx.save();
+    ctx.scale(sx, sy);
+    for (const p of plats) {
+      ctx.fillStyle = "#334155";
+      ctx.fillRect(p.x, p.y, p.w, p.h);
+      ctx.fillStyle = "#22c55e";
+      ctx.fillRect(p.x, p.y, p.w, 6);
+    }
+    drawSprite(imgs.star, star.x - 18, star.y - 18, 36, 36, "#facc15");
+    drawSprite(imgs.buddy, buddy.x, buddy.y, buddy.w, buddy.h, "#38bdf8");
+    drawSprite(imgs.enemy, enemy.x, enemy.y, enemy.w, enemy.h, "#f43f5e");
+    ctx.globalAlpha = invuln > 0 ? 0.55 : 1;
+    drawSprite(imgs.hero, player.x, player.y, player.w, player.h, "#a78bfa");
+    ctx.restore();
+  }
+
+  document.getElementById("startBtn").addEventListener("click", () => {
+    started = true;
+    document.getElementById("overlay").style.display = "none";
+  });
+  GameKit.createLoop((dt) => { update(dt); render(); }).start();
+})();
+</script>
+</body>
+</html>

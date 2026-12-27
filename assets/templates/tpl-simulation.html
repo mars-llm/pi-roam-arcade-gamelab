@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>Template: Ökosystem-Simulation + Live-Neuroevolution</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;user-select:none}
+  html,body{width:100%;height:100%;overflow:hidden;background:#042f2e;font-family:system-ui,sans-serif;color:#f0fdfa}
+  canvas{display:block;width:100%;height:100%}
+  #hud{position:fixed;top:12px;left:50%;transform:translateX(-50%);display:flex;gap:12px;align-items:center;background:rgba(4,47,46,.85);border:1px solid rgba(45,212,191,.35);padding:8px 16px;border-radius:999px;font-weight:700;z-index:10;font-size:14px}
+  #hud button{background:#14b8a6;color:#042f2e;border:0;border-radius:999px;padding:4px 12px;font-weight:800;cursor:pointer}
+  #overlay{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:rgba(4,47,46,.9);z-index:20;text-align:center;padding:24px}
+  #overlay button{background:#2dd4bf;color:#042f2e;border:0;border-radius:14px;padding:14px 32px;font-size:20px;font-weight:800;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">
+  <span>🐟 <b id="pop">0</b></span>
+  <span>🧬 Gen <b id="gen">1</b></span>
+  <button id="addFood">+ Futter</button>
+  <button id="speedBtn">1x</button>
+</div>
+<div id="overlay">
+  <h1>🧬 KI-Aquarium & Evolution</h1>
+  <p>Jede Kreatur hat ein eigenes neuronales Netz! Tippe ins Wasser, um Futter zu streuen, und beobachte echte Evolution.</p>
+  <button id="startBtn">Start</button>
+</div>
+<script src="/assets/packs/libs/gamelab-kit.min.js"></script>
+<script src="/assets/packs/libs/gamelab-brain.min.js"></script>
+<script src="/assets/packs/libs/brains/sim-creature.v1.js"></script>
+<script>
+(() => {
+  const canvas = document.getElementById("game");
+  const { ctx, state } = GameKit.setupCanvas(canvas);
+  const baseBrain = GameBrain.load("sim-creature");
+  const foodGrid = new GameKit.SpatialHash(80);
+  const imgs = GameKit.loadImages({
+    fish: "/assets/packs/extra/svg-arcade/sim-fish.svg",
+    shark: "/assets/packs/extra/svg-arcade/sim-predator.svg",
+    food: "/assets/packs/extra/svg-arcade/sim-food.svg",
+  });
+
+  let started = false, speedMult = 1, maxGen = 1;
+  const W = 1280, H = 720;
+  const foods = Array.from({ length: 32 }, () => ({ x: 60 + Math.random() * (W - 120), y: 60 + Math.random() * (H - 120) }));
+  const creatures = Array.from({ length: 24 }, () => ({
+    x: 120 + Math.random() * (W - 240),
+    y: 120 + Math.random() * (H - 240),
+    ang: Math.random() * Math.PI * 2,
+    energy: 0.9,
+    gen: 1,
+    hue: 160 + Math.floor(Math.random() * 60),
+    brain: baseBrain.cloneAndMutate(0.05, 0.15),
+  }));
+  const predators = [
+    { x: 200, y: 200, ang: 0 },
+    { x: 1000, y: 500, ang: Math.PI },
+  ];
+  const popEl = document.getElementById("pop");
+  const genEl = document.getElementById("gen");
+  const qBuf = [];
+
+  function update(dt) {
+    if (!started) return;
+    const stepDt = dt * speedMult;
+
+    foodGrid.clear();
+    for (const f of foods) foodGrid.insert(f);
+
+    // Move predators gently toward nearest creature
+    for (const p of predators) {
+      let best = null, bd = Infinity;
+      for (const c of creatures) {
+        const d = Math.hypot(c.x - p.x, c.y - p.y);
+        if (d < bd) { bd = d; best = c; }
+      }
+      if (best) {
+        const targetAng = Math.atan2(best.y - p.y, best.x - p.x);
+        const diff = Math.atan2(Math.sin(targetAng - p.ang), Math.cos(targetAng - p.ang));
+        p.ang += Math.max(-2.2 * stepDt, Math.min(2.2 * stepDt, diff));
+      }
+      p.x = Math.max(24, Math.min(W - 24, p.x + Math.cos(p.ang) * 95 * stepDt));
+      p.y = Math.max(24, Math.min(H - 24, p.y + Math.sin(p.ang) * 95 * stepDt));
+    }
+
+    // Step each neural creature
+    for (let i = creatures.length - 1; i >= 0; i--) {
+      const c = creatures[i];
+      const nearFoods = foodGrid.query(c.x, c.y, 260, qBuf);
+      let nf = nearFoods[0] || foods[0];
+      let nd = nf ? Math.hypot(nf.x - c.x, nf.y - c.y) : 300;
+      for (let j = 1; j < nearFoods.length; j++) {
+        const d = Math.hypot(nearFoods[j].x - c.x, nearFoods[j].y - c.y);
+        if (d < nd) { nd = d; nf = nearFoods[j]; }
+      }
+      let np = predators[0], pd = Math.hypot(predators[0].x - c.x, predators[0].y - c.y);
+      for (let j = 1; j < predators.length; j++) {
+        const d = Math.hypot(predators[j].x - c.x, predators[j].y - c.y);
+        if (d < pd) { pd = d; np = predators[j]; }
+      }
+
+      const cos = Math.cos(-c.ang), sin = Math.sin(-c.ang);
+      const rfx = nf ? (nf.x - c.x) * cos - (nf.y - c.y) * sin : 0;
+      const rfy = nf ? (nf.x - c.x) * sin + (nf.y - c.y) * cos : 0;
+      const rpx = (np.x - c.x) * cos - (np.y - c.y) * sin;
+      const rpy = (np.x - c.x) * sin + (np.y - c.y) * cos;
+      const wallDist = Math.min(c.x, W - c.x, c.y, H - c.y) / 200;
+
+      const act = c.brain.step([
+        c.energy * 2 - 1, rfx / 240, rfy / 240, Math.min(1, nd / 280) * 2 - 1,
+        rpx / 240, rpy / 240, Math.min(1, pd / 280) * 2 - 1,
+        wallDist * 2 - 1, Math.cos(c.ang), Math.sin(c.ang),
+      ]);
+
+      c.ang += act.turn * 4.2 * stepDt;
+      const spd = (act.speed * 0.5 + 0.5) * 185;
+      c.x = Math.max(16, Math.min(W - 16, c.x + Math.cos(c.ang) * spd * stepDt));
+      c.y = Math.max(16, Math.min(H - 16, c.y + Math.sin(c.ang) * spd * stepDt));
+      c.energy -= (0.045 + spd * 0.0002) * stepDt;
+
+      if (nf && nd < 22) {
+        c.energy = Math.min(1.5, c.energy + 0.55);
+        nf.x = 50 + Math.random() * (W - 100);
+        nf.y = 50 + Math.random() * (H - 100);
+        // Reproduce with mutated child brain!
+        if (c.energy > 1.2 && creatures.length < 48) {
+          c.energy -= 0.55;
+          const nextGen = c.gen + 1;
+          if (nextGen > maxGen) maxGen = nextGen;
+          creatures.push({
+            x: c.x + (Math.random() - 0.5) * 20,
+            y: c.y + (Math.random() - 0.5) * 20,
+            ang: Math.random() * Math.PI * 2,
+            energy: 0.7,
+            gen: nextGen,
+            hue: (c.hue + Math.floor((Math.random() - 0.5) * 16) + 360) % 360,
+            brain: c.brain.cloneAndMutate(0.08, 0.25),
+          });
+        }
+      }
+      if (pd < 24 || c.energy <= 0) {
+        creatures.splice(i, 1);
+      }
+    }
+
+    // Keep ecosystem alive if population drops low
+    while (creatures.length < 10) {
+      creatures.push({
+        x: 100 + Math.random() * (W - 200),
+        y: 100 + Math.random() * (H - 200),
+        ang: Math.random() * Math.PI * 2,
+        energy: 0.9,
+        gen: maxGen,
+        hue: 170,
+        brain: baseBrain.cloneAndMutate(0.08, 0.2),
+      });
+    }
+    popEl.textContent = String(creatures.length);
+    genEl.textContent = String(maxGen);
+  }
+
+  function render() {
+    ctx.fillStyle = "#042f2e";
+    ctx.fillRect(0, 0, state.w, state.h);
+    ctx.save();
+    ctx.scale(state.w / W, state.h / H);
+    for (const f of foods) {
+      if (imgs.food.complete && imgs.food.naturalWidth > 0) ctx.drawImage(imgs.food, f.x - 10, f.y - 10, 20, 20);
+      else { ctx.fillStyle = "#4ade80"; ctx.beginPath(); ctx.arc(f.x, f.y, 6, 0, Math.PI * 2); ctx.fill(); }
+    }
+    for (const c of creatures) {
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.rotate(c.ang);
+      if (imgs.fish.complete && imgs.fish.naturalWidth > 0) ctx.drawImage(imgs.fish, -16, -12, 32, 24);
+      else { ctx.fillStyle = `hsl(${c.hue},80%,60%)`; ctx.beginPath(); ctx.arc(0, 0, 10, 0, Math.PI * 2); ctx.fill(); }
+      ctx.restore();
+    }
+    for (const p of predators) {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.ang);
+      if (imgs.shark.complete && imgs.shark.naturalWidth > 0) ctx.drawImage(imgs.shark, -24, -18, 48, 36);
+      else { ctx.fillStyle = "#fb7185"; ctx.beginPath(); ctx.arc(0, 0, 16, 0, Math.PI * 2); ctx.fill(); }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (!started) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * W;
+    const y = ((e.clientY - rect.top) / rect.height) * H;
+    for (let i = 0; i < 4; i++) {
+      foods.push({ x: x + (Math.random() - 0.5) * 40, y: y + (Math.random() - 0.5) * 40 });
+      if (foods.length > 80) foods.shift();
+    }
+  });
+  document.getElementById("addFood").addEventListener("click", () => {
+    for (let i = 0; i < 6; i++) foods.push({ x: 60 + Math.random() * (W - 120), y: 60 + Math.random() * (H - 120) });
+  });
+  const spdBtn = document.getElementById("speedBtn");
+  spdBtn.addEventListener("click", () => {
+    speedMult = speedMult === 1 ? 2 : 1;
+    spdBtn.textContent = speedMult + "x";
+  });
+  document.getElementById("startBtn").addEventListener("click", () => {
+    started = true;
+    document.getElementById("overlay").style.display = "none";
+  });
+  GameKit.createLoop((dt) => { update(dt); render(); }).start();
+})();
+</script>
+</body>
+</html>

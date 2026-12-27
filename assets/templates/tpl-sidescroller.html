@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>Template: Sidescroller + Pilot Brain</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;user-select:none}
+  html,body{width:100%;height:100%;overflow:hidden;background:#020617;font-family:system-ui,sans-serif;color:#f8fafc}
+  canvas{display:block;width:100%;height:100%}
+  #hud{position:fixed;top:12px;left:50%;transform:translateX(-50%);display:flex;gap:14px;background:rgba(2,6,23,.78);border:1px solid rgba(56,189,248,.35);padding:8px 16px;border-radius:999px;font-weight:700;z-index:10}
+  #hud button{background:#38bdf8;color:#020617;border:0;border-radius:999px;padding:2px 10px;font-weight:800;cursor:pointer}
+  #overlay{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:rgba(2,6,23,.84);z-index:20;text-align:center}
+  #overlay button{background:#38bdf8;color:#020617;border:0;border-radius:14px;padding:14px 32px;font-size:20px;font-weight:800;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud"><span>⭐ <b id="score">0</b></span><button id="aiToggle">🤖 KI-Autopilot: AUS</button></div>
+<div id="overlay">
+  <h1>🚀 Sternen-Sidescroller</h1>
+  <p>Steuere mit Pfeiltasten hoch/runter oder schalte den trainierten KI-Piloten zu!</p>
+  <button id="startBtn">Start</button>
+</div>
+<script src="/assets/packs/libs/gamelab-kit.min.js"></script>
+<script src="/assets/packs/libs/gamelab-brain.min.js"></script>
+<script src="/assets/packs/libs/brains/scroller-pilot.v1.js"></script>
+<script>
+(() => {
+  const { ctx, state } = GameKit.setupCanvas(document.getElementById("game"));
+  const input = GameKit.createInput();
+  const pilotBrain = GameBrain.load("scroller-pilot");
+  const imgs = GameKit.loadImages({
+    ship: "/assets/packs/extra/svg-arcade/ship-blue.svg",
+    wing: "/assets/packs/extra/svg-arcade/ship-gold.svg",
+    meteor: "/assets/packs/extra/svg-arcade/hazard-meteor.svg",
+    star: "/assets/packs/extra/svg-arcade/item-star.svg",
+  });
+
+  let started = false, autopilot = false, score = 0;
+  const ship = { x: 160, y: 360, vy: 0 };
+  const wingman = { x: 110, y: 240, vy: 0 };
+  const obs = Array.from({ length: 7 }, (_, i) => ({ x: 500 + i * 210, y: 90 + (i * 97) % 520, r: 26, spd: 260 + (i % 3) * 40 }));
+  const star = { x: 900, y: 320 };
+  const scoreEl = document.getElementById("score");
+
+  function evalRays(px, py) {
+    const rays = [];
+    for (let r = -3; r <= 3; r++) {
+      const ly = py + r * 62;
+      let closest = 1;
+      if (ly < 25 || ly > 695) closest = 0.05;
+      for (const o of obs) {
+        if (o.x > px && Math.abs(o.y - ly) < o.r + 28) closest = Math.min(closest, (o.x - px) / 520);
+      }
+      rays.push(closest * 2 - 1);
+    }
+    return rays;
+  }
+
+  function stepPilot(entity, dt) {
+    const rays = evalRays(entity.x, entity.y);
+    const act = pilotBrain.step([...rays, (entity.y - 360) / 360, entity.vy / 420, (star.y - entity.y) / 360]);
+    const boost = act.boost > 0.3 ? 1.3 : 1;
+    entity.vy = entity.vy * 0.76 + act.steerY * 420 * boost * 0.24;
+    entity.y = Math.max(36, Math.min(684, entity.y + entity.vy * dt));
+  }
+
+  function update(dt) {
+    if (!started) return;
+    if (autopilot) {
+      stepPilot(ship, dt);
+    } else {
+      const dir = (input.keys.down ? 1 : 0) - (input.keys.up ? 1 : 0);
+      ship.vy = ship.vy * 0.78 + dir * 420 * 0.22;
+      ship.y = Math.max(36, Math.min(684, ship.y + ship.vy * dt));
+    }
+    stepPilot(wingman, dt);
+
+    star.x -= 220 * dt;
+    if (star.x < -30 || Math.hypot(star.x - ship.x, star.y - ship.y) < 42 || Math.hypot(star.x - wingman.x, star.y - wingman.y) < 40) {
+      if (star.x >= -30) { score += 10; scoreEl.textContent = String(score); }
+      star.x = 1320;
+      star.y = 80 + Math.random() * 560;
+    }
+    for (const o of obs) {
+      o.x -= o.spd * dt;
+      if (o.x < -40) { o.x = 1340 + Math.random() * 140; o.y = 60 + Math.random() * 600; }
+      if (Math.hypot(o.x - ship.x, o.y - ship.y) < o.r + 22) {
+        score = Math.max(0, score - 5);
+        scoreEl.textContent = String(score);
+        o.x = 1360;
+      }
+    }
+  }
+
+  function drawImg(img, x, y, w, h, col) {
+    if (img && img.complete && img.naturalWidth > 0) ctx.drawImage(img, x - w / 2, y - h / 2, w, h);
+    else { ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, w / 2, 0, Math.PI * 2); ctx.fill(); }
+  }
+
+  function render() {
+    ctx.fillStyle = "#020617";
+    ctx.fillRect(0, 0, state.w, state.h);
+    ctx.save();
+    ctx.scale(state.w / 1280, state.h / 720);
+    drawImg(imgs.star, star.x, star.y, 38, 38, "#facc15");
+    for (const o of obs) drawImg(imgs.meteor, o.x, o.y, o.r * 2, o.r * 2, "#f97316");
+    drawImg(imgs.wing, wingman.x, wingman.y, 44, 34, "#fbbf24");
+    drawImg(imgs.ship, ship.x, ship.y, 54, 42, "#38bdf8");
+    ctx.restore();
+  }
+
+  document.getElementById("startBtn").addEventListener("click", () => {
+    started = true;
+    document.getElementById("overlay").style.display = "none";
+  });
+  const aiBtn = document.getElementById("aiToggle");
+  aiBtn.addEventListener("click", () => {
+    autopilot = !autopilot;
+    aiBtn.textContent = autopilot ? "🤖 KI-Autopilot: AN" : "🤖 KI-Autopilot: AUS";
+  });
+  GameKit.createLoop((dt) => { update(dt); render(); }).start();
+})();
+</script>
+</body>
+</html>
