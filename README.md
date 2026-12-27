@@ -93,7 +93,7 @@ Copy `.env.example` to `.env` if you want local test or privacy-scanner override
 | Capability | Built-In (Zero Sidecars) | Optional Add-On |
 | --- | --- | --- |
 | **Kid and Parent Views** | Three-zone KidView (6 themes), ParentView, in-app Arcade Studio (`~studio`), 4-language UI (`en`, `de`, `es`, `ja`) | None |
-| **Typing and Voice** | Typing-first mode (`speechUrl = ""`) | Connect `sts-server` in **Speech service** for hands-free voice, 16 kHz Butterworth barge-in DSP, and pre-cached reaction audio |
+| **Typing and Voice** | Typing-first mode (`speechUrl = ""`) | Connect [`pi-speech`](https://github.com/badlogic/pi-roam-voice) or `sts-server` in **Speech service** for hands-free voice, 16 kHz Butterworth barge-in DSP, first-clause TTS, and pre-cached reaction audio |
 | **Pixel Art and Sprites** | Embedded C/WASM Pixel Forge (`118.7 KiB` WASM + QAT-INT4 weights) with SQLite cache and zero-fetch browser runtime | Set `sidecars.assetApiUrl` and `sidecars.assetBaseUrl` in Studio for an external asset catalog |
 | **Pre-Flight Validator** | V8 syntax parser, O(N) TDZ analyzer, unclosed-`<script>` guard, sprite-slicing check, 60 FPS and privacy auditor | None |
 | **Offline Export** | Single-file HTML export with inlined assets, Pixel Forge runtime, ephemeral storage shim, strict CSP, and Download button | None |
