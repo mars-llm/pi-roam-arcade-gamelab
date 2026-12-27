@@ -9,9 +9,11 @@ import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import type { GameId } from "../contract.ts";
 import { LAB_SETTINGS, LAB_STUDIO, labRoute, MAIN } from "../lab-route.ts";
 import { responses } from "../voice/answers.ts";
+import { ttsStepsForQuality } from "../voice/engine.ts";
 import { CANDIDATE_START_MS, Interruption, isEcho, meaningful } from "../voice/interruption.ts";
 import { bargeInPhase, echoCancellationFor } from "../voice/policy.ts";
 import { AGENT_AUDIO, HUMAN_AUDIO, parseRoomFrame } from "../voice/protocol.ts";
+import { SpeechChunker } from "../voice/speech-text.ts";
 import { isTransient, PendingTranscripts, voiceMessage } from "../voice/transcripts.ts";
 
 describe("voice/protocol.ts", () => {
@@ -186,6 +188,37 @@ describe("voice/transcripts.ts", () => {
 		assert.equal(seen.length, 2);
 		assert.equal(seen[0]!.requestId, seen[1]!.requestId);
 		assert.equal(seen[1]!.text, "make a dragon game");
+	});
+});
+
+describe("voice/speech-text.ts responseSpeed & ttsStepsForQuality", () => {
+	it("respects fast, balanced, and sentence chunking modes across DE and JA without splitting decimals", () => {
+		const deText = "Super Idee, ich baue dir ein schnelles Raumschiff mit 1,5 Sekunden Boost!";
+		const fast = new SpeechChunker("de", "fast");
+		assert.deepEqual(fast.feed("Super Idee, ich baue"), ["Super Idee,"]);
+		assert.deepEqual(fast.flush(deText), ["ich baue dir ein schnelles Raumschiff mit 1,5 Sekunden Boost!"]);
+
+		const balanced = new SpeechChunker("de", "balanced");
+		// "Super Idee," is only 11 chars (< 28), so balanced waits for full sentence
+		assert.deepEqual(balanced.feed("Super Idee, ich baue"), []);
+		assert.deepEqual(balanced.flush(deText), [deText]);
+
+		const sentence = new SpeechChunker("de", "sentence");
+		assert.deepEqual(sentence.feed("Das ist eine richtig coole Idee, lass uns starten"), []);
+		assert.deepEqual(sentence.flush(deText), [deText]);
+
+		// Never splits on German decimal comma ("1,5")
+		const dec = new SpeechChunker("de", "fast");
+		assert.deepEqual(dec.feed("Der Turbo dauert 1,5 Sekunden"), []);
+
+		// Japanese early clause on 、
+		const jaFast = new SpeechChunker("ja", "fast");
+		assert.deepEqual(jaFast.feed("いいアイデアだね、すぐ作ろう"), ["いいアイデアだね、"]);
+
+		assert.equal(ttsStepsForQuality("fast"), 3);
+		assert.equal(ttsStepsForQuality("balanced"), 4);
+		assert.equal(ttsStepsForQuality("high"), 5);
+		assert.equal(ttsStepsForQuality(undefined), 3);
 	});
 });
 

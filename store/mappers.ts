@@ -50,6 +50,7 @@ import {
 	Surprises,
 	UpgradeSnapshots,
 	Upgrades,
+	VoiceProfiles,
 } from "./schema.ts";
 
 export function sha256Hex(text: string): string {
@@ -80,6 +81,7 @@ export function openStoreTables(self: StoreSelf) {
 		audits: self.table(Audits),
 		forgedAssets: self.table(ForgedAssets),
 		upgradeSnapshots: self.table(UpgradeSnapshots),
+		voiceProfiles: self.table(VoiceProfiles),
 	};
 }
 
@@ -562,6 +564,16 @@ export function buildStoreQueries(self: StoreSelf, tables: StoreTables) {
 					query(Audits)
 						.where((r) => eq(r.studio, studio))
 						.orderBy((r) => r.auditedAt, "desc"),
+			},
+		),
+		voiceProfiles: self.queries(
+			tables.voiceProfiles,
+			{
+				map: ({ robot, profile, updatedAt }) => ({ robot, profile, updatedAt }),
+				reads: ["robot", "profile", "updatedAt"],
+			},
+			{
+				one: ({ robot }: { robot: RobotId }) => query(VoiceProfiles).where((r) => eq(r.robot, robot)),
 			},
 		),
 	};

@@ -3,12 +3,12 @@
 // Web Audio PCM playback scheduler with voice EQ/compressor chain, instant filler handoff,
 // adaptive underrun rebuffering, barge-in reference tap, and stalled-context watchdog.
 
-const INITIAL_PREBUFFER_SEC = 0.1;
+const INITIAL_PREBUFFER_SEC = 0.06;
 const SCHEDULE_LEAD_SEC = 0.02;
 const REBUFFER_BASE_SEC = 0.15;
 const REBUFFER_STEP_SEC = 0.1;
 const REBUFFER_MAX_SEC = 0.5;
-const FILLER_BREATH_SEC = 0.04;
+const FILLER_BREATH_SEC = 0.025;
 const HUMAN_PREBUFFER_SEC = 0.15;
 const HUMAN_PREBUFFER_STEP_SEC = 0.1;
 const HUMAN_PREBUFFER_MAX_SEC = 0.6;

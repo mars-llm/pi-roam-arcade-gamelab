@@ -6,7 +6,14 @@ import type { Context, WorkspaceId } from "@earendil-works/pi-roam/v1";
 import type { AgentConversation } from "@earendil-works/pi-roam/v1/sessions";
 import { type Action, type Held, useAction } from "@earendil-works/pi-roam/v1/web";
 import { type FormEvent, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
-import { ageBandOf, type GameId, type LabSettings, type RobotId, type TtsPronunciationRule } from "./contract.ts";
+import {
+	ageBandOf,
+	type GameId,
+	type LabSettings,
+	type RobotId,
+	type TtsPronunciationRule,
+	type VoiceProfile,
+} from "./contract.ts";
 import { type AvatarState, KidAvatar } from "./kid-avatar.tsx";
 import type { VoiceActionsHandle } from "./kid-prefs.ts";
 import styles from "./lab.module.css";
@@ -32,6 +39,7 @@ export function VoiceHero({
 	surpriseDismissSeq,
 	ttsDictionary,
 	voiceActionsRef,
+	voiceProfile,
 	onShowGame,
 }: {
 	readonly play: Play;
@@ -49,6 +57,7 @@ export function VoiceHero({
 	readonly surpriseDismissSeq: number;
 	readonly ttsDictionary: readonly TtsPronunciationRule[];
 	readonly voiceActionsRef: { current: VoiceActionsHandle };
+	readonly voiceProfile: VoiceProfile;
 	readonly onShowGame: (game: GameId) => void;
 }) {
 	const { t } = useLabMessages(settings.language);
@@ -58,6 +67,7 @@ export function VoiceHero({
 		robot,
 		conv,
 		settings,
+		voiceProfile,
 		showing !== null,
 		speechOutput,
 		speechReady,
@@ -371,6 +381,7 @@ function useVoice(
 	robot: RobotId,
 	feed: Held<typeof AgentConversation> | undefined,
 	settings: LabSettings,
+	voiceProfile: VoiceProfile,
 	playing: boolean,
 	speechOutput: boolean,
 	speechReady: boolean,
@@ -380,9 +391,9 @@ function useVoice(
 	const [, changed] = useReducer((count: number) => count + 1, 0);
 	const { overlap: run } = useAction(feed);
 	const { overlap: room } = useAction(play);
-	const now = useRef({ feed, settings, run, room, ttsDictionary, speechOutput });
+	const now = useRef({ feed, settings, voiceProfile, run, room, ttsDictionary, speechOutput });
 	useLayoutEffect(() => {
-		now.current = { feed, settings, run, room, ttsDictionary, speechOutput };
+		now.current = { feed, settings, voiceProfile, run, room, ttsDictionary, speechOutput };
 	});
 	const instantCache = useMemo(() => new InstantVoiceCache(), []);
 	useEffect(() => () => instantCache.dispose(), [instantCache]);
@@ -408,14 +419,20 @@ function useVoice(
 				{ address: async () => (await unwrapAction(now.current.room, (ctx) => play.voiceUrl({}, ctx))).url },
 				() => chatOf(now.current.feed, now.current.settings, now.current.run),
 				() => {
-					const v = now.current.settings.voice;
+					const s = now.current.settings;
+					const vp = now.current.voiceProfile;
+					const v = s.voice;
 					return {
 						engine: v?.engine ?? "",
 						voice: v?.voice ?? "",
 						speed: v?.speed ?? 1,
-						language: now.current.settings.language,
-						spokenRobotName: now.current.settings.spokenRobotName,
+						language: s.language,
+						spokenRobotName: s.spokenRobotName,
 						ttsDictionary: now.current.ttsDictionary,
+						responseSpeed: vp.responseSpeed,
+						sttEngine: vp.sttEngine,
+						ttsQuality: vp.ttsQuality,
+						instantReactions: vp.instantReactions,
 					};
 				},
 				changed,
@@ -470,13 +487,17 @@ function useVoice(
 		void feed;
 		engine.rebind();
 	}, [engine, feed]);
+	const sttEngine = voiceProfile.sttEngine;
+	const ttsQuality = voiceProfile.ttsQuality;
 	useEffect(() => {
 		void voiceEngine;
 		void voiceName;
 		void voiceSpeed;
 		void settings.language;
+		void sttEngine;
+		void ttsQuality;
 		engine.voiceChanged();
-	}, [engine, voiceEngine, voiceName, voiceSpeed, settings.language]);
+	}, [engine, voiceEngine, voiceName, voiceSpeed, settings.language, sttEngine, ttsQuality]);
 
 	const listening = speechReady && engine.running && engine.micReady && !engine.muted && !engine.reading;
 

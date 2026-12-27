@@ -6,7 +6,7 @@
 
 import { type Watchable, withAbortSignal } from "@earendil-works/pi-roam/v1";
 import type { Action, ConversationView } from "@earendil-works/pi-roam/v1/web";
-import type { TtsPronunciationRule } from "../contract.ts";
+import type { SttEngineChoice, TtsPronunciationRule, TtsQualityPreset, VoiceResponseSpeed } from "../contract.ts";
 import { responses } from "./answers.ts";
 import { BargeInDetector, type BargeInPhase, Pcm16kResampler } from "./barge-in.ts";
 import { type InstantVoiceCache, playVoiceChime } from "./instant-cache.ts";
@@ -56,7 +56,18 @@ export type VoiceSettings = {
 	readonly language?: string;
 	readonly spokenRobotName?: string;
 	readonly ttsDictionary?: readonly TtsPronunciationRule[];
+	readonly responseSpeed?: VoiceResponseSpeed;
+	readonly sttEngine?: SttEngineChoice;
+	readonly ttsQuality?: TtsQualityPreset;
+	readonly instantReactions?: boolean;
 };
+
+/** Maps a lab's TTS quality preset to synthesis diffusion steps (`fast`=3, `balanced`=4, `high`=5). */
+export function ttsStepsForQuality(quality?: TtsQualityPreset): number {
+	if (quality === "high") return 5;
+	if (quality === "balanced") return 4;
+	return 3;
+}
 
 const STT_RATE_HZ = 16000;
 const MAX_MIC_CHUNK_SAMPLES = 8000;
@@ -779,6 +790,8 @@ export class VoiceEngine {
 			...(cfg.voice ? { voice: cfg.voice } : {}),
 			speed: cfg.speed,
 			...(cfg.language ? { language: cfg.language } : {}),
+			...(cfg.sttEngine && cfg.sttEngine !== "auto" ? { sttEngine: cfg.sttEngine } : {}),
+			ttsSteps: ttsStepsForQuality(cfg.ttsQuality),
 		});
 	}
 
@@ -957,7 +970,8 @@ export class VoiceEngine {
 
 			let chunker = this.#chunkers.get(ans.key);
 			if (!chunker) {
-				chunker = new SpeechChunker(this.#getSettings().language);
+				const cfg = this.#getSettings();
+				chunker = new SpeechChunker(cfg.language, cfg.responseSpeed ?? "fast");
 				this.#chunkers.set(ans.key, chunker);
 			}
 			for (const sentence of chunker.push(ans.text, ans.done || ans.closed)) {
@@ -1096,7 +1110,7 @@ export class VoiceEngine {
 	}
 
 	async #playInstantClip(category: InstantCategory): Promise<void> {
-		if (!this.#instant || !this.#speechOutputEnabled) return;
+		if (!this.#instant || !this.#speechOutputEnabled || this.#getSettings().instantReactions === false) return;
 		const seq = ++this.#fillerSeq;
 		const ctx = this.#playback.context();
 		if (ctx.state !== "running") await ctx.resume().catch(() => {});

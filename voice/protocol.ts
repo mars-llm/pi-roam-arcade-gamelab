@@ -22,6 +22,8 @@ export type RoomCommand =
 			readonly voice?: string;
 			readonly speed?: number;
 			readonly language?: string;
+			readonly sttEngine?: string;
+			readonly ttsSteps?: number;
 	  }
 	| { readonly type: "speak"; readonly id: string; readonly text: string }
 	| { readonly type: "cancel"; readonly id?: string };

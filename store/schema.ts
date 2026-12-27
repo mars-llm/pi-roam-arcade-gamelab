@@ -45,6 +45,7 @@ import {
 	UpgradeId,
 	UpgradeRow,
 	type UpgradeStatus,
+	VoiceProfile,
 } from "../contract.ts";
 import { arcadePlugin } from "../plugin.ts";
 
@@ -82,6 +83,12 @@ export const StoredStudio = obj({
 export const StoredHealth = obj({
 	studio: StudioId,
 	health: ProviderHealth,
+});
+
+export const StoredVoiceProfile = obj({
+	robot: RobotId,
+	profile: VoiceProfile,
+	updatedAt: EpochMs,
 });
 
 export const GameMetaRow = obj({
@@ -128,6 +135,7 @@ export const ArcadeStore = arcadePlugin.local("store", {
 		surprises: queries(SurpriseRow, { ofStudio: obj({ studio: StudioId }) }),
 		preferences: queries(PreferenceRow, { ofStudio: obj({ studio: StudioId }) }),
 		audits: queries(AuditRow, { ofStudio: obj({ studio: StudioId }) }),
+		voiceProfiles: queries(StoredVoiceProfile, { one: obj({ robot: RobotId }) }),
 
 		// Robot & Game mutations
 		putRobot: method(
@@ -136,6 +144,7 @@ export const ArcadeStore = arcadePlugin.local("store", {
 		setSession: method(obj({ robot: RobotId, session: str() })),
 		setShowing: method(obj({ robot: RobotId, showing: str() })),
 		setSettings: method(obj({ robot: RobotId, settings: LabSettings })),
+		setVoiceProfile: method(obj({ robot: RobotId, profile: VoiceProfile })),
 		clearRobot: method(obj({ robot: RobotId })),
 		saveGame: method(
 			obj({
@@ -444,4 +453,14 @@ export const UpgradeSnapshots = arcadePlugin.table("upgrade-snapshots", {
 	},
 	key: ["robot", "game", "slot"],
 	indexes: { by_time: ["createdAt"] },
+});
+
+export const VoiceProfiles = arcadePlugin.table("voice-profiles", {
+	version: 1,
+	columns: {
+		robot: RobotCol,
+		profile: json(VoiceProfile, { version: 1 }),
+		updatedAt: EpochMs,
+	},
+	key: ["robot"],
 });

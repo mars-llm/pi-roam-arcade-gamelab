@@ -135,8 +135,8 @@ pi-roam-arcade-gamelab/
 ├── pixel-forge/          # C99 SIMD128 kernel, QAT-INT4 weights, MODEL_CARD.md
 ├── scripts/              # build-wasm.sh, build-pixel-forge.mjs, check-privacy-hygiene.mjs
 ├── server/               # Server handlers: things-lab, thing-studio, http-routes, http-utils, automation, external-assets
-├── store/                # Chord SQLite schema (13 tables), mappers, robots-games, studio mutations
-├── test/                 # 55 unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
+├── store/                # Chord SQLite schema (14 tables), mappers, robots-games, studio mutations
+├── test/                 # 56 unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
 │   └── page/             # 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ├── voice/                # Client VoiceEngine, 16 kHz Butterworth barge-in DSP, PCM playback, instant reaction cache
 ├── contract.ts           # Shared Chord schemas, ticks, and constants
@@ -153,7 +153,7 @@ pi-roam-arcade-gamelab/
 flowchart LR
   UI["Web Facet (web.tsx)\nLabList · KidView · ParentView · StudioView"] <--> Server["Server Facet (server.ts)\nRobotKind · StudioKind · SpeechKind · HTTP/WS Routes"]
   Worker["Worker Facet (worker.ts)\n22 Agent Tools · Prompt Sections"] <--> Server
-  Server <--> SQLite["ArcadeStore (SQLite, 13 Tables)\nGames · Quotas · Preferences · Upgrades · Snapshots · Forged Cache"]
+  Server <--> SQLite["ArcadeStore (SQLite, 14 Tables)\nGames · Quotas · Preferences · Upgrades · Snapshots · Voice Profiles · Forged Cache"]
   Server -. "Optional" .-> Sidecars["Optional Sidecars\nsts-server (Voice) · External Asset Catalog"]
 ```
 
@@ -169,7 +169,7 @@ npm run format           # Format code with Biome
 npm run check            # TypeScript + Biome (zero warnings) + pi-roam plugin check
 npm run check:privacy    # Scan tracked files for private hosts, IPs, paths, secrets, and auto-learned store names
 npm run check:licenses   # Audit production dependency licenses
-npm test                 # Run 55 unit, server, worker, audit, voice, and Pixel Forge tests
+npm test                 # Run 56 unit, server, worker, audit, voice, and Pixel Forge tests
 npm run test:page        # Run 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ./scripts/build-wasm.sh  # Rebuild pixel-forge/*.wasm and regenerate pixel-forge-data.ts
 ```
@@ -194,7 +194,7 @@ npm run test:page        # Run 3 real-Chromium Pi Roam 1.12 openPage browser tes
 ### Boundaries and Restricted Zones
 
 - Do not hand-edit `pixel-forge-data.ts`. Regenerate it with `npm run build:forge`.
-- Do not change the 13-table SQLite schema in `store/schema.ts` without an explicit migration plan.
+- Do not change the 14-table SQLite schema in `store/schema.ts` without an explicit migration plan.
 - Do not weaken CSP headers, socket-level IPv4/IPv6 SSRF checks (`server/http-utils.ts`), cross-lab authorization (`server/thing-studio.ts`), V8/TDZ validation, or privacy export filters.
 - Never commit `.env`, secrets, build artifacts, or external asset packs.
 - Never run destructive Git commands without explicit user approval.

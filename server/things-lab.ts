@@ -29,6 +29,7 @@ import { validateOutboundServiceUrl } from "../audit.ts";
 import {
 	DEFAULT_SOURCES,
 	DEFAULT_SPEECH_URL,
+	DEFAULT_VOICE_PROFILE,
 	GAME_PATH,
 	type GameId,
 	type GameRow,
@@ -40,6 +41,7 @@ import {
 	RobotKind,
 	SpeechAttempts,
 	SpeechKind,
+	type VoiceProfile,
 } from "../contract.ts";
 import { normalizeLocale, translateFor } from "../messages.ts";
 import { arcadePlugin } from "../plugin.ts";
@@ -187,7 +189,7 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 		making: async ({ input }) => {
 			const language = input.language ?? "en";
 			const age = input.age ?? 0;
-			const listenPauseSec = age > 0 && age <= 9 ? 1.45 : 1.05;
+			const listenPauseSec = age > 0 && age <= 9 ? 1.0 : 0.65;
 			const safeSpeechUrl = validateOutboundServiceUrl(input.speechUrl ?? DEFAULT_SPEECH_URL);
 			if (safeSpeechUrl === null) {
 				throw invalid("args", "arcade.gamelab: invalid speech service URL");
@@ -271,6 +273,7 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 			const store = self.get(ArcadeStore, {});
 			const configures = granted.has("configure");
 			const row = () => self.liveQuery(store.robots.one, { robot: thing }, { first: 1 });
+			const voiceProfileRow = () => self.liveQuery(store.voiceProfiles.one, { robot: thing }, { first: 1 });
 			const allSpeeches = () => self.liveQuery(store.speeches.all, {}, { first: 100 });
 			const allRobots = () => self.liveQuery(store.robots.all, {}, { first: 100 });
 			let list: ReturnType<typeof gamesList> | undefined;
@@ -289,8 +292,15 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 				return found.settings;
 			};
 
+			const voiceProfileNow = async (ctx: Ctx): Promise<VoiceProfile> => {
+				const found = (await store.voiceProfiles.one.page({ robot: thing }, 1, ctx)).items[0];
+				return found?.profile ?? DEFAULT_VOICE_PROFILE;
+			};
+
 			return {
 				settings: () => self.derive([row()], ([{ rows }]) => rows[0]?.settings ?? FALLBACK_ROBOT_SETTINGS),
+				voiceProfile: () =>
+					self.derive([voiceProfileRow()], ([{ rows }]) => rows[0]?.profile ?? DEFAULT_VOICE_PROFILE),
 				session: () =>
 					self.derive([row()], ([{ rows }]) =>
 						rows[0] === undefined || rows[0].session === "" ? null : (rows[0].session as SessionId),
@@ -425,6 +435,11 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 				setSettings: async (changes, ctx) => {
 					const settings = { ...(await settingsNow(ctx)), ...defined(changes) };
 					await store.setSettings({ robot: thing, settings }, ctx);
+					return null;
+				},
+				setVoiceProfile: async (changes, ctx) => {
+					const profile = { ...(await voiceProfileNow(ctx)), ...defined(changes) };
+					await store.setVoiceProfile({ robot: thing, profile }, ctx);
 					return null;
 				},
 				renameGame: async ({ game, title, emoji }, ctx) => {

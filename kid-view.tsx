@@ -79,7 +79,7 @@ function KidScreen({
 	readonly conversation: ConversationKey | undefined;
 	readonly said?: ReactNode;
 }) {
-	const { settings, games, speechReady } = held.data;
+	const { settings, voiceProfile, games, speechReady } = held.data;
 	const { t } = useLabMessages(settings.language);
 	const showing = held.data.showing ?? null;
 	const shown = showing === null ? undefined : games.rows.find((row) => row.game === showing);
@@ -639,6 +639,7 @@ function KidScreen({
 					surpriseSeq={surpriseSeq}
 					ttsDictionary={ttsDictionary}
 					voiceActionsRef={voiceActionsRef}
+					voiceProfile={voiceProfile}
 				/>
 			</main>
 

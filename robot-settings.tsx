@@ -18,7 +18,15 @@ import {
 import { useState } from "react";
 import { AutosaveRow } from "./autosave-row.tsx";
 import { isValidChildAge, LANGUAGES, themeOptions, useVoiceCatalog } from "./client-utils.ts";
-import { type RobotKind, SourceHost, type ThemePreset, type VoiceChoice } from "./contract.ts";
+import {
+	type RobotKind,
+	SourceHost,
+	type SttEngineChoice,
+	type ThemePreset,
+	type TtsQualityPreset,
+	type VoiceChoice,
+	type VoiceResponseSpeed,
+} from "./contract.ts";
 import styles from "./parent-lab.module.css";
 import { useLabMessages } from "./use-lab-messages.ts";
 import { stopSample, VoiceList } from "./voice-list.tsx";
@@ -33,14 +41,16 @@ const SPEEDS = [
 ] as const;
 
 const PAUSES = [
-	{ value: "0.9", label: "0.9 s" },
-	{ value: "1.05", label: "1.05 s" },
+	{ value: "0.5", label: "0.5 s" },
+	{ value: "0.65", label: "0.65 s" },
+	{ value: "0.8", label: "0.8 s" },
+	{ value: "1", label: "1.0 s" },
 	{ value: "1.25", label: "1.25 s" },
-	{ value: "1.45", label: "1.45 s" },
+	{ value: "1.5", label: "1.5 s" },
 	{ value: "1.8", label: "1.8 s" },
 ] as const;
 
-export const SETTINGS_READ = ["settings", "speechReady"] as const;
+export const SETTINGS_READ = ["settings", "voiceProfile", "speechReady"] as const;
 
 export function RobotSettings({
 	workspace,
@@ -51,7 +61,7 @@ export function RobotSettings({
 	const sheet = useSheet();
 	const configure = readOnly ? undefined : held.can.configure;
 	const action = useAction(configure);
-	const { settings, speechReady } = held.data;
+	const { settings, voiceProfile, speechReady } = held.data;
 	const { t } = useLabMessages(settings.language);
 	const voices = useVoiceCatalog(configure, speechReady, (c, ctx) => c.voices({}, ctx));
 	const [sourcesDraft, setSourcesDraft] = useState(settings.sources.join("\n"));
@@ -202,6 +212,73 @@ export function RobotSettings({
 							}
 							options={PAUSES}
 							value={String(settings.listenPauseSec)}
+						/>
+						<PickRow
+							label={t("voiceResponseSpeed")}
+							onPick={
+								configure
+									? (mode) =>
+											void action.overlap((ctx) =>
+												configure.setVoiceProfile({ responseSpeed: mode as VoiceResponseSpeed }, ctx),
+											)
+									: undefined
+							}
+							options={[
+								{ value: "fast", label: t("voiceResponseFast") },
+								{ value: "balanced", label: t("voiceResponseBalanced") },
+								{ value: "sentence", label: t("voiceResponseSentence") },
+							]}
+							value={voiceProfile.responseSpeed}
+						/>
+						<PickRow
+							label={t("sttEngine")}
+							onPick={
+								configure
+									? (engine) =>
+											void action.overlap((ctx) =>
+												configure.setVoiceProfile({ sttEngine: engine as SttEngineChoice }, ctx),
+											)
+									: undefined
+							}
+							options={[
+								{ value: "auto", label: t("sttEngineAuto") },
+								{ value: "tinyasr", label: t("sttEngineTinyAsr") },
+								{ value: "parakeet", label: t("sttEngineParakeet") },
+							]}
+							value={voiceProfile.sttEngine}
+						/>
+						<PickRow
+							label={t("ttsQuality")}
+							onPick={
+								configure
+									? (quality) =>
+											void action.overlap((ctx) =>
+												configure.setVoiceProfile({ ttsQuality: quality as TtsQualityPreset }, ctx),
+											)
+									: undefined
+							}
+							options={[
+								{ value: "fast", label: t("ttsQualityFast") },
+								{ value: "balanced", label: t("ttsQualityBalanced") },
+								{ value: "high", label: t("ttsQualityHigh") },
+							]}
+							value={voiceProfile.ttsQuality}
+						/>
+						<PickRow
+							label={t("instantReactions")}
+							onPick={
+								configure
+									? (val) =>
+											void action.overlap((ctx) =>
+												configure.setVoiceProfile({ instantReactions: val === "on" }, ctx),
+											)
+									: undefined
+							}
+							options={[
+								{ value: "on", label: t("instantReactionsOn") },
+								{ value: "off", label: t("instantReactionsOff") },
+							]}
+							value={voiceProfile.instantReactions ? "on" : "off"}
 						/>
 					</>
 				) : null}

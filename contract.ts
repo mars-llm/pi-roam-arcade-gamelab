@@ -164,6 +164,30 @@ export const VoiceChoice = obj({
 });
 export type VoiceChoice = Static<typeof VoiceChoice>;
 
+export const VoiceResponseSpeed = oneOf("fast", "balanced", "sentence");
+export type VoiceResponseSpeed = Static<typeof VoiceResponseSpeed>;
+
+export const SttEngineChoice = oneOf("auto", "tinyasr", "parakeet");
+export type SttEngineChoice = Static<typeof SttEngineChoice>;
+
+export const TtsQualityPreset = oneOf("fast", "balanced", "high");
+export type TtsQualityPreset = Static<typeof TtsQualityPreset>;
+
+export const VoiceProfile = obj({
+	responseSpeed: VoiceResponseSpeed,
+	sttEngine: SttEngineChoice,
+	ttsQuality: TtsQualityPreset,
+	instantReactions: bool(),
+});
+export type VoiceProfile = Static<typeof VoiceProfile>;
+
+export const DEFAULT_VOICE_PROFILE: VoiceProfile = {
+	responseSpeed: "fast",
+	sttEngine: "auto",
+	ttsQuality: "fast",
+	instantReactions: true,
+};
+
 export const LabSettings = obj({
 	child: str({ min: 1, max: 60 }),
 	age: int({ min: 0, max: 18 }),
@@ -258,6 +282,7 @@ export const RobotKind = arcadePlugin.thing("robot", {
 	version: 1,
 	state: {
 		settings: LabSettings,
+		voiceProfile: VoiceProfile,
 		session: union([SessionId, nul()]),
 		showing: union([GameId, nul()]),
 		speechReady: bool(),
@@ -315,6 +340,14 @@ export const RobotKind = arcadePlugin.thing("robot", {
 				sources: opt(arr(SourceHost, { max: SOURCES_MAX })),
 			}),
 		),
+		setVoiceProfile: method(
+			obj({
+				responseSpeed: opt(VoiceResponseSpeed),
+				sttEngine: opt(SttEngineChoice),
+				ttsQuality: opt(TtsQualityPreset),
+				instantReactions: opt(bool()),
+			}),
+		),
 		renameGame: method(obj({ game: GameId, title: Title, emoji: opt(Emoji) })),
 		hideGame: method(obj({ game: GameId, hidden: bool() })),
 		removeGame: method(obj({ game: GameId })),
@@ -325,6 +358,7 @@ export const RobotKind = arcadePlugin.thing("robot", {
 			label: messages.message("tickPlay"),
 			gives: [
 				"settings",
+				"voiceProfile",
 				"session",
 				"showing",
 				"speechReady",
@@ -360,7 +394,7 @@ export const RobotKind = arcadePlugin.thing("robot", {
 		},
 		configure: {
 			label: messages.message("tickConfigure"),
-			gives: ["build", "setSettings", "renameGame", "hideGame", "removeGame", "voices"],
+			gives: ["build", "setSettings", "setVoiceProfile", "renameGame", "hideGame", "removeGame", "voices"],
 			atLeast: { people: editor, agents: admin },
 		},
 	},

@@ -4,13 +4,12 @@
 // and 4-language (EN, DE, ES, JA) stop commands. Zero hardcoded personal robot names!
 
 import { escapeRegExp } from "../audit.ts";
-import type { TtsPronunciationRule } from "../contract.ts";
+import type { TtsPronunciationRule, VoiceResponseSpeed } from "../contract.ts";
 import { normalizeLocale, type SupportedLocale } from "../messages.ts";
 
 const SENTENCE_END =
 	/(?:(?<![!?…])[!?…]+["')\]]*(?=\s|$)|(?<!\.)\.+["')\]]*(?=\s)|[。！？]+[」』）"')\]]*(?=\s|$|[^\s]))/g;
 const FIRST_CLAUSE_END = /(?:[,:;—–]+(?=\s)|[、]+(?=\s|$|[^\s]))/g;
-const FIRST_CLAUSE_MIN_CHARS = 16;
 const ABBREVIATION =
 	/\b(?:e\.g|i\.e|etc|vs|approx|e\.g\.|i\.e\.|Mr|Mrs|Ms|Dr|No|cf|z\.B|bzw|usw|ca|Nr|inkl|evtl|min|max|d\.h|u\.a)\.$/i;
 
@@ -143,14 +142,23 @@ function insideUnclosedFence(markdown: string): boolean {
 	return fence !== undefined;
 }
 
-/** Splits a growing Markdown answer into sentences (with early first-clause flush for low TTFA). */
+/** Splits a growing Markdown answer into sentences (with configurable early first-clause flush for low TTFA). */
 export class SpeechChunker {
 	#emitted = 0;
 	#emittedCount = 0;
 	readonly #language: string;
+	readonly #responseSpeed: VoiceResponseSpeed;
 
-	constructor(language = "en") {
+	constructor(language = "en", responseSpeed: VoiceResponseSpeed = "fast") {
 		this.#language = language;
+		this.#responseSpeed = responseSpeed;
+	}
+
+	#firstClauseMinChars(): number {
+		const isJa = normalizeLocale(this.#language) === "ja";
+		if (this.#responseSpeed === "fast") return isJa ? 5 : 10;
+		if (this.#responseSpeed === "balanced") return isJa ? 10 : 28;
+		return Number.POSITIVE_INFINITY;
 	}
 
 	feed(markdown: string): string[] {
@@ -161,14 +169,15 @@ export class SpeechChunker {
 		const out: string[] = [];
 		let cursor = 0;
 
-		if (this.#emittedCount === 0 && tail.length >= FIRST_CLAUSE_MIN_CHARS) {
+		const minFirstClause = this.#firstClauseMinChars();
+		if (this.#emittedCount === 0 && tail.length >= minFirstClause) {
 			FIRST_CLAUSE_END.lastIndex = 0;
 			for (;;) {
 				const clauseMatch = FIRST_CLAUSE_END.exec(tail);
 				if (clauseMatch === null) break;
 				const end = clauseMatch.index + clauseMatch[0].length;
 				const candidate = tail.slice(0, end).trim();
-				if (candidate.length >= FIRST_CLAUSE_MIN_CHARS && !/\d,$/.test(candidate)) {
+				if (candidate.length >= minFirstClause && !/\d,$/.test(candidate)) {
 					out.push(candidate);
 					this.#emittedCount++;
 					cursor = end;

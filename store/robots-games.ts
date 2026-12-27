@@ -22,6 +22,7 @@ import {
 	HEALTHY_STUDIO,
 	type LabSettings,
 	type RobotId,
+	type VoiceProfile,
 } from "../contract.ts";
 import { validateGameHtmlOnServer } from "../server-validator.ts";
 import { applyUniqueEdit, refused, type StoreHelpers, type StoreSelf, type StoreTables } from "./mappers.ts";
@@ -40,6 +41,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 		preferences,
 		audits,
 		upgradeSnapshots,
+		voiceProfiles,
 	} = tables;
 	const { nextAt, mustRobot, mustGame, firstStudio, computeQuota } = helpers;
 
@@ -84,6 +86,13 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 				return null;
 			}, ctx),
 
+		setVoiceProfile: ({ robot, profile }: { robot: RobotId; profile: VoiceProfile }, ctx: Ctx) =>
+			self.tx(async (tx) => {
+				await mustRobot(tx, robot);
+				tx.put(voiceProfiles, { robot, profile, updatedAt: epochNow() });
+				return null;
+			}, ctx),
+
 		clearRobot: ({ robot }: { robot: RobotId }, ctx: Ctx) =>
 			self.tx(async (tx) => {
 				tx.deleteWhere(games, (r) => eq(r.robot, robot));
@@ -94,6 +103,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 				tx.deleteWhere(preferences, (r) => eq(r.robot, robot));
 				tx.deleteWhere(audits, (r) => eq(r.robot, robot));
 				tx.deleteWhere(upgradeSnapshots, (r) => eq(r.robot, robot));
+				tx.delete(voiceProfiles, { robot });
 				const studioRow = await firstStudio(tx);
 				if (studioRow !== undefined) {
 					const hRow = await tx.get(health, { studio: studioRow.studio });
