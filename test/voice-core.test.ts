@@ -9,7 +9,7 @@ import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import type { GameId } from "../contract.ts";
 import { LAB_SETTINGS, LAB_STUDIO, labRoute, MAIN } from "../lab-route.ts";
 import { responses } from "../voice/answers.ts";
-import { ttsStepsForQuality } from "../voice/engine.ts";
+import { ttsStepsForQuality, VoiceEngine } from "../voice/engine.ts";
 import { CANDIDATE_START_MS, Interruption, isEcho, meaningful } from "../voice/interruption.ts";
 import { bargeInPhase, echoCancellationFor } from "../voice/policy.ts";
 import { AGENT_AUDIO, HUMAN_AUDIO, parseRoomFrame } from "../voice/protocol.ts";
@@ -218,7 +218,122 @@ describe("voice/speech-text.ts responseSpeed & ttsStepsForQuality", () => {
 		assert.equal(ttsStepsForQuality("fast"), 3);
 		assert.equal(ttsStepsForQuality("balanced"), 4);
 		assert.equal(ttsStepsForQuality("high"), 5);
-		assert.equal(ttsStepsForQuality(undefined), 3);
+		assert.equal(ttsStepsForQuality(undefined), 5);
+	});
+});
+
+describe("voice/engine.ts room config race protection", () => {
+	it("sends language and voice config on welcome for owners even before conversation producer loads, and never for guests", async () => {
+		class FakeWebSocket {
+			static readonly OPEN = 1;
+			static instances: FakeWebSocket[] = [];
+			readonly OPEN = 1;
+			readyState = 1;
+			binaryType = "arraybuffer";
+			sent: string[] = [];
+			onopen: (() => void) | null = null;
+			onmessage: ((ev: { data: string | ArrayBuffer }) => void) | null = null;
+			onerror: (() => void) | null = null;
+			onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+			readonly url: string;
+			constructor(url: string) {
+				this.url = url;
+				FakeWebSocket.instances.push(this);
+			}
+			send(data: string) {
+				this.sent.push(data);
+			}
+			close() {
+				this.readyState = 3;
+			}
+			emit(msg: unknown) {
+				this.onmessage?.({ data: JSON.stringify(msg) });
+			}
+		}
+
+		const prevWs = globalThis.WebSocket;
+		const prevLoc = (globalThis as { location?: unknown }).location;
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+		(globalThis as { location: unknown }).location = { origin: "https://example.test" };
+		try {
+			// Case 1: Owner connects before conversation producer is ready (`producer() === false`).
+			let producerReady = false;
+			let lang = "de";
+			const engine = new VoiceEngine(
+				{ address: async () => "/x/arcade.gamelab/voice/room/ws/r1" },
+				() => undefined,
+				() => ({
+					engine: "supertonic",
+					voice: "supertonic-F2",
+					speed: 1,
+					language: lang,
+					ttsQuality: "high",
+				}),
+				() => {},
+				() => producerReady,
+			);
+			engine.startSpeakerOnly();
+			await new Promise((r) => setTimeout(r, 10));
+			const ws = FakeWebSocket.instances.at(-1)!;
+			assert.ok(ws);
+			ws.emit({
+				type: "welcome",
+				room: "p2-arcade-r1",
+				you: { id: "p1", name: "Kid", role: "owner", connections: 1, connectionId: "c1" },
+				members: [{ id: "p1", name: "Kid", role: "owner", connections: 1 }],
+				tts: { engine: "supertonic", voice: "supertonic-F1", speed: null, language: "en" },
+				current: null,
+				micSampleRate: 16000,
+			});
+
+			const configs1 = ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "config");
+			assert.equal(configs1.length, 1);
+			assert.deepEqual(configs1[0], {
+				type: "config",
+				engine: "supertonic",
+				voice: "supertonic-F2",
+				speed: 1,
+				language: "de",
+				ttsSteps: 5,
+			});
+
+			// Rebinding when producer becomes ready does not spam identical config, but language changes do send.
+			producerReady = true;
+			engine.rebind();
+			assert.equal(ws.sent.length, 1);
+			lang = "es";
+			engine.voiceChanged();
+			const configs2 = ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "config");
+			assert.equal(configs2.length, 2);
+			assert.equal(configs2[1].language, "es");
+			engine.stop();
+
+			// Case 2: Read-only guest must never send config.
+			const guestEngine = new VoiceEngine(
+				{ address: async () => "/x/arcade.gamelab/voice/room/ws/r1" },
+				() => undefined,
+				() => ({ engine: "supertonic", voice: "supertonic-F2", speed: 1, language: "de" }),
+				() => {},
+				() => false,
+			);
+			guestEngine.startSpeakerOnly();
+			await new Promise((r) => setTimeout(r, 10));
+			const guestWs = FakeWebSocket.instances.at(-1)!;
+			guestWs.emit({
+				type: "welcome",
+				room: "p2-arcade-r1",
+				you: { id: "p2", name: "Viewer", role: "guest", connections: 1, connectionId: "c2" },
+				members: [{ id: "p2", name: "Viewer", role: "guest", connections: 1 }],
+				tts: { engine: "supertonic", voice: "supertonic-F1", speed: null, language: "en" },
+				current: null,
+				micSampleRate: 16000,
+			});
+			assert.equal(guestWs.sent.length, 0);
+			guestEngine.stop();
+		} finally {
+			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
+			(globalThis as { location: unknown }).location = prevLoc;
+		}
 	});
 });
 

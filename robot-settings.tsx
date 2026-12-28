@@ -258,9 +258,9 @@ export function RobotSettings({
 									: undefined
 							}
 							options={[
-								{ value: "fast", label: t("ttsQualityFast") },
-								{ value: "balanced", label: t("ttsQualityBalanced") },
 								{ value: "high", label: t("ttsQualityHigh") },
+								{ value: "balanced", label: t("ttsQualityBalanced") },
+								{ value: "fast", label: t("ttsQualityFast") },
 							]}
 							value={voiceProfile.ttsQuality}
 						/>

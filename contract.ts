@@ -184,7 +184,7 @@ export type VoiceProfile = Static<typeof VoiceProfile>;
 export const DEFAULT_VOICE_PROFILE: VoiceProfile = {
 	responseSpeed: "fast",
 	sttEngine: "auto",
-	ttsQuality: "fast",
+	ttsQuality: "high",
 	instantReactions: true,
 };
 

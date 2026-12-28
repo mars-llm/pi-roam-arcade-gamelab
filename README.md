@@ -136,7 +136,7 @@ pi-roam-arcade-gamelab/
 ├── scripts/              # build-wasm.sh, build-pixel-forge.mjs, check-privacy-hygiene.mjs
 ├── server/               # Server handlers: things-lab, thing-studio, http-routes, http-utils, automation, external-assets
 ├── store/                # Chord SQLite schema (14 tables), mappers, robots-games, studio mutations
-├── test/                 # 56 unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
+├── test/                 # 60 unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
 │   └── page/             # 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ├── voice/                # Client VoiceEngine, 16 kHz Butterworth barge-in DSP, PCM playback, instant reaction cache
 ├── contract.ts           # Shared Chord schemas, ticks, and constants
@@ -169,7 +169,7 @@ npm run format           # Format code with Biome
 npm run check            # TypeScript + Biome (zero warnings) + pi-roam plugin check
 npm run check:privacy    # Scan tracked files for private hosts, IPs, paths, secrets, and auto-learned store names
 npm run check:licenses   # Audit production dependency licenses
-npm test                 # Run 56 unit, server, worker, audit, voice, and Pixel Forge tests
+npm test                 # Run 60 unit, server, worker, audit, voice, and Pixel Forge tests
 npm run test:page        # Run 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ./scripts/build-wasm.sh  # Rebuild pixel-forge/*.wasm and regenerate pixel-forge-data.ts
 ```

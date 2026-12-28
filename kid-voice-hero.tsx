@@ -489,6 +489,7 @@ function useVoice(
 	}, [engine, feed]);
 	const sttEngine = voiceProfile.sttEngine;
 	const ttsQuality = voiceProfile.ttsQuality;
+	const isProducer = Boolean(feed?.can.send?.submit);
 	useEffect(() => {
 		void voiceEngine;
 		void voiceName;
@@ -496,8 +497,9 @@ function useVoice(
 		void settings.language;
 		void sttEngine;
 		void ttsQuality;
+		void isProducer;
 		engine.voiceChanged();
-	}, [engine, voiceEngine, voiceName, voiceSpeed, settings.language, sttEngine, ttsQuality]);
+	}, [engine, voiceEngine, voiceName, voiceSpeed, settings.language, sttEngine, ttsQuality, isProducer]);
 
 	const listening = speechReady && engine.running && engine.micReady && !engine.muted && !engine.reading;
 

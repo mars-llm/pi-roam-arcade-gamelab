@@ -62,11 +62,11 @@ export type VoiceSettings = {
 	readonly instantReactions?: boolean;
 };
 
-/** Maps a lab's TTS quality preset to synthesis diffusion steps (`fast`=3, `balanced`=4, `high`=5). */
+/** Maps a lab's TTS quality preset to synthesis diffusion steps (`high`/default=5, `balanced`=4, `fast`=3). */
 export function ttsStepsForQuality(quality?: TtsQualityPreset): number {
-	if (quality === "high") return 5;
+	if (quality === "fast") return 3;
 	if (quality === "balanced") return 4;
-	return 3;
+	return 5;
 }
 
 const STT_RATE_HZ = 16000;
@@ -186,6 +186,8 @@ export class VoiceEngine {
 	#userSpeaking = false;
 	#ignoreMicUntil = 0;
 	#meId: string | undefined;
+	#roomRole: "owner" | "guest" | undefined;
+	#sentVoiceConfigSig: string | undefined;
 
 	#fillerSeq = 0;
 	#fillerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -363,7 +365,7 @@ export class VoiceEngine {
 	}
 
 	voiceChanged(): void {
-		if (this.#isProducer()) this.#sendVoiceConfig();
+		this.#ensureVoiceConfig();
 	}
 
 	unmuteWithChime(): void {
@@ -526,6 +528,7 @@ export class VoiceEngine {
 
 	rebind(): void {
 		if (!this.#running) return;
+		this.#ensureVoiceConfig();
 		if (this.#transcripts.size > 0) void this.#transcripts.flush();
 		const chat = this.#getChat();
 		const view = chat?.view;
@@ -670,6 +673,8 @@ export class VoiceEngine {
 		this.#boundView = undefined;
 		this.#socket?.close();
 		this.#socket = undefined;
+		this.#roomRole = undefined;
+		this.#sentVoiceConfigSig = undefined;
 		this.#cancelAllSpeech("voice stopped");
 		this.#playback.close();
 		this.#teardownMicrophone();
@@ -717,6 +722,8 @@ export class VoiceEngine {
 		const ws = new WebSocket(`${location.origin.replace(/^http/, "ws")}${urlPath}`);
 		ws.binaryType = "arraybuffer";
 		this.#socket = ws;
+		this.#roomRole = undefined;
+		this.#sentVoiceConfigSig = undefined;
 
 		ws.onopen = () => {
 			this.#reconnectDelayMs = 2000;
@@ -740,6 +747,8 @@ export class VoiceEngine {
 		ws.onclose = (ev) => {
 			if (this.#socket !== ws || !this.#running) return;
 			this.#socket = undefined;
+			this.#roomRole = undefined;
+			this.#sentVoiceConfigSig = undefined;
 			this.#userSpeaking = false;
 			this.#interruption.reset();
 			this.#bargeIn.resetStreaming();
@@ -782,9 +791,14 @@ export class VoiceEngine {
 		if (this.#pauseSeconds !== undefined) this.#sendCommand({ type: "vad", silence: this.#pauseSeconds });
 	}
 
-	#sendVoiceConfig(): void {
+	#canConfigureRoom(): boolean {
+		return this.#roomRole === "owner" || this.#isProducer();
+	}
+
+	#ensureVoiceConfig(force = false): void {
+		if (!this.#canConfigureRoom() || this.#socket?.readyState !== WebSocket.OPEN) return;
 		const cfg = this.#getSettings();
-		this.#sendCommand({
+		const cmd: RoomCommand = {
 			type: "config",
 			...(cfg.engine ? { engine: cfg.engine } : {}),
 			...(cfg.voice ? { voice: cfg.voice } : {}),
@@ -792,7 +806,11 @@ export class VoiceEngine {
 			...(cfg.language ? { language: cfg.language } : {}),
 			...(cfg.sttEngine && cfg.sttEngine !== "auto" ? { sttEngine: cfg.sttEngine } : {}),
 			ttsSteps: ttsStepsForQuality(cfg.ttsQuality),
-		});
+		};
+		const sig = JSON.stringify(cmd);
+		if (!force && sig === this.#sentVoiceConfigSig) return;
+		this.#sentVoiceConfigSig = sig;
+		this.#sendCommand(cmd);
 	}
 
 	#handleBinaryFrame(raw: Uint8Array): void {
@@ -814,10 +832,11 @@ export class VoiceEngine {
 			case "welcome":
 				this.#clearError();
 				this.#meId = ev.you.id;
+				this.#roomRole = ev.you.role;
 				this.#members.clear();
 				for (const m of ev.members) this.#members.set(m.id, m);
 				this.#sendPauseConfig();
-				if (this.#isProducer()) this.#sendVoiceConfig();
+				this.#ensureVoiceConfig(true);
 				if (ev.current) this.#onTtsStart(ev.current.id, ev.current.sampleRate);
 				break;
 			case "member_joined":
@@ -903,6 +922,7 @@ export class VoiceEngine {
 		if (this.#muted) return;
 		const ws = this.#socket;
 		if (!this.#running || ws?.readyState !== WebSocket.OPEN) return;
+		if (!this.#sentVoiceConfigSig) this.#ensureVoiceConfig();
 
 		const pcm16 = this.#resampler.push(samples, sampleRate);
 		this.#interruption.tick();
@@ -1019,6 +1039,7 @@ export class VoiceEngine {
 		while (this.#inflightTts.size < MAX_INFLIGHT_SENTENCES) {
 			const next = this.#queuedSentences.shift();
 			if (!next) return;
+			this.#ensureVoiceConfig();
 			this.#trackInflight(next.id);
 			const ttsText = normalizeForTts(next.text, {
 				language: cfg.language,
