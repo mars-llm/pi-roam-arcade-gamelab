@@ -398,6 +398,38 @@ describe("audit.ts", () => {
 		assert.equal(validateGameHtmlOnServer(paddedFair, 220, { enforceGameplayFairness: true }), null);
 	});
 
+	it("avoids false positives on closed ctx.restore() blocks and reload() while catching unbounded particles and let FLOOR_Y", () => {
+		const safeParallaxAndReload = `<!DOCTYPE html><html><body><canvas id="c"></canvas><script>
+			let FLOOR_Y = 560;
+			function resize() { FLOOR_Y = Math.round(window.innerHeight * 0.81); }
+			let ammo = 6;
+			const particles = [];
+			function shoot() { if (ammo > 0) ammo--; particles.push({ x: 1 }); }
+			function reload() { ammo = 6; }
+			function tick() { if (particles.length > 80) particles.splice(0, 10); }
+			function draw(ctx, bg, hero) {
+				ctx.save();
+				ctx.scale(-1, 1);
+				ctx.drawImage(bg, 0, 0);
+				ctx.restore();
+				GameKit.drawActor(ctx, hero.actor, 100, FLOOR_Y, 104, { facing: hero.facing });
+				requestAnimationFrame(() => draw(ctx, bg, hero));
+			}
+		</script></body></html>`;
+		const ok = analyzeGameHtml(safeParallaxAndReload, defaultStudioSettings(), []);
+		assert.equal(ok.grade, "A");
+		assert.deepEqual(ok.findings, []);
+
+		const leakHtml = `<!DOCTYPE html><html><body><canvas id="c"></canvas><script>
+			let FLOOR_Y = 580;
+			const particles = [];
+			function tick() { particles.push({ x: 1 }); requestAnimationFrame(tick); }
+		</script></body></html>`;
+		const leak = analyzeGameHtml(leakHtml, defaultStudioSettings(), []);
+		assert.ok(leak.findings.some((f) => f.includes("FLOOR_Y")));
+		assert.ok(leak.findings.some((f) => f.includes('Unbounded "particles"')));
+	});
+
 	it("feeds automated audit findings and runtime errors directly into overnight Auto-Improve prompts", () => {
 		const fixFirst = buildOvernightImprovePrompt({
 			dateKey: "2026-12-28",

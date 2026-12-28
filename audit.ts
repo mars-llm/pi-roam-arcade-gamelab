@@ -765,26 +765,35 @@ export function buildDownloadButtonSnippet(filename: string, language = "en"): s
  */
 export function detectGameplayFairnessFindings(html: string): readonly string[] {
 	const findings: string[] = [];
-	// 1. Finite ammo softlock check (decremented ammo counter with no regen/recharge/respawn/drop refill loop)
+	// 1. Finite ammo softlock check (decremented ammo counter with no regen/reload/refill/respawn loop)
 	const ammoDecRe = /\b(shurikens|ammo|arrows|bombs|bullets|missiles|fireballs|kunai|bolts)\s*(?:--|-=\s*[1-9])/i;
 	const ammoMatch = ammoDecRe.exec(html);
 	if (ammoMatch) {
 		const name = ammoMatch[1]!;
-		const hasRegen = new RegExp(
-			`(?:regen|recharge|refill|respawn|ammoTimer|${escapeRegExp(name)}Timer|${escapeRegExp(name)}Regen)`,
+		const esc = escapeRegExp(name);
+		const hasRefill = new RegExp(
+			`(?:regen|recharge|reload|refill|respawn|ammoTimer|${esc}Timer|${esc}Regen|${esc}Cooldown|${esc}\\s*=\\s*Math\\.min\\s*\\()`,
 			"i",
 		).test(html);
-		if (!hasRegen) {
+		if (!hasRefill) {
 			findings.push(
-				`Potential ammo softlock: "${name}" is consumed without an auto-regeneration or arena-refill timer. Add steady regen or boss-arena refills so players can never get stuck at 0.`,
+				`Potential ammo softlock: "${name}" is consumed without an auto-regeneration, reload, or arena-refill mechanism. Add steady regen or arena refills so players can never get stuck at 0.`,
 			);
 		}
 	}
 	// 2. Hardcoded deep floor Y constant (clips feet on ~627px tablet/Chromebook viewports)
-	if (/\bconst\s+(?:FLOOR_Y|GROUND_Y)\s*=\s*(?:5[0-9]{2}|[6-9][0-9]{2})\b/.test(html)) {
-		findings.push(
-			"Hardcoded FLOOR_Y/GROUND_Y >= 500px risks clipping characters off-screen on 620-650px viewports. Compute floor Y responsively from canvas height (e.g. Math.round(height * 0.81)).",
-		);
+	const floorMatch = /\b(?:const|let|var)\s+(FLOOR_Y|GROUND_Y)\s*=\s*(?:5[0-9]{2}|[6-9][0-9]{2})\b/.exec(html);
+	if (floorMatch) {
+		const floorName = escapeRegExp(floorMatch[1]!);
+		const isResponsiveLater = new RegExp(
+			`${floorName}\\s*=[^;\\n]{0,80}(?:innerHeight|height|canvas\\.height)`,
+			"i",
+		).test(html);
+		if (!isResponsiveLater) {
+			findings.push(
+				"Hardcoded FLOOR_Y/GROUND_Y >= 500px risks clipping characters off-screen on 620-650px viewports. Compute floor Y responsively from canvas height (e.g. Math.round(height * 0.81)).",
+			);
+		}
 	}
 	// 3. Player combat damage without invulnerability frames (stunlock prevention)
 	const hasPlayerDamage =
@@ -793,6 +802,19 @@ export function detectGameplayFairnessFindings(html: string): readonly string[] 
 		findings.push(
 			"Player combat damage detected without invulnerability frames (invulnTimer/invulnerable). Add >= 1.0s I-frames and knockback to prevent instant stunlock.",
 		);
+	}
+	// 4. Unbounded particle/projectile push without removal (Chromebook memory/FPS leak)
+	const pushMatch = /\b(particles|projectiles)\s*\.push\s*\(/.exec(html);
+	if (pushMatch) {
+		const arrName = escapeRegExp(pushMatch[1]!);
+		const hasCleanup = new RegExp(
+			`\\b${arrName}\\s*(?:\\.splice\\s*\\(|\\.shift\\s*\\(|\\.pop\\s*\\(|=\\s*${arrName}\\.filter\\s*\\(|\\.length\\s*=)`,
+		).test(html);
+		if (!hasCleanup) {
+			findings.push(
+				`Unbounded "${pushMatch[1]}" array: items are pushed without splice/filter/shift cleanup, which leaks memory and degrades 60 FPS on Chromebooks.`,
+			);
+		}
 	}
 	return findings;
 }

@@ -2,11 +2,19 @@
 
 This file records notable changes to Arcade GameLab (`arcade.gamelab`).
 
+## [Unreleased]
+
+### Added
+
+- Creation-time anti-softlock and kid-fairness pre-flight gate (`server-validator.ts`, `audit.ts`, `worker.ts`) checking finite-ammo refills, responsive floor math, combat invulnerability frames, bounded particle/projectile arrays, and `GameKit.drawActor` double-flip prevention.
+- Audit-driven self-healing Overnight Auto-Improve (`server/automation.ts`) that runs `analyzeGameHtml` and checks recorded runtime errors before dispatching upgrades so detected issues are fixed first.
+- Native 4x4 animated character sheet (`*-sheet-4x4.png`) dimension probing and bounded 5-minute `HEAD` verification caching in `server/external-assets.ts`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added
 
-- Standalone Pi Roam `1.12.0` plugin (`arcade.gamelab`) supporting multiple labs in one Chord SQLite store (`ArcadeStore`, 13 tables) with per-lab role authorization.
+- Standalone Pi Roam `1.12.0` plugin (`arcade.gamelab`) supporting multiple labs in one Chord SQLite store (`ArcadeStore`, 14 tables) with per-lab role authorization.
 - Four-language lab-scoped runtime UI (`en`, `de`, `es`, `ja`) with 100% key parity across KidView, ParentView, Arcade Studio (`~studio`), alerts, and voice helpers.
 - Pre-flight V8 syntax check, O(N) unclosed-`<script>` and TDZ analyzer, sprite-slicing check, and ephemeral in-memory storage shim for sandboxed games.
 - Embedded C99/WASM SIMD128 + QAT-INT4 Pixel Forge (`16x16` default and `24x24` hero/boss sprites and tileable autotiles) served over plugin HTTP routes with a bounded SQLite cache and hash-versioned keys.

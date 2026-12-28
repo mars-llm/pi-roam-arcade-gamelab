@@ -54,7 +54,8 @@ Children love inventing games, but raw chat prompts break easily: missing assets
 Arcade GameLab solves this inside [Pi Roam](https://github.com/earendil-works/pi-roam) as a standalone plugin (`arcade.gamelab`):
 
 - **Works out of the box with zero sidecars.** Typing, 60 FPS Canvas games, embedded WebAssembly (WASM) pixel-art generation, daily quotas, overnight upgrades, and offline HTML export all run locally inside Pi Roam.
-- **Protects game quality before saving.** Every generated HTML file passes a V8 syntax parse, an O(N) TDZ reference check, an unclosed-`<script>` check, sprite-slicing validation, and a 60 FPS/privacy audit before it overwrites a playable game.
+- **Protects game quality before saving.** Every generated HTML file passes a V8 syntax parse, an O(N) TDZ reference check, an unclosed-`<script>` check, sprite-slicing and double-flip checks, an anti-softlock and kid-fairness gate (ammo refills, invulnerability frames, responsive floor, bounded particles), and a 60 FPS/privacy audit before it saves.
+- **Self-heals and upgrades overnight.** One-shot Overnight Auto-Improve audits each armed game for runtime errors and fairness findings first, fixes detected issues at the root, then adds one taste-matched feature with a full SQLite pre-upgrade snapshot.
 - **Learns what each child enjoys.** When a child keeps or reverts an overnight upgrade, the plugin updates per-lab taste tags (`double-jump`, `rainbow-magnet`, `boss-rush`). Future **Surprise me!** ideas and overnight features adapt to those tastes automatically.
 - **Keeps exports private.** Single-file offline HTML exports strip metadata, inline sprites, inject an ephemeral storage shim and strict Content Security Policy (CSP), and block child names, robot names, private hosts, and custom blocklist entries across all visible labs.
 
@@ -94,8 +95,8 @@ Copy `.env.example` to `.env` if you want local test or privacy-scanner override
 | --- | --- | --- |
 | **Kid and Parent Views** | Three-zone KidView (6 themes), ParentView, in-app Arcade Studio (`~studio`), 4-language UI (`en`, `de`, `es`, `ja`) | None |
 | **Typing and Voice** | Typing-first mode (`speechUrl = ""`) | Connect [`pi-speech`](https://github.com/badlogic/pi-roam-voice) or `sts-server` in **Speech service** for hands-free voice, 16 kHz Butterworth barge-in DSP, first-clause TTS, and pre-cached reaction audio |
-| **Pixel Art and Sprites** | Embedded C/WASM Pixel Forge (`118.7 KiB` WASM + QAT-INT4 weights) with SQLite cache and zero-fetch browser runtime | Set `sidecars.assetApiUrl` and `sidecars.assetBaseUrl` in Studio for an external asset catalog |
-| **Pre-Flight Validator** | V8 syntax parser, O(N) TDZ analyzer, unclosed-`<script>` guard, sprite-slicing check, 60 FPS and privacy auditor | None |
+| **Pixel Art and Sprites** | Embedded C/WASM Pixel Forge (`118.7 KiB` WASM + QAT-INT4 weights) with SQLite cache and zero-fetch browser runtime | Set `sidecars.assetApiUrl` and `sidecars.assetBaseUrl` in Studio for an external asset catalog (including `*-sheet-4x4.png` animated actor sheets) |
+| **Pre-Flight Validator** | V8 syntax parser, O(N) TDZ analyzer, unclosed-`<script>` guard, sprite-slicing and double-flip checks, creation-time anti-softlock/fairness gate, 60 FPS and privacy auditor | None |
 | **Offline Export** | Single-file HTML export with inlined assets, Pixel Forge runtime, ephemeral storage shim, strict CSP, and Download button | None |
 | **Schedulers** | Disabled by default (`overnightEnabled = false`, `dailyResetEnabled = false`) | Enable in **Pipeline & Safety** with an IANA timezone |
 
@@ -136,7 +137,7 @@ pi-roam-arcade-gamelab/
 ├── scripts/              # build-wasm.sh, build-pixel-forge.mjs, check-privacy-hygiene.mjs
 ├── server/               # Server handlers: things-lab, thing-studio, http-routes, http-utils, automation, external-assets
 ├── store/                # Chord SQLite schema (14 tables), mappers, robots-games, studio mutations
-├── test/                 # 60 unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
+├── test/                 # 63 unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
 │   └── page/             # 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ├── voice/                # Client VoiceEngine, 16 kHz Butterworth barge-in DSP, PCM playback, instant reaction cache
 ├── contract.ts           # Shared Chord schemas, ticks, and constants
@@ -169,7 +170,7 @@ npm run format           # Format code with Biome
 npm run check            # TypeScript + Biome (zero warnings) + pi-roam plugin check
 npm run check:privacy    # Scan tracked files for private hosts, IPs, paths, secrets, and auto-learned store names
 npm run check:licenses   # Audit production dependency licenses
-npm test                 # Run 60 unit, server, worker, audit, voice, and Pixel Forge tests
+npm test                 # Run 63 unit, server, worker, audit, voice, and Pixel Forge tests
 npm run test:page        # Run 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ./scripts/build-wasm.sh  # Rebuild pixel-forge/*.wasm and regenerate pixel-forge-data.ts
 ```

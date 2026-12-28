@@ -986,9 +986,14 @@ function detectSpriteSlicingDefects(html: string): readonly ScriptDefect[] {
 		const lines = html.split("\n");
 		for (let i = 0; i < lines.length; i++) {
 			if (!/GameKit\.drawActor\s*\(/.test(lines[i]!)) continue;
-			const start = Math.max(0, i - 10);
-			for (let j = start; j < i; j++) {
-				if (/\.scale\s*\(\s*-1\s*,\s*1\s*\)/.test(lines[j]!)) {
+			const start = Math.max(0, i - 12);
+			let closedBlocks = 0;
+			for (let j = i - 1; j >= start; j--) {
+				const ln = lines[j]!;
+				const restores = (ln.match(/\.restore\s*\(\s*\)/g) ?? []).length;
+				const saves = (ln.match(/\.save\s*\(\s*\)/g) ?? []).length;
+				if (restores > 0) closedBlocks += restores;
+				if (closedBlocks === 0 && /\.scale\s*\(\s*-1\s*,\s*1\s*\)/.test(ln)) {
 					defects.push({
 						kind: "sprite-slicing",
 						line: i + 1,
@@ -996,6 +1001,7 @@ function detectSpriteSlicingDefects(html: string): readonly ScriptDefect[] {
 					});
 					break;
 				}
+				if (saves > 0) closedBlocks = Math.max(0, closedBlocks - saves);
 			}
 		}
 	}

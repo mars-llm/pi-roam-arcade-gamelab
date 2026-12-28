@@ -21,8 +21,11 @@ import { fetchBoundedJson, resolveSafeOutboundUrl, SAFE_EXTERNAL_ASSET_RE, safeO
 
 export const MAX_EXTERNAL_REFS = 100;
 const MAX_PNG_DIM_CACHE = 2000;
+const MAX_HEAD_OK_CACHE = 2000;
+const HEAD_OK_TTL_MS = 5 * 60_000;
 const MAX_CATALOG_JSON_BYTES = 1024 * 1024;
 const PNG_DIM_CACHE = new Map<string, string>();
+const HEAD_OK_CACHE = new Map<string, number>();
 
 export const FALLBACK_ROBOT_SETTINGS: LabSettings = {
 	robot: "Robo",
@@ -145,14 +148,28 @@ export async function verifyExternalAssetRefs(html: string, assetApiUrl: string)
 					missing.push(rawRel);
 					return;
 				}
+				const cacheKey = `${root}\0${rel}`;
+				const now = Date.now();
+				const cachedUntil = HEAD_OK_CACHE.get(cacheKey);
+				if (cachedUntil !== undefined && cachedUntil > now) return;
 				try {
 					const res = await safeOutboundRequest(`${root}/${encodeURI(rel)}`, {
 						method: "HEAD",
 						timeoutMs: 3000,
 						maxBytes: 1024,
 					});
-					if (!res || !res.ok) missing.push(rel);
+					if (!res || !res.ok) {
+						HEAD_OK_CACHE.delete(cacheKey);
+						missing.push(rel);
+					} else {
+						if (HEAD_OK_CACHE.size >= MAX_HEAD_OK_CACHE) {
+							const first = HEAD_OK_CACHE.keys().next().value;
+							if (first !== undefined) HEAD_OK_CACHE.delete(first);
+						}
+						HEAD_OK_CACHE.set(cacheKey, now + HEAD_OK_TTL_MS);
+					}
 				} catch {
+					HEAD_OK_CACHE.delete(cacheKey);
 					missing.push(rel);
 				}
 			}),
