@@ -678,6 +678,14 @@ Call ONLY the exact flat tool names below — ALWAYS include \`robot: "${held.th
   * Roman Mythology / Camp Jupiter / Colosseum / Legions / Gladiators / Mars: \`pixel/roman-myth-legion\` + \`pixel/greek-myth-olympus\` + \`audio/bgm-juhani-action\` + \`2d/Particle Pack\`
   * Japan / Ninja / Shinobi / Samurai / Sakura / Shogun: \`pixel/ninja-samurai-japan\` + \`audio/bgm-ninja-adventure\` + \`2d/Particle Pack\`
   * High-Speed Retro Platformer / Turbo Hedgehog & Twin-Tail Fox / Rings & Springs: \`pixel/turbo-speed-runners\` + \`audio/bgm-juhani-action\` + \`2d/Particle Pack\`
+  * Quirky Plush Tooth-Monsters (stitched goofy workshop): \`pixel/quirky-tooth-monsters\` + \`audio/bgm-sunnyland\`
+  * 80s Sci-Fi Sword & Sorcery Fantasy (Power Barbarian, Battle Tiger, Skull Sorcerer): \`pixel/eternia-hero-fantasy\` + \`audio/bgm-juhani-action\`
+  * Space-Opera Star Knights (Plasma Blades, Droids, Starfighters): \`pixel/galactic-star-knights\` + \`audio/bgm-juhani-action\`
+  * Pirate Adventure & Treasure Grotto (Strawhat Captain, Cave Explorer, Ghost Captain): \`pixel/pirate-treasure-cove\` + \`audio/bgm-sunnyland\`
+  * Monster Tamers & Elemental Creatures (Spark Critter, Flame/Aqua/Leaf Monsters): \`pixel/pocket-monster-tamers\` + \`audio/bgm-sunnyland\`
+  * Digital Cyber-Beasts (Cyber Dino, Mecha Wolf, Data Guardian, Virus Dragon): \`pixel/cyber-digi-beasts\` + \`audio/bgm-juhani-action\`
+  * Shonen Anime Martial-Arts Arena (Aura Fighter & Energy Wave): \`pixel/shonen-anime-fighters\` + \`audio/bgm-juhani-action\`
+- **Animated horizontal sprite strips (\`*-strip-4f.png\`):** Many packs include bottom-aligned 4-frame horizontal strips (e.g. \`640x160\`, \`frame = 160x160\`). Always slice frames with \`const fw = Math.floor(img.naturalWidth / 4); ctx.drawImage(img, frameIdx * fw, 0, fw, img.naturalHeight, ...)\` instead of squishing the entire strip into one sprite!
   * Cute Sky / Animals / Cozy Platformers: \`pixel/cute-critters-sky\` + \`pixel/pixel-adventure-platformer\` + \`pixel/sunnyland-platformer\` + \`audio/bgm-sunnyland\`
   * Medieval / Knight / Dungeon: \`pixel/knights-arena-medieval\` + \`backgrounds/knights-arena\` + \`2d/Tiny Dungeon\` + \`audio/oga-rpg-pack\`
   * Space / Sci-Fi / Arcade: \`backgrounds/space-parallax\` + \`2d/Space Shooter Remastered\` + \`2d/Pixel Shmup\` + \`audio/bgm-juhani-action\`
