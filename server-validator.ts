@@ -50,18 +50,18 @@ export function checkScriptsSyntaxV8(html: string): readonly ScriptDefect[] {
 	return defects;
 }
 
-const REAL_VISUAL_ASSET_RE =
-	/(?:\/assets\/packs\/|\/x\/arcade\.gamelab\/forge\/|data:image\/(?:png|webp|jpeg|svg\+xml)|new\s+Image\s*\(|GameKit\.loadImages|gamelab-kit\.min\.js|createElement\s*\(\s*["']img["']\s*\))/i;
+const REAL_RASTER_ASSET_RE =
+	/(?:\/assets\/packs\/|\/x\/arcade\.gamelab\/forge\/|data:image\/(?:png|webp|jpeg)|GameKit\.loadImages)/i;
+const REAL_IMAGE_SPRITE_RE = /(?:new\s+Image\s*\(|createElement\s*\(\s*["']img["']\s*\))/i;
 
 /**
- * Checks that full newly built games (`> 4 KB`) use real visual assets (catalog sprites/backgrounds,
- * built-in Pixel Forge strips, or Image/SVG sprites) rather than pure primitive `ctx.arc()`/`fillRect()` shapes.
+ * Checks that full newly built games (`> 4 KB`) use real visual assets rather than primitive
+ * `ctx.arc()`/`fillRect()` shapes or lazy SVG-only fallbacks when a real asset catalog is active.
  */
-export function hasRealVisualAssets(html: string): boolean {
-	if (REAL_VISUAL_ASSET_RE.test(html)) return true;
-	// Allow intentional rich inline SVG game art (multi-path vector sprites)
-	const svgCount = (html.match(/<svg\b/gi) ?? []).length;
-	return svgCount >= 2;
+export function hasRealVisualAssets(html: string, requireRasterAssets = false): boolean {
+	if (REAL_RASTER_ASSET_RE.test(html)) return true;
+	if (requireRasterAssets) return false;
+	return REAL_IMAGE_SPRITE_RE.test(html);
 }
 
 /** Full server/worker pre-flight check for a complete HTML5 game page. Returns `null` if clean, or rejection reason. */
@@ -72,6 +72,7 @@ export function validateGameHtmlOnServer(
 		readonly strictSandboxGuard?: boolean;
 		readonly enforcePerformanceBudget?: boolean;
 		readonly requireVisualAssets?: boolean;
+		readonly requireRasterAssets?: boolean;
 	} = {},
 ): string | null {
 	const problems: string[] = [];
@@ -111,10 +112,16 @@ export function validateGameHtmlOnServer(
 		}
 	}
 
-	// 5. Visual-craft gate on full new games: reject lazy zero-sprite primitive-only builds!
-	if (options.requireVisualAssets === true && byteLen > 4000 && !hasRealVisualAssets(html)) {
+	// 5. Visual-craft gate on full new games: reject lazy zero-sprite primitive-only or SVG-only builds!
+	if (
+		options.requireVisualAssets === true &&
+		byteLen > 4000 &&
+		!hasRealVisualAssets(html, options.requireRasterAssets === true)
+	) {
 		problems.push(
-			"VISUAL CRAFT GATE: New games must load real sprites/backgrounds from arcade__gamelab__robot__assets (or forge animated sprites with arcade__gamelab__studio__forge-sprite) instead of primitive ctx.arc()/fillRect() shapes.",
+			options.requireRasterAssets === true
+				? "VISUAL CRAFT GATE: External asset catalog is active — new games must load real raster sprites & backgrounds from /assets/packs/... (via arcade__gamelab__robot__assets) and/or forged pixel-art strips from /x/arcade.gamelab/forge/... (via arcade__gamelab__studio__forge-sprite). Pure SVG-only or primitive ctx.arc()/fillRect() builds are rejected."
+				: "VISUAL CRAFT GATE: New games must load real sprites/backgrounds (via arcade__gamelab__robot__assets or arcade__gamelab__studio__forge-sprite) instead of primitive ctx.arc()/fillRect() shapes.",
 		);
 	}
 

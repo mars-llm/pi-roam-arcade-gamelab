@@ -383,10 +383,19 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 				},
 				saveGame: async ({ game, title, emoji, html, tags }, ctx) => {
 					if (game !== undefined) await visible(game, ctx);
-					const { settings: studioSettings } = await activeStudioSettings(ctx);
-					const rejected = validateGameHtmlOnServer(html, studioSettings.maxHtmlKb);
+					const { studioId, settings: studioSettings } = await activeStudioSettings(ctx);
+					const hasExternalCatalog = Boolean(
+						studioSettings.sidecars.assetApiUrl && studioSettings.sidecars.assetBaseUrl,
+					);
+					const rejected = validateGameHtmlOnServer(html, studioSettings.maxHtmlKb, {
+						strictSandboxGuard: studioSettings.strictSandboxGuard,
+						enforcePerformanceBudget: studioSettings.enforcePerformanceBudget,
+						requireVisualAssets: game === undefined,
+						requireRasterAssets: game === undefined && hasExternalCatalog,
+					});
 					if (rejected !== null) throw invalid("args", rejected);
 					await verifyExternalAssetRefs(html, studioSettings.sidecars.assetApiUrl);
+					const cleanTags = tags ?? [];
 					const savedId = await store.saveGame(
 						{
 							robot: thing,
@@ -394,11 +403,25 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 							title,
 							emoji,
 							html,
-							tags: tags ?? [],
+							tags: cleanTags,
 							enforceQuota: game === undefined,
 						},
 						ctx,
 					);
+					// Autonomous continuous learning: record each new game's theme & mechanic tags into the child's taste profile.
+					if (game === undefined && studioId !== null && cleanTags.length > 0) {
+						for (const rawTag of cleanTags.slice(0, 6)) {
+							const norm = rawTag
+								.toLowerCase()
+								.replace(/[^a-z0-9_-]/g, "")
+								.slice(0, 24);
+							if (norm.length >= 2) {
+								await store
+									.recordPreference({ studio: studioId, robot: thing, tag: norm, delta: 1 }, ctx)
+									.catch(() => {});
+							}
+						}
+					}
 					return { game: savedId };
 				},
 				editGame: async ({ game, oldText, newText }, ctx) => {

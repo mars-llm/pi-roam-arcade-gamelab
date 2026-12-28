@@ -103,7 +103,7 @@ const LANGUAGES: Readonly<Record<string, string>> = {
 export function checkGameGuardrails(
 	html: string,
 	maxHtmlKb = GAME_MAX / 1024,
-	options?: { readonly requireVisualAssets?: boolean },
+	options?: { readonly requireVisualAssets?: boolean; readonly requireRasterAssets?: boolean },
 ): string | null {
 	return validateGameHtmlOnServer(html, maxHtmlKb, options);
 }
@@ -669,7 +669,7 @@ Call ONLY the exact flat tool names below — ALWAYS include \`robot: "${held.th
 - Reply to the robot (not the child) in 1-2 plain sentences with what you built/changed and the game id.
 
 ### Indie-Grade Visual Craft, 60 FPS & Game Feel Checklist
-- **Visual-first rule (enforced by server gate):** NEVER draw heroes, enemies, clouds, or collectibles as bare \`ctx.arc()\` circles or \`ctx.fillRect()\` boxes! Always use real sprites from the external catalog (\`${robotTools.assets}\`) and/or animated 16x16 / 24x24 strips from built-in Pixel Forge (\`${studioTools.forgeSprite}\` at \`${FORGE_PATH}/pf-<hash>.png\`).
+- **Visual-first rule (enforced by server gate):** NEVER draw rich worlds, heroes, creatures, or clouds as bare \`ctx.arc()\` circles, \`ctx.fillRect()\` boxes, or lazy SVG-only silhouettes! When the external asset catalog is active, new games MUST load real raster sprites & parallax backgrounds from \`/assets/packs/...\` (via \`${robotTools.assets}\`) and/or bespoke animated 16x16 / 24x24 pixel-art strips from built-in Pixel Forge (\`${studioTools.forgeSprite}\` at \`${FORGE_PATH}/pf-<hash>.png\`). Always pass rich descriptive \`tags\` (theme, world, genre, mechanics — e.g. \`["greek-myth", "lightning", "platformer", "pixel-art"]\`) on \`${robotTools.make}\` so the Studio continuously learns each child's favorite worlds and mechanics!
 - **Curated style-cohesive pack pairings (when external catalog is active):**
   * Greek Mythology / Olympus / Lightning / Gods: \`pixel/greek-myth-olympus\` + \`audio/bgm-juhani-action\` + \`2d/Particle Pack\`
   * Cute Sky / Animals / Cozy Platformers: \`pixel/cute-critters-sky\` + \`pixel/pixel-adventure-platformer\` + \`pixel/sunnyland-platformer\` + \`audio/bgm-sunnyland\`
