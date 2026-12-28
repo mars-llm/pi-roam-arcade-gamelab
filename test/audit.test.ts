@@ -342,4 +342,49 @@ describe("audit.ts", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("flags ammo softlocks, hardcoded FLOOR_Y, missing I-frames, and GameKit.drawActor double-flips", () => {
+		const buggyHtml = `<!DOCTYPE html><html><body><canvas id="c"></canvas><script>
+			const FLOOR_Y = 560;
+			let shurikens = 5;
+			let hearts = 3;
+			const enemies = [{ x: 100, facing: -1, actor: {} }];
+			function shoot() { if (shurikens > 0) shurikens--; }
+			function hit() { hearts--; }
+			function draw(ctx) {
+				ctx.save();
+				ctx.scale(-1, 1);
+				GameKit.drawActor(ctx, enemies[0].actor, 0, 0, 96);
+				ctx.restore();
+				requestAnimationFrame(() => draw(ctx));
+			}
+		</script></body></html>`;
+		const bad = analyzeGameHtml(buggyHtml, defaultStudioSettings(), []);
+		assert.ok(bad.findings.some((f) => f.includes("ammo softlock")));
+		assert.ok(bad.findings.some((f) => f.includes("FLOOR_Y")));
+		assert.ok(bad.findings.some((f) => f.includes("invulnerability frames")));
+		assert.ok(bad.findings.some((f) => f.includes("Double horizontal flip")));
+
+		const fairHtml = `<!DOCTYPE html><html><body><canvas id="c"></canvas><script>
+			let floorY = Math.round(window.innerHeight * 0.81);
+			let shurikens = 5;
+			let shurikenRegenTimer = 0;
+			let hearts = 5;
+			let invulnTimer = 0;
+			const enemies = [{ x: 100, facing: -1, actor: {} }];
+			function shoot() { if (shurikens > 0) shurikens--; }
+			function update(dt) {
+				if (shurikens < 5) { shurikenRegenTimer += dt; if (shurikenRegenTimer >= 2.2) { shurikens++; shurikenRegenTimer = 0; } }
+				if (invulnTimer > 0) invulnTimer -= dt;
+			}
+			function hit() { if (invulnTimer <= 0) { hearts--; invulnTimer = 1.2; } }
+			function draw(ctx) {
+				GameKit.drawActor(ctx, enemies[0].actor, 100, floorY, 104, { facing: enemies[0].facing });
+				requestAnimationFrame(() => draw(ctx));
+			}
+		</script></body></html>`;
+		const good = analyzeGameHtml(fairHtml, defaultStudioSettings(), []);
+		assert.equal(good.grade, "A");
+		assert.deepEqual(good.findings, []);
+	});
 });

@@ -757,6 +757,46 @@ export function buildDownloadButtonSnippet(filename: string, language = "en"): s
 	);
 }
 
+/**
+ * Static gameplay-fairness & anti-softlock checks for kid-friendly HTML5 arcade games:
+ * - Flags finite ammo/projectile counters without auto-regeneration or dynamic respawn refills (prevents boss softlocks).
+ * - Flags hardcoded deep floor constants (`const FLOOR_Y = 560`) that clip characters on 620px viewports.
+ * - Flags combat player-damage logic without invulnerability frames (prevents instant stunlock deaths).
+ */
+export function detectGameplayFairnessFindings(html: string): readonly string[] {
+	const findings: string[] = [];
+	// 1. Finite ammo softlock check (decremented ammo counter with no regen/recharge/respawn/drop refill loop)
+	const ammoDecRe = /\b(shurikens|ammo|arrows|bombs|bullets|missiles|fireballs|kunai|bolts)\s*(?:--|-=\s*[1-9])/i;
+	const ammoMatch = ammoDecRe.exec(html);
+	if (ammoMatch) {
+		const name = ammoMatch[1]!;
+		const hasRegen = new RegExp(
+			`(?:regen|recharge|refill|respawn|ammoTimer|${escapeRegExp(name)}Timer|${escapeRegExp(name)}Regen)`,
+			"i",
+		).test(html);
+		if (!hasRegen) {
+			findings.push(
+				`Potential ammo softlock: "${name}" is consumed without an auto-regeneration or arena-refill timer. Add steady regen or boss-arena refills so players can never get stuck at 0.`,
+			);
+		}
+	}
+	// 2. Hardcoded deep floor Y constant (clips feet on ~627px tablet/Chromebook viewports)
+	if (/\bconst\s+(?:FLOOR_Y|GROUND_Y)\s*=\s*(?:5[0-9]{2}|[6-9][0-9]{2})\b/.test(html)) {
+		findings.push(
+			"Hardcoded FLOOR_Y/GROUND_Y >= 500px risks clipping characters off-screen on 620-650px viewports. Compute floor Y responsively from canvas height (e.g. Math.round(height * 0.81)).",
+		);
+	}
+	// 3. Player combat damage without invulnerability frames (stunlock prevention)
+	const hasPlayerDamage =
+		/\b(?:player\.hp|hero\.hp|hearts|playerHp)\s*(?:--|-=)/i.test(html) && /\b(?:enemies|boss)\b/i.test(html);
+	if (hasPlayerDamage && !/\b(?:invuln\w*|iFrames?|hurtCooldown|damageCooldown|hitCooldown|hurtTimer)\b/i.test(html)) {
+		findings.push(
+			"Player combat damage detected without invulnerability frames (invulnTimer/invulnerable). Add >= 1.0s I-frames and knockback to prevent instant stunlock.",
+		);
+	}
+	return findings;
+}
+
 /** Static 60-FPS, sandbox, and privacy audit of an HTML5 game page. */
 export function analyzeGameHtml(
 	html: string,
@@ -804,6 +844,10 @@ export function analyzeGameHtml(
 	for (const defect of detectHtmlScriptDefects(html)) {
 		findings.push(defect.message);
 		score -= 25;
+	}
+	for (const logicFinding of detectGameplayFairnessFindings(html)) {
+		findings.push(logicFinding);
+		score -= 10;
 	}
 	const combinedBlocklist = settings.strictPrivacyFilter ? [...settings.privacyBlocklist, ...extraBlocklist] : [];
 	const privacyLeaks = settings.strictPrivacyFilter ? [...scanPrivacyLeaks(html, combinedBlocklist)] : [];

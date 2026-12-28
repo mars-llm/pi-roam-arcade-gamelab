@@ -968,7 +968,7 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 	return defects;
 }
 
-/** Detects known sprite-sheet slicing bugs (e.g. Ninja Adventure 64x112 16x16 sheets sliced with fh=28). */
+/** Detects known sprite-sheet slicing and double-flip bugs (e.g. Ninja Adventure 16x28 or outer ctx.scale(-1,1) around GameKit.drawActor). */
 function detectSpriteSlicingDefects(html: string): readonly ScriptDefect[] {
 	const defects: ScriptDefect[] = [];
 	if (/ninja-adventure\/content\/character\/[^"'`\s]+\/sprite\.png/i.test(html)) {
@@ -980,6 +980,23 @@ function detectSpriteSlicingDefects(html: string): readonly ScriptDefect[] {
 				line,
 				message: `Broken Ninja Adventure sprite-sheet slicing on line ${line}: sprite.png is 64x112 (4 direction columns x 7 rows of 16x16 frames), NOT 16x28. Use fw = 16, fh = 16 with col = direction (0..3) and row = walkFrame (0..3).`,
 			});
+		}
+	}
+	if (/GameKit\.drawActor\s*\(/.test(html)) {
+		const lines = html.split("\n");
+		for (let i = 0; i < lines.length; i++) {
+			if (!/GameKit\.drawActor\s*\(/.test(lines[i]!)) continue;
+			const start = Math.max(0, i - 10);
+			for (let j = start; j < i; j++) {
+				if (/\.scale\s*\(\s*-1\s*,\s*1\s*\)/.test(lines[j]!)) {
+					defects.push({
+						kind: "sprite-slicing",
+						line: i + 1,
+						message: `Double horizontal flip near line ${i + 1}: GameKit.drawActor() already flips sprites via actor.facing / { facing }. Remove the outer ctx.scale(-1, 1) on line ${j + 1} so left-facing characters do not moonwalk backwards.`,
+					});
+					break;
+				}
+			}
 		}
 	}
 	return defects;
