@@ -42,6 +42,7 @@ const EMPTY_PARAMS = {};
 const EMPTY_READ = [] as const;
 const VOICE_SHEET_KEY = "voices";
 const STAGE_DEBOUNCE_MS = 300;
+const WAITING_STAGE: TokenStageResult = { kind: "waiting" };
 
 const cleanSpeechUrl = (raw: string): string => raw.trim().replace(/\/+$/, "");
 
@@ -74,22 +75,23 @@ function useTokenStaging(token: string): TokenStageResult {
 		};
 	}, [job]);
 
-	return job && result?.job === job ? result.state : { kind: "waiting" };
+	return job && result?.job === job ? result.state : WAITING_STAGE;
 }
 
 /** Validates optional speech URL and stages any non-empty bearer token before lab creation. */
 export function useSpeechMake(entry: SpeechEntry): SpeechMakeState {
-	const { t } = useMessages(messages);
+	const { t } = useLabMessages();
 	const staged = useTokenStaging(entry.url.trim() === "" ? "" : entry.token);
+	const rawUrl = entry.url.trim();
+	const token = entry.token;
 	return useMemo((): SpeechMakeState => {
-		const rawUrl = entry.url.trim();
 		if (!ADDRESS.test(rawUrl)) return { kind: "missing", line: t("addressInvalid") };
 		const speechUrl = cleanSpeechUrl(rawUrl);
-		if (speechUrl === "" || entry.token === "") return { kind: "ready", input: { speechUrl } };
+		if (speechUrl === "" || token === "") return { kind: "ready", input: { speechUrl } };
 		if (staged.kind === "failed") return { kind: "missing", line: staged.error };
 		if (staged.kind === "waiting") return { kind: "waiting" };
 		return { kind: "ready", input: { speechUrl, speechAttempt: staged.attempt } };
-	}, [entry, staged, t]);
+	}, [rawUrl, token, staged, t]);
 }
 
 /** Form rows for configuring an optional external `sts-server` during lab creation. */

@@ -53,6 +53,16 @@ describe("KidView & HomeTile (Pi Roam 1.12 openPage)", { skip: BROWSER_SKIP }, (
 			);
 			assert.equal(tileDisplay, "flex", "HomeTile must load parent-lab.module.css");
 
+			// 1b. Regression test (React #185): opening "New GameLab" (LabMake inside AddThing) must render cleanly!
+			await page.open(`/?app=${LabApp}`);
+			await page.browser.wait(`Boolean(document.querySelector('[data-new-lab]'))`);
+			await page.browser.evaluate(`document.querySelector('[data-new-lab]').click()`);
+			await page.browser.wait(`Boolean(document.querySelector('[data-lab-make]'))`);
+			const makeCrash = await page.browser.evaluate<boolean>(
+				`document.body.textContent.includes('This view stopped with an error')`,
+			);
+			assert.equal(makeCrash, false, "LabMake must render inside AddThing without React #185 render loop");
+
 			// 2. Seed a real zero-sidecar Lab workspace + saved game on the live Pi Roam 1.12 server
 			const { piWs, labWs, robotId, speechId } = await page.server.host.root(async (root) => {
 				const pi = await root.get(Workspace, { workspace: PI_WORKSPACE });

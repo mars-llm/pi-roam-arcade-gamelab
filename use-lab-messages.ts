@@ -37,14 +37,9 @@ export function useLabMessages(language?: string | null): {
 	const fallback = useMessages(messages);
 	const hasExplicit = typeof language === "string" && language.trim() !== "";
 	const locale = hasExplicit ? normalizeLocale(language) : inferLocaleFromSave(fallback.t("save"));
-	const explicitT = useCallback<LabTranslator>((key, ...args) => translateFor(locale, key, ...args), [locale]);
-	return useMemo(
-		() => ({
-			t: hasExplicit ? explicitT : (fallback.t as unknown as LabTranslator),
-			locale,
-		}),
-		[hasExplicit, explicitT, fallback.t, locale],
-	);
+	// Always bind `t` to the primitive `locale` so hooks like `useMakeState` never hit React #185 re-render loops.
+	const stableT = useCallback<LabTranslator>((key, ...args) => translateFor(locale, key, ...args), [locale]);
+	return useMemo(() => ({ t: stableT, locale }), [stableT, locale]);
 }
 
 const ROBOT_LANG_READ = ["settings"] as const;
