@@ -106,6 +106,15 @@ export function collectPrivacyNames(rows: readonly { readonly settings: LabSetti
 	return [...new Set(names)];
 }
 
+/** Safely extracts a string list from `{ items: string[] }`, legacy raw `string[]`, or missing/null values. */
+export function stringList(raw: unknown): string[] {
+	if (Array.isArray(raw)) return raw.filter((x): x is string => typeof x === "string");
+	if (raw && typeof raw === "object" && Array.isArray((raw as { items?: unknown }).items)) {
+		return (raw as { items: unknown[] }).items.filter((x): x is string => typeof x === "string");
+	}
+	return [];
+}
+
 export function toGameRow(r: {
 	game: GameId;
 	title: string;
@@ -114,7 +123,7 @@ export function toGameRow(r: {
 	size: number;
 	undo: boolean;
 	updatedAt: EpochMs;
-	tags: { items: string[] };
+	tags: { items: string[] } | readonly string[] | null | undefined;
 	autoImprove: boolean;
 	lastRunAt: EpochMs;
 	lastRunDateKey: string;
@@ -129,7 +138,7 @@ export function toGameRow(r: {
 		size: r.size,
 		undo: r.undo,
 		updatedAt: r.updatedAt,
-		tags: r.tags.items,
+		tags: stringList(r.tags),
 		autoImprove: r.autoImprove,
 		lastRunAt: r.lastRunAt,
 		lastRunDateKey: r.lastRunDateKey,
@@ -143,7 +152,7 @@ export function toQuotaRow(r: {
 	dateKey: string;
 	used: number;
 	bonus: number;
-	gameKeys: { items: string[] };
+	gameKeys: { items: string[] } | readonly string[] | null | undefined;
 	updatedAt: EpochMs;
 }): DailyQuotaRow {
 	return {
@@ -151,7 +160,7 @@ export function toQuotaRow(r: {
 		dateKey: r.dateKey,
 		used: r.used,
 		bonus: r.bonus,
-		gameKeys: r.gameKeys.items,
+		gameKeys: stringList(r.gameKeys),
 		updatedAt: r.updatedAt,
 	};
 }
@@ -161,7 +170,7 @@ export function toIdeaRow(r: {
 	robot: RobotId;
 	title: string;
 	emoji: string;
-	tags: { items: string[] };
+	tags: { items: string[] } | readonly string[] | null | undefined;
 	notes: string;
 	status: IdeaRow["status"];
 	stars: number;
@@ -173,7 +182,7 @@ export function toIdeaRow(r: {
 		robot: r.robot,
 		title: r.title,
 		emoji: r.emoji,
-		tags: r.tags.items,
+		tags: stringList(r.tags),
 		notes: r.notes,
 		status: r.status,
 		stars: r.stars,
@@ -189,7 +198,7 @@ export function toUpgradeRow(r: {
 	gameTitle: string;
 	featureTitle: string;
 	featureSummary: string;
-	featureTags: { items: string[] };
+	featureTags: { items: string[] } | readonly string[] | null | undefined;
 	status: UpgradeRow["status"];
 	createdAt: EpochMs;
 	decidedAt: EpochMs;
@@ -201,7 +210,7 @@ export function toUpgradeRow(r: {
 		gameTitle: r.gameTitle,
 		featureTitle: r.featureTitle,
 		featureSummary: r.featureSummary,
-		featureTags: r.featureTags.items,
+		featureTags: stringList(r.featureTags),
 		status: r.status,
 		createdAt: r.createdAt,
 		decidedAt: r.decidedAt,
@@ -250,7 +259,7 @@ export function toAuditRow(r: {
 	gameTitle: string;
 	grade: AuditRow["grade"];
 	score: number;
-	findings: { items: string[] };
+	findings: { items: string[] } | readonly string[] | null | undefined;
 	sizeKb: number;
 	auditedAt: EpochMs;
 }): AuditRow {
@@ -260,7 +269,7 @@ export function toAuditRow(r: {
 		gameTitle: r.gameTitle,
 		grade: r.grade,
 		score: r.score,
-		findings: r.findings.items,
+		findings: stringList(r.findings),
 		sizeKb: r.sizeKb,
 		auditedAt: r.auditedAt,
 	};
@@ -433,7 +442,7 @@ export function buildStoreQueries(self: StoreSelf, tables: StoreTables) {
 					robot: r.robot,
 					game: r.game,
 					title: r.title,
-					tags: r.tags.items,
+					tags: stringList(r.tags),
 					autoImprove: r.autoImprove,
 					lastRunDateKey: r.lastRunDateKey,
 					lastRunOutcome: r.lastRunOutcome,

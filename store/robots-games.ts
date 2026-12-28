@@ -25,7 +25,14 @@ import {
 	type VoiceProfile,
 } from "../contract.ts";
 import { validateGameHtmlOnServer } from "../server-validator.ts";
-import { applyUniqueEdit, refused, type StoreHelpers, type StoreSelf, type StoreTables } from "./mappers.ts";
+import {
+	applyUniqueEdit,
+	refused,
+	type StoreHelpers,
+	type StoreSelf,
+	type StoreTables,
+	stringList,
+} from "./mappers.ts";
 import { Games } from "./schema.ts";
 
 export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, helpers: StoreHelpers) {
@@ -230,7 +237,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 							robot,
 							dateKey: quotaNow.dateKey,
 						});
-						const keys = prev ? [...prev.gameKeys.items] : [];
+						const keys = prev ? stringList(prev.gameKeys) : [];
 						if (!keys.includes(made)) keys.push(made);
 						tx.put(dailyQuotas, {
 							studio: studioRow.studio,
@@ -356,13 +363,17 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 			self.tx(async (tx) => {
 				const row = await tx.get(games, { robot, game });
 				if (row === undefined) return null;
-				const lines = [...row.errors.lines, ...errors].slice(-ERRORS_MAX);
+				const existingLines = Array.isArray(row.errors?.lines) ? row.errors.lines : [];
+				const lines = [...existingLines, ...errors].slice(-ERRORS_MAX);
 				tx.update(games, { robot, game }, { errors: { lines } });
 				return null;
 			}, ctx),
 
 		errors: ({ robot, game }: { robot: RobotId; game: GameId }, ctx: Ctx) =>
-			self.tx(async (tx) => (await mustGame(tx, robot, game)).errors.lines, ctx),
+			self.tx(async (tx) => {
+				const errObj = (await mustGame(tx, robot, game)).errors;
+				return Array.isArray(errObj?.lines) ? errObj.lines : [];
+			}, ctx),
 
 		clearErrors: ({ robot, game }: { robot: RobotId; game: GameId }, ctx: Ctx) =>
 			self.tx(async (tx) => {

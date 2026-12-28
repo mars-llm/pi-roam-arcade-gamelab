@@ -105,7 +105,8 @@ async function probePngDimensions(extRoot: string, relUrl: string): Promise<stri
 		if (/ninja-adventure\/content\/character\/[^/]+\/sprite\.png$/i.test(rel) && w === 64 && h === 112) {
 			label = "64x112 (4 cols x 7 rows of 16x16; col=dir[down,up,left,right], row=walk 0..3)";
 		} else if (w > h && w % h === 0 && w / h >= 2 && w / h <= 16) {
-			label = `${w}x${h} (horizontal strip ${w / h}x ${h}x${h})`;
+			const frames = w / h;
+			label = `${w}x${h} (${frames}-frame horizontal strip, ${h}x${h}/frame — slice fw=Math.floor(img.naturalWidth/${frames}))`;
 		}
 		if (PNG_DIM_CACHE.size >= MAX_PNG_DIM_CACHE) {
 			const first = PNG_DIM_CACHE.keys().next().value;

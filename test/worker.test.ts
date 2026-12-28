@@ -12,6 +12,7 @@ import { type RobotId, RobotKind, type StudioId, StudioKind } from "../contract.
 import { arcadePlugin } from "../plugin.ts";
 import { sanitizeAssetItem } from "../server/external-assets.ts";
 import arcadeServer from "../server.ts";
+import { stringList, toGameRow } from "../store/mappers.ts";
 import { checkGameGuardrails, robotPromptSection, studioPromptSection } from "../worker.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -71,6 +72,28 @@ describe("worker.ts", () => {
 			size: "134x160",
 		});
 		assert.equal("hint" in (cleanItem as Record<string, unknown>), false);
+
+		// Legacy raw array or missing tags/lists never produce undefined on GameRow structuredOutput
+		assert.deepEqual(stringList({ items: ["retro", "pixel-art"] }), ["retro", "pixel-art"]);
+		assert.deepEqual(stringList(["pixel-art", "cloud-hopper"]), ["pixel-art", "cloud-hopper"]);
+		assert.deepEqual(stringList(null), []);
+		assert.deepEqual(stringList(undefined), []);
+		const mappedLegacy = toGameRow({
+			game: "legacy01" as never,
+			title: "Legacy Test",
+			emoji: "🎮",
+			hidden: false,
+			size: 1024,
+			undo: false,
+			updatedAt: 1000 as never,
+			tags: ["pixel-art", "retro"],
+			autoImprove: false,
+			lastRunAt: 0 as never,
+			lastRunDateKey: "",
+			lastRunOutcome: "idle",
+			lastRunNote: "",
+		});
+		assert.deepEqual(mappedLegacy.tags, ["pixel-art", "retro"]);
 	});
 
 	it("renders age-adaptive robot and Studio prompt sections on live held things", async () => {

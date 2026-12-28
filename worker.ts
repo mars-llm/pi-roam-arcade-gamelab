@@ -386,7 +386,7 @@ const gameErrors = defineTool({
 const searchAssets = defineTool({
 	name: "assets",
 	description:
-		"Searches an optional external asset catalog (returns empty if none is configured; built-in Pixel Forge works without any sidecar!).",
+		"PRIMARY ART & AUDIO CATALOG: Searches pre-generated 16-bit sprites, 4-frame animation strips (*-strip-4f.png), parallax backgrounds (bg-*.png), tiles, particles, SFX, and looping BGM (supports DE/EN keywords and optional pack filter). Always call this FIRST on Turn 1; only use forge-sprite if count === 0.",
 	parameters: obj({
 		...RobotRef,
 		query: str({ max: 200 }),
@@ -408,7 +408,8 @@ const searchAssets = defineTool({
 
 const assetPacks = defineTool({
 	name: "asset-packs",
-	description: "Lists packs from an optional external asset catalog (empty when running zero-sidecar).",
+	description:
+		"Lists themed sprite, background, and audio packs in the active asset catalog (call with optional kind/query to discover cohesive 16-bit packs before building).",
 	parameters: obj({ ...RobotRef, kind: opt(str({ max: 16 })), query: opt(str({ max: 120 })) }),
 	structuredOutputSchema: obj({ packs: arr(AssetPack) }),
 	replay: "safe",
@@ -462,8 +463,8 @@ const speechConfigure = defineTool({
 const forgeSprite = defineTool({
 	name: "forge-sprite",
 	description:
-		"Zero-sidecar built-in Micro-WASM Pixel Forge: generates deterministic 16x16 or 24x24 transparent PNG sprite strips " +
-		`or 9-tile autotile strips cached in SQLite and served at \`${FORGE_PATH}/pf-<hash>.png\`.`,
+		"FALLBACK / BESPOKE Micro-WASM Pixel Forge: generates deterministic 16x16 or 24x24 transparent PNG sprite strips " +
+		`or 9-tile autotile strips served at \`${FORGE_PATH}/pf-<hash>.png\`. Always call arcade__gamelab__robot__assets FIRST; use forge-sprite only if the asset catalog returns 0 matches or for tiny bespoke accents.`,
 	parameters: obj({
 		...StudioRef,
 		kind: ForgeKindSchema,
@@ -643,9 +644,9 @@ ${ageRules}
   2. In the EXACT same turn, call \`pi__subagents__tools__spawn\` WITHOUT waiting:
      - Exact parameters: \`{ name: "builder-<short-slug>", context: "fresh", task: "...", tools: ["arcade__gamelab__robot", "arcade__gamelab__studio"] }\`.
      - CRITICAL: The parameter is \`task\` (NEVER \`prompt\`). OMIT \`model\` (do NOT pass or guess a \`model\` / \`provider\` — omitting it automatically inherits the session's configured model without extra lookup turns!).
-     - NEW game \`task\` MUST begin with: \`You are the builder. NEW GAME — you MUST call ${robotTools.make} (NEVER rewrite/edit an existing game). Turn 1 MUST fetch real sprites, parallax background, and audio via ${robotTools.assets} and/or ${studioTools.forgeSprite} — never ship primitive circle/box graphics.\`
+     - NEW game \`task\` MUST begin with: \`You are the builder. NEW GAME — call ${robotTools.make}({ robot: "${held.thing}", title, emoji, html, tags }) then ${robotTools.open}({ robot: "${held.thing}", game: made.game }) (note: the returned field is made.game, NEVER made.id; NEVER overwrite existing games). TURN 1 (MANDATORY): ALWAYS call ${robotTools.assets}({ robot: "${held.thing}", query: "<theme keywords>", limit: 24 }) and ${robotTools.assets}({ robot: "${held.thing}", query: "<theme>", kind: "audio", limit: 8 }) FIRST (plus pack: "<pack>" when a curated pack fits)! When assets() returns items (count > 0), you MUST render those real /assets/packs/... backgrounds (bg-*), heroes/strips (*-strip-4f.png sliced with fw = Math.floor(img.naturalWidth / 4)), enemies, items, and BGM/SFX — NEVER fall back to forge-sprite or bare ctx.arc()/fillRect() hills when matching pack assets exist. Only call ${studioTools.forgeSprite} if assets() returns count === 0.\`
      - CHANGE to an existing game: pass the exact \`game\` id to edit in \`task\` (or message that game's existing builder).
-     - Always include \`robot: "${held.thing}"\`, what ${settings.child} asked for, the target visual theme/world, and the Studio id from Arcade Studio Rules inside \`task\`.
+     - Always include \`robot: "${held.thing}"\`, what ${settings.child} asked for, the target visual theme/world (plus any matching curated pack name from the pairings list below!), and the Studio id from Arcade Studio Rules inside \`task\`.
   3. STOP YOUR TURN IMMEDIATELY after spawning. NEVER poll or wait on the builder — Pi Roam wakes you up automatically when the builder finishes!
 - If ${settings.child} talks while a builder is working, answer immediately as your own work in 1-2 short sentences without polling the builder.
 - Opening, closing, or listing existing games you do yourself directly with exact flat tool calls:
@@ -664,8 +665,8 @@ Call ONLY the exact flat tool names below — ALWAYS include \`robot: "${held.th
   * If \`${robotTools.make}\` rejects a duplicate title: pick a fresh distinct title (or edit the existing game if asked to upgrade).
   * If pre-save syntax/TDZ/guardrail validation fails: fix the exact reported error (at most 2 retries, never spin).
 - Fast, high-craft building (2-3 tool turns total — NEVER skip Turn 1 art/audio!):
-  * Turn 1 (MANDATORY FOR NEW GAMES): batch \`${robotTools.assets}\` / \`${robotTools.assetPacks}\` calls (when external assets are active) AND/OR \`${studioTools.forgeSprite}\` calls in parallel to collect a cohesive parallax background, hero sprite(s), enemy/obstacle sprites, collectible/tile sprites, and BGM/SFX. \`${robotTools.make}\` will REJECT full games that contain zero real visual assets!
-  * Turn 2: build polished 60 FPS indie-grade HTML (target 24-44 KB) with real sprites, layered parallax, tactile game feel, call \`${robotTools.make}\` (or \`${robotTools.rewrite}\`), and call \`${robotTools.open}\`.
+  * Turn 1 (MANDATORY FOR NEW GAMES): ALWAYS call \`${robotTools.assets}\` (images + audio) and/or \`${robotTools.assetPacks}\` FIRST in parallel! If \`assets()\` returns \`count > 0\`, build the entire scene using those real \`/assets/packs/...\` parallax backgrounds (\`bg-*.png\`), heroes/4-frame strips (\`*-strip-4f.png\`, sliced at \`fw = Math.floor(img.naturalWidth / 4)\`), enemies, collectibles, and BGM/SFX — do NOT fall back to \`${studioTools.forgeSprite}\` when matching catalog packs exist! Only use \`${studioTools.forgeSprite}\` when \`assets()\` returns \`count === 0\` (zero-sidecar mode) or for small bespoke accents. \`${robotTools.make}\` will REJECT full games that contain zero real visual assets!
+  * Turn 2: build polished 60 FPS indie-grade HTML (target 24-44 KB) with real sprites, layered parallax, tactile game feel, call \`const made = await ${robotTools.make}({ robot: "${held.thing}", title, emoji, html, tags })\`, and immediately call \`await ${robotTools.open}({ robot: "${held.thing}", game: made.game })\`. Never spin or edit unrelated games if a tool fails — report the exact error concisely.
 - Reply to the robot (not the child) in 1-2 plain sentences with what you built/changed and the game id.
 
 ### Indie-Grade Visual Craft, 60 FPS & Game Feel Checklist
@@ -686,6 +687,7 @@ Call ONLY the exact flat tool names below — ALWAYS include \`robot: "${held.th
   * Digital Cyber-Beasts (Cyber Dino, Mecha Wolf, Data Guardian, Virus Dragon): \`pixel/cyber-digi-beasts\` + \`audio/bgm-juhani-action\`
   * Shonen Anime Martial-Arts Arena (Aura Fighter & Energy Wave): \`pixel/shonen-anime-fighters\` + \`audio/bgm-juhani-action\`
 - **Animated horizontal sprite strips (\`*-strip-4f.png\`):** Many packs include bottom-aligned 4-frame horizontal strips (e.g. \`640x160\`, \`frame = 160x160\`). Always slice frames with \`const fw = Math.floor(img.naturalWidth / 4); ctx.drawImage(img, frameIdx * fw, 0, fw, img.naturalHeight, ...)\` instead of squishing the entire strip into one sprite!
+- **Clean full-canvas backgrounds & textured floors:** Use ONE full-scene \`bg-*.png\` per level/biome scaled to cover the entire canvas (never alpha-stack two opaque \`bg-*.png\` scenes at different y-offsets, which creates a visible horizontal seam). Give the playable ground strip crisp pixel texture/stones/grass or tile sprites instead of a giant flat single-color \`fillRect\` slab.
   * Cute Sky / Animals / Cozy Platformers: \`pixel/cute-critters-sky\` + \`pixel/pixel-adventure-platformer\` + \`pixel/sunnyland-platformer\` + \`audio/bgm-sunnyland\`
   * Medieval / Knight / Dungeon: \`pixel/knights-arena-medieval\` + \`backgrounds/knights-arena\` + \`2d/Tiny Dungeon\` + \`audio/oga-rpg-pack\`
   * Space / Sci-Fi / Arcade: \`backgrounds/space-parallax\` + \`2d/Space Shooter Remastered\` + \`2d/Pixel Shmup\` + \`audio/bgm-juhani-action\`
