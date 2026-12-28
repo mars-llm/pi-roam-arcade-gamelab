@@ -193,6 +193,17 @@ export class VoiceEngine {
 	#meId: string | undefined;
 	#roomRole: "owner" | "guest" | undefined;
 	#sentVoiceConfigSig: string | undefined;
+	readonly #tabId =
+		typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+			? crypto.randomUUID()
+			: `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+	#leaderChannel: BroadcastChannel | undefined;
+	#isLeaderTab = true;
+	readonly #onTabActive = (): void => {
+		if (typeof document === "undefined" || document.visibilityState === "visible") {
+			this.#claimLeadership();
+		}
+	};
 
 	#fillerSeq = 0;
 	#fillerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -390,6 +401,7 @@ export class VoiceEngine {
 	}
 
 	unlockAudio(): void {
+		this.#claimLeadership();
 		if (!this.#speechOutputEnabled) return;
 		if (this.#playback.existingContext?.state === "running") return;
 		const ctx = this.#playback.context();
@@ -406,6 +418,7 @@ export class VoiceEngine {
 	}
 
 	playSurpriseReaction(): void {
+		this.#claimLeadership();
 		this.lastReplyText = undefined;
 		if (!this.#speechOutputEnabled) return;
 		if (this.#isSpeaking()) this.#silenceCurrentAnswers("new surprise");
@@ -431,6 +444,7 @@ export class VoiceEngine {
 	}
 
 	playTypedReaction(text: string): void {
+		this.#claimLeadership();
 		this.clearReplyText(text);
 		if (isStopCommand(text)) {
 			if (this.#isSpeaking()) this.#silenceCurrentAnswers("typed stop");
@@ -514,6 +528,7 @@ export class VoiceEngine {
 
 	/** Starts or upgrades to live microphone capture (must be invoked from a user gesture). */
 	async start(): Promise<void> {
+		this.#claimLeadership();
 		if (this.#startingPromise) return this.#startingPromise;
 		if (this.#running && this.#micStream) return;
 		const work = this.#startMicrophone();
@@ -684,6 +699,7 @@ export class VoiceEngine {
 		this.#socket = undefined;
 		this.#roomRole = undefined;
 		this.#sentVoiceConfigSig = undefined;
+		this.#teardownLeaderChannel();
 		this.#cancelAllSpeech("voice stopped");
 		this.#playback.close();
 		this.#teardownMicrophone();
@@ -729,6 +745,7 @@ export class VoiceEngine {
 	}
 
 	#openSocket(urlPath: string): void {
+		this.#setupLeaderChannel(urlPath);
 		const ws = new WebSocket(`${location.origin.replace(/^http/, "ws")}${urlPath}`);
 		ws.binaryType = "arraybuffer";
 		this.#socket = ws;
@@ -801,8 +818,67 @@ export class VoiceEngine {
 		if (this.#pauseSeconds !== undefined) this.#sendCommand({ type: "vad", silence: this.#pauseSeconds });
 	}
 
+	#setupLeaderChannel(urlPath: string): void {
+		this.#teardownLeaderChannel();
+		this.#isLeaderTab = true;
+		if (typeof BroadcastChannel === "undefined") return;
+		try {
+			const channel = new BroadcastChannel(`arcade-gamelab-voice:${urlPath}`);
+			this.#leaderChannel = channel;
+			channel.onmessage = (ev: MessageEvent) => {
+				const msg = ev.data as { readonly type?: string; readonly tabId?: string } | null;
+				if (msg?.type === "claim" && msg.tabId && msg.tabId !== this.#tabId) {
+					this.#yieldLeadership();
+				}
+			};
+			if (typeof document !== "undefined") {
+				document.addEventListener("visibilitychange", this.#onTabActive);
+			}
+			if (typeof window !== "undefined") {
+				window.addEventListener("focus", this.#onTabActive);
+			}
+			if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+				channel.postMessage({ type: "claim", tabId: this.#tabId });
+			}
+		} catch {
+			// BroadcastChannel unavailable in restricted contexts
+		}
+	}
+
+	#claimLeadership(): void {
+		if (!this.#isLeaderTab) {
+			this.#isLeaderTab = true;
+			this.#ensureVoiceConfig();
+		}
+		try {
+			this.#leaderChannel?.postMessage({ type: "claim", tabId: this.#tabId });
+		} catch {}
+	}
+
+	#yieldLeadership(): void {
+		if (!this.#isLeaderTab) return;
+		this.#isLeaderTab = false;
+		if (!this.#muted) this.setMuted(true);
+		this.#cancelAllSpeech("yielded to active tab", false, false);
+		this.#refreshPhase();
+	}
+
+	#teardownLeaderChannel(): void {
+		if (typeof document !== "undefined") {
+			document.removeEventListener("visibilitychange", this.#onTabActive);
+		}
+		if (typeof window !== "undefined") {
+			window.removeEventListener("focus", this.#onTabActive);
+		}
+		try {
+			this.#leaderChannel?.close();
+		} catch {}
+		this.#leaderChannel = undefined;
+		this.#isLeaderTab = true;
+	}
+
 	#canConfigureRoom(): boolean {
-		return this.#roomRole === "owner" || this.#isProducer();
+		return this.#isLeaderTab && (this.#roomRole === "owner" || this.#isProducer());
 	}
 
 	#ensureVoiceConfig(force = false): void {
@@ -825,7 +901,7 @@ export class VoiceEngine {
 
 	#handleBinaryFrame(raw: Uint8Array): void {
 		const frame = parseRoomFrame(raw);
-		if (!frame || !this.#speechOutputEnabled) return;
+		if (!frame || !this.#speechOutputEnabled || !this.#isLeaderTab) return;
 		if (frame.kind === HUMAN_AUDIO) {
 			this.#playback.pushHumanAudio(frame.id, frame.pcm, HUMAN_RATE);
 		} else if (
@@ -1049,7 +1125,7 @@ export class VoiceEngine {
 	}
 
 	#queueSentence(answerKey: string, text: string): void {
-		if (!this.#speechOutputEnabled) return;
+		if (!this.#speechOutputEnabled || !this.#isLeaderTab) return;
 		const idx = this.#sentenceCounters.get(answerKey) ?? 0;
 		this.#sentenceCounters.set(answerKey, idx + 1);
 		const id = `${answerKey}-${idx}`;

@@ -100,8 +100,12 @@ const LANGUAGES: Readonly<Record<string, string>> = {
  * Static safety, V8 syntax, TDZ, sprite-slicing & 60-FPS guardrail check run before saving a game.
  * Zero-sidecar safe: NEVER demands an external asset server — accepts built-in Pixel Forge, Canvas/SVG & WebAudio!
  */
-export function checkGameGuardrails(html: string, maxHtmlKb = GAME_MAX / 1024): string | null {
-	return validateGameHtmlOnServer(html, maxHtmlKb);
+export function checkGameGuardrails(
+	html: string,
+	maxHtmlKb = GAME_MAX / 1024,
+	options?: { readonly requireVisualAssets?: boolean },
+): string | null {
+	return validateGameHtmlOnServer(html, maxHtmlKb, options);
 }
 
 async function livingIn(workspace: WorkspaceId, kind: KindName, ctx: Ctx<PiRoamPrincipal>): Promise<string> {
@@ -259,7 +263,7 @@ const makeGame = defineTool({
 	}),
 	structuredOutputSchema: obj({ game: GameId }),
 	execute: async ({ robot, title, emoji, html, tags }, _api, context) => {
-		const rejected = checkGameGuardrails(html);
+		const rejected = checkGameGuardrails(html, GAME_MAX / 1024, { requireVisualAssets: true });
 		if (rejected !== null) throw new Error(rejected);
 		return answered(
 			await chord(
@@ -639,9 +643,9 @@ ${ageRules}
   2. In the EXACT same turn, call \`pi__subagents__tools__spawn\` WITHOUT waiting:
      - Exact parameters: \`{ name: "builder-<short-slug>", context: "fresh", task: "...", tools: ["arcade__gamelab__robot", "arcade__gamelab__studio"] }\`.
      - CRITICAL: The parameter is \`task\` (NEVER \`prompt\`). OMIT \`model\` (do NOT pass or guess a \`model\` / \`provider\` — omitting it automatically inherits the session's configured model without extra lookup turns!).
-     - NEW game \`task\` MUST begin with: \`You are the builder. NEW GAME — you MUST call ${robotTools.make} (NEVER rewrite/edit an existing game).\`
+     - NEW game \`task\` MUST begin with: \`You are the builder. NEW GAME — you MUST call ${robotTools.make} (NEVER rewrite/edit an existing game). Turn 1 MUST fetch real sprites, parallax background, and audio via ${robotTools.assets} and/or ${studioTools.forgeSprite} — never ship primitive circle/box graphics.\`
      - CHANGE to an existing game: pass the exact \`game\` id to edit in \`task\` (or message that game's existing builder).
-     - Always include \`robot: "${held.thing}"\`, what ${settings.child} asked for, and the Studio id from Arcade Studio Rules inside \`task\`.
+     - Always include \`robot: "${held.thing}"\`, what ${settings.child} asked for, the target visual theme/world, and the Studio id from Arcade Studio Rules inside \`task\`.
   3. STOP YOUR TURN IMMEDIATELY after spawning. NEVER poll or wait on the builder — Pi Roam wakes you up automatically when the builder finishes!
 - If ${settings.child} talks while a builder is working, answer immediately as your own work in 1-2 short sentences without polling the builder.
 - Opening, closing, or listing existing games you do yourself directly with exact flat tool calls:
@@ -659,14 +663,22 @@ Call ONLY the exact flat tool names below — ALWAYS include \`robot: "${held.th
   * If \`${robotTools.make}\` fails because the daily new-game limit is reached: do NOT retry or overwrite an existing game — report the limit clearly to the robot.
   * If \`${robotTools.make}\` rejects a duplicate title: pick a fresh distinct title (or edit the existing game if asked to upgrade).
   * If pre-save syntax/TDZ/guardrail validation fails: fix the exact reported error (at most 2 retries, never spin).
-- Fast, cost-efficient building (2-3 tool turns total):
-  * Turn 1: batch \`${studioTools.forgeSprite}\` / \`${robotTools.assets}\` calls in parallel.
-  * Turn 2: build compact, polished 60 FPS HTML (target 20-34 KB), call \`${robotTools.make}\` (or \`${robotTools.rewrite}\`), and call \`${robotTools.open}\`.
+- Fast, high-craft building (2-3 tool turns total — NEVER skip Turn 1 art/audio!):
+  * Turn 1 (MANDATORY FOR NEW GAMES): batch \`${robotTools.assets}\` / \`${robotTools.assetPacks}\` calls (when external assets are active) AND/OR \`${studioTools.forgeSprite}\` calls in parallel to collect a cohesive parallax background, hero sprite(s), enemy/obstacle sprites, collectible/tile sprites, and BGM/SFX. \`${robotTools.make}\` will REJECT full games that contain zero real visual assets!
+  * Turn 2: build polished 60 FPS indie-grade HTML (target 24-44 KB) with real sprites, layered parallax, tactile game feel, call \`${robotTools.make}\` (or \`${robotTools.rewrite}\`), and call \`${robotTools.open}\`.
 - Reply to the robot (not the child) in 1-2 plain sentences with what you built/changed and the game id.
 
-### 60 FPS, Visual Craft & Zero-Sidecar Checklist
-- Built-in Pixel Forge (\`${studioTools.forgeSprite}\`) works out of the box with ZERO sidecars: forge crisp 16x16 or 24x24 animated sprites & 9-tile autotiles at \`${FORGE_PATH}/pf-<hash>.png\` (and optional Mode 3 runtime \`${FORGE_PATH}/pixel-forge.min.js\`), plus crisp WebAudio procedural SFX/music!
-- **Tiny Game Brains & 60-FPS Genre Kit (CSP-safe, zero fetch):** For platformers, sidescrollers, jump&runs, and ecosystem/evolution simulations, when external assets are available you may load \`/assets/packs/libs/gamelab-kit.min.js\` (\`GameKit.setupCanvas\`, \`createInput\`, \`createLoop\`, \`SpatialHash\`, \`loadImages\`) and \`/assets/packs/libs/gamelab-brain.min.js\` (\`GameBrain.load(id)\`) plus pre-trained 1.5 KB neural policy bundles via \`<script src>\`: \`/assets/packs/libs/brains/platformer-chaser.v1.js\` (gap-jumping chaser), \`/assets/packs/libs/brains/platformer-companion.v1.js\` (helpful sidekick), \`/assets/packs/libs/brains/scroller-pilot.v1.js\` (7-ray obstacle-dodging pilot), and \`/assets/packs/libs/brains/sim-creature.v1.js\` (foraging/fleeing creature with \`brain.cloneAndMutate()\` for live neuroevolution). Prefer style-consistent packs (\`svg/svg-arcade\` crisp CC0 vectors OR pixel-art packs with \`pixelated: true\`) — never mix pixel art and smooth vectors in the same scene.
+### Indie-Grade Visual Craft, 60 FPS & Game Feel Checklist
+- **Visual-first rule (enforced by server gate):** NEVER draw heroes, enemies, clouds, or collectibles as bare \`ctx.arc()\` circles or \`ctx.fillRect()\` boxes! Always use real sprites from the external catalog (\`${robotTools.assets}\`) and/or animated 16x16 / 24x24 strips from built-in Pixel Forge (\`${studioTools.forgeSprite}\` at \`${FORGE_PATH}/pf-<hash>.png\`).
+- **Curated style-cohesive pack pairings (when external catalog is active):**
+  * Greek Mythology / Olympus / Lightning / Gods: \`pixel/greek-myth-olympus\` + \`audio/bgm-juhani-action\` + \`2d/Particle Pack\`
+  * Cute Sky / Animals / Cozy Platformers: \`pixel/cute-critters-sky\` + \`pixel/pixel-adventure-platformer\` + \`pixel/sunnyland-platformer\` + \`audio/bgm-sunnyland\`
+  * Medieval / Knight / Dungeon: \`pixel/knights-arena-medieval\` + \`backgrounds/knights-arena\` + \`2d/Tiny Dungeon\` + \`audio/oga-rpg-pack\`
+  * Space / Sci-Fi / Arcade: \`backgrounds/space-parallax\` + \`2d/Space Shooter Remastered\` + \`2d/Pixel Shmup\` + \`audio/bgm-juhani-action\`
+  * Underwater: \`pixel/underwater-diving\` + \`audio/bgm-underwater-diving\`
+- **Style cohesion:** Pick ONE consistent visual style per game (16-bit Pixel Art with \`ctx.imageSmoothingEnabled = false\` OR crisp 2D illustrated/vector) — never mix smooth vectors with pixel art.
+- **Tiny Game Brains & 60-FPS Genre Kit (CSP-safe, zero fetch):** For platformers, sidescrollers, jump&runs, and ecosystem simulations when external assets are active, ALWAYS load \`/assets/packs/libs/gamelab-kit.min.js\` (\`GameKit.setupCanvas\`, \`createInput\`, \`createLoop\`, \`SpatialHash\`, \`loadImages\`) and, whenever smart enemies, chasers, dodging flyers, or sidekicks fit, load \`/assets/packs/libs/gamelab-brain.min.js\` (\`GameBrain.load(id)\`) plus trained neural policies via \`<script src>\`: \`/assets/packs/libs/brains/platformer-chaser.v1.js\` (gap-jumping chaser), \`/assets/packs/libs/brains/platformer-companion.v1.js\` (helpful sidekick), \`/assets/packs/libs/brains/scroller-pilot.v1.js\` (7-ray obstacle-dodging flyer), and \`/assets/packs/libs/brains/sim-creature.v1.js\` (foraging/fleeing creature).
+- **Tactile Nintendo/indie game feel:** multi-layer parallax scrolling background, sprite horizontal facing flip, bouncy squash-and-stretch on jump/land, coyote time (100 ms) + jump buffer (120 ms) in platformers, hit-stop (45 ms) & subtle camera shake on hits, glowing halos/trails on collectibles, celebratory particle bursts, looping BGM + crisp SFX!
 - If an external asset catalog is configured (see Arcade Studio Rules), prefer real sprites/backgrounds/audio returned by \`${robotTools.assetPacks}\` / \`${robotTools.assets}\` and NEVER invent asset URLs.
 - Load images via \`new Image(); img.crossOrigin = "anonymous";\` (guard \`img.complete && img.naturalWidth > 0\`; set \`ctx.imageSmoothingEnabled = false\` for pixel art) and audio via a preloaded fixed pool of 3 \`new Audio(url)\` instances (NEVER \`fetch()\`, \`XHR\`, \`WebSocket\`, or \`.cloneNode()\` per shot).
 - Responsive full-frame canvas (\`resize()\` + synchronous level/entity init BEFORE \`requestAnimationFrame\`), \`dt = Math.min(0.05, ...)\`, DPR capped at 2, particles <= 100, projectiles <= 80, single \`requestAnimationFrame\` loop, zero \`ctx.filter = "blur"\`, zero \`localStorage\`/\`sessionStorage\`/\`eval\`.

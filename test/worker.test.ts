@@ -23,7 +23,7 @@ describe("worker.ts", () => {
 	});
 	afterEach(() => k.close());
 
-	it("accepts clean zero-sidecar Canvas/Pixel Forge games and rejects unsafe patterns", () => {
+	it("accepts clean zero-sidecar Canvas/Pixel Forge games and rejects unsafe or primitive-only builds", () => {
 		const clean = `<!doctype html><html><body><canvas id="c"></canvas><script>${"// ok\n".repeat(400)}requestAnimationFrame(()=>{});</script></body></html>`;
 		assert.equal(checkGameGuardrails(clean), null);
 
@@ -35,6 +35,13 @@ describe("worker.ts", () => {
 
 		const badBlur = `${clean}<script>ctx.filter="blur(4px)"</script>`;
 		assert.ok(checkGameGuardrails(badBlur)?.includes("blur"));
+
+		// Visual Craft Gate rejects large (> 4 KB) new games with zero real sprites/images
+		const primitiveLarge = `<!doctype html><html><body><canvas id="c"></canvas><script>${"ctx.arc(10,10,5,0,6.28);\n".repeat(220)}requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(checkGameGuardrails(primitiveLarge, 220, { requireVisualAssets: true })?.includes("VISUAL CRAFT GATE"));
+		// Accepts large new games that load Pixel Forge or catalog sprites
+		const forgedLarge = `${primitiveLarge}<script>const hero = new Image(); hero.src = "/x/arcade.gamelab/forge/pf-1234567890abcdef.png";</script>`;
+		assert.equal(checkGameGuardrails(forgedLarge, 220, { requireVisualAssets: true }), null);
 	});
 
 	it("renders age-adaptive robot and Studio prompt sections on live held things", async () => {

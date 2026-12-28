@@ -50,11 +50,29 @@ export function checkScriptsSyntaxV8(html: string): readonly ScriptDefect[] {
 	return defects;
 }
 
+const REAL_VISUAL_ASSET_RE =
+	/(?:\/assets\/packs\/|\/x\/arcade\.gamelab\/forge\/|data:image\/(?:png|webp|jpeg|svg\+xml)|new\s+Image\s*\(|GameKit\.loadImages|gamelab-kit\.min\.js|createElement\s*\(\s*["']img["']\s*\))/i;
+
+/**
+ * Checks that full newly built games (`> 4 KB`) use real visual assets (catalog sprites/backgrounds,
+ * built-in Pixel Forge strips, or Image/SVG sprites) rather than pure primitive `ctx.arc()`/`fillRect()` shapes.
+ */
+export function hasRealVisualAssets(html: string): boolean {
+	if (REAL_VISUAL_ASSET_RE.test(html)) return true;
+	// Allow intentional rich inline SVG game art (multi-path vector sprites)
+	const svgCount = (html.match(/<svg\b/gi) ?? []).length;
+	return svgCount >= 2;
+}
+
 /** Full server/worker pre-flight check for a complete HTML5 game page. Returns `null` if clean, or rejection reason. */
 export function validateGameHtmlOnServer(
 	html: string,
 	maxHtmlKb = 220,
-	options: { readonly strictSandboxGuard?: boolean; readonly enforcePerformanceBudget?: boolean } = {},
+	options: {
+		readonly strictSandboxGuard?: boolean;
+		readonly enforcePerformanceBudget?: boolean;
+		readonly requireVisualAssets?: boolean;
+	} = {},
 ): string | null {
 	const problems: string[] = [];
 	const strictSandboxGuard = options.strictSandboxGuard !== false;
@@ -91,6 +109,13 @@ export function validateGameHtmlOnServer(
 		for (const trap of PERF_TRAPS) {
 			if (trap.re.test(html)) problems.push(trap.msg);
 		}
+	}
+
+	// 5. Visual-craft gate on full new games: reject lazy zero-sprite primitive-only builds!
+	if (options.requireVisualAssets === true && byteLen > 4000 && !hasRealVisualAssets(html)) {
+		problems.push(
+			"VISUAL CRAFT GATE: New games must load real sprites/backgrounds from arcade__gamelab__robot__assets (or forge animated sprites with arcade__gamelab__studio__forge-sprite) instead of primitive ctx.arc()/fillRect() shapes.",
+		);
 	}
 
 	return problems.length > 0 ? `GAME GUARDRAIL REJECTED — ${problems.slice(0, 5).join(" | ")}` : null;

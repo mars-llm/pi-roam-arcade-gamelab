@@ -419,6 +419,88 @@ describe("voice/engine.ts room config race protection", () => {
 			const speaks = dedupWs.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "speak");
 			assert.equal(speaks.length, 2, "Should speak the two short sentences exactly once (not four times)");
 			dedupEngine.stop();
+
+			// Case 4: Multi-tab BroadcastChannel leader election silences background tab when newer tab activates
+			const prevBc = (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel;
+			const channels: FakeChannel[] = [];
+			class FakeChannel {
+				readonly name: string;
+				onmessage: ((ev: { data: unknown }) => void) | null = null;
+				constructor(name: string) {
+					this.name = name;
+					channels.push(this);
+				}
+				postMessage(data: unknown) {
+					for (const ch of channels) {
+						if (ch !== this && ch.name === this.name) ch.onmessage?.({ data });
+					}
+				}
+				close() {
+					const idx = channels.indexOf(this);
+					if (idx >= 0) channels.splice(idx, 1);
+				}
+			}
+			(globalThis as { BroadcastChannel: unknown }).BroadcastChannel = FakeChannel;
+			try {
+				let onViewTab1: ((v: ConversationView | null) => void) | undefined;
+				const mkChat = (setCb: (fn: (v: ConversationView | null) => void) => void) => ({
+					view: {
+						value: { entries: [], docs: {} } as unknown as ConversationView,
+						watch: async () => ({
+							value: { entries: [], docs: {} } as unknown as ConversationView,
+							start: (cb: (msg: { kind: "value"; value: ConversationView | null }) => Promise<void>) => {
+								setCb((v) => void cb({ kind: "value", value: v }));
+							},
+						}),
+					} as unknown as import("../voice/engine.ts").VoiceChat["view"],
+					chatMode: false,
+					agentName: "Byte",
+					run: (async (fn: (ctx: typeof BACKGROUND_CONTEXT) => Promise<unknown>) => ({
+						kind: "ok",
+						value: await fn(BACKGROUND_CONTEXT),
+					})) as unknown as import("../voice/engine.ts").VoiceChat["run"],
+					send: async () => {},
+					stop: async () => ({ restored: [] }),
+				});
+				const tab1 = new VoiceEngine(
+					{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-multi" },
+					() =>
+						mkChat((fn) => {
+							onViewTab1 = fn;
+						}),
+					() => ({ engine: "supertonic", voice: "supertonic-F2", speed: 1, language: "de" }),
+					() => {},
+					() => true,
+				);
+				const tab2 = new VoiceEngine(
+					{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-multi" },
+					() => undefined,
+					() => ({ engine: "supertonic", voice: "supertonic-F2", speed: 1, language: "de" }),
+					() => {},
+					() => true,
+				);
+				tab1.startSpeakerOnly();
+				await new Promise((r) => setTimeout(r, 10));
+				const ws1 = FakeWebSocket.instances.at(-1)!;
+				// Opening tab2 claims leadership and silences tab1
+				tab2.startSpeakerOnly();
+				await new Promise((r) => setTimeout(r, 10));
+				onViewTab1?.({
+					entries: [
+						{
+							id: 2,
+							model: [{ role: "assistant", timestamp: 2001, content: [{ type: "text", text: "Hallo!" }] }],
+						},
+					],
+					docs: {},
+				} as unknown as ConversationView);
+				const tab1Speaks = ws1.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "speak");
+				assert.equal(tab1Speaks.length, 0, "Background tab must stay silent after newer tab claims leadership");
+				tab1.stop();
+				tab2.stop();
+			} finally {
+				(globalThis as { BroadcastChannel?: unknown }).BroadcastChannel = prevBc;
+			}
 		} finally {
 			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
 			(globalThis as { location: unknown }).location = prevLoc;
