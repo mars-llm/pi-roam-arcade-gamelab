@@ -104,6 +104,10 @@ async function probePngDimensions(extRoot: string, relUrl: string): Promise<stri
 		let label = `${w}x${h}`;
 		if (/ninja-adventure\/content\/character\/[^/]+\/sprite\.png$/i.test(rel) && w === 64 && h === 112) {
 			label = "64x112 (4 cols x 7 rows of 16x16; col=dir[down,up,left,right], row=walk 0..3)";
+		} else if (/-sheet-4x4\.png$/i.test(rel) && w >= 256 && h >= 256 && Math.abs(w - h) <= 16) {
+			const fw = Math.floor(w / 4);
+			const fh = Math.floor(h / 4);
+			label = `${w}x${h} (4x4 actor sheet, ${fw}x${fh}/frame: row0=idle[0..3], row1=run[0..3], row2=jump[0..3], row3=attack[0..3] — use GameKit.createActor/drawActor)`;
 		} else if (w > h && w % h === 0 && w / h >= 2 && w / h <= 16) {
 			const frames = w / h;
 			label = `${w}x${h} (${frames}-frame horizontal strip, ${h}x${h}/frame — slice fw=Math.floor(img.naturalWidth/${frames}))`;
