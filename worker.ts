@@ -674,7 +674,8 @@ Call ONLY the exact flat tool names below — ALWAYS include \`robot: "${held.th
   * When a game is intentionally simple, minimalist, abstract, geometric, puzzle-focused, or the child asks for a clean vector/SVG browser game, crisp handcrafted SVG sprites (\`data:image/svg+xml\`) are completely welcome!
   * Always pass rich descriptive \`tags\` (theme, world, genre, mechanics — e.g. \`["greek-myth", "lightning", "platformer", "pixel-art"]\`) on \`${robotTools.make}\` so the Studio continuously learns each child's favorite worlds and mechanics!
 - **Curated style-cohesive pack pairings (when external catalog is active):**
-  * Greek Mythology / Olympus / Lightning / Gods: \`pixel/greek-myth-olympus\` + \`audio/bgm-juhani-action\` + \`2d/Particle Pack\`
+  * Greek Mythology / Olympus / Camp Half-Blood / Underworld / Atlantis / Gods: \`pixel/greek-myth-olympus\` + \`audio/bgm-juhani-action\` + \`2d/Particle Pack\`
+  * Roman Mythology / Camp Jupiter / Colosseum / Legions / Gladiators / Mars: \`pixel/roman-myth-legion\` + \`pixel/greek-myth-olympus\` + \`audio/bgm-juhani-action\` + \`2d/Particle Pack\`
   * Cute Sky / Animals / Cozy Platformers: \`pixel/cute-critters-sky\` + \`pixel/pixel-adventure-platformer\` + \`pixel/sunnyland-platformer\` + \`audio/bgm-sunnyland\`
   * Medieval / Knight / Dungeon: \`pixel/knights-arena-medieval\` + \`backgrounds/knights-arena\` + \`2d/Tiny Dungeon\` + \`audio/oga-rpg-pack\`
   * Space / Sci-Fi / Arcade: \`backgrounds/space-parallax\` + \`2d/Space Shooter Remastered\` + \`2d/Pixel Shmup\` + \`audio/bgm-juhani-action\`
