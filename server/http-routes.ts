@@ -62,9 +62,14 @@ const STORAGE_SHIM_BODY =
 
 const STORAGE_SHIM_SCRIPT = `<script>(function(){${STORAGE_SHIM_BODY}})();</script>`;
 
-function relayScriptFor(origin: string): string {
+function relayScriptFor(origin: string, forgeDataMap: Readonly<Record<string, string>> = {}): string {
 	const safeOrigin = JSON.stringify(origin).replaceAll("<", "\\u003c");
-	return `<script>(function(){${STORAGE_SHIM_BODY}var O=${safeOrigin},q=[],t=0;function send(){t=0;if(!q.length)return;try{parent.postMessage({"${GAME_MESSAGE}":"errors",errors:q.splice(0)},O);}catch(e){}}function push(m){if(q.length<20)q.push(String(m).slice(0,2000));if(!t)t=setTimeout(send,200);}window.addEventListener("error",function(e){push((e.message||"Error")+(e.lineno?" (line "+e.lineno+")":""));});window.addEventListener("unhandledrejection",function(e){push("Unhandled promise: "+(e.reason&&e.reason.message||e.reason));});window.addEventListener("keydown",function(e){if(e.key==="Escape"){try{parent.postMessage({"${GAME_MESSAGE}":"exit"},O);}catch(_){}}});})();</script>`;
+	// Resolve `/x/arcade.gamelab/forge/pf-*.png` directly from server-inlined data URIs inside opaque-origin
+	// (`sandbox allow-scripts`) iframes so Chrome never sends `Sec-Fetch-Site: cross-site` to Pi Roam's HTTP router
+	// (which rejects cross-site plugin fetches with 403 / ERR_BLOCKED_BY_ORB).
+	const safeForgeMap = JSON.stringify(forgeDataMap).replaceAll("<", "\\u003c").replaceAll("-->", "--\\>");
+	const forgeImgShim = `(function(){var F=${safeForgeMap};var R=function(v){if(typeof v!=="string")return v;var i=v.indexOf("${FORGE_PATH}/");if(i===-1)return v;var k=v.slice(i);return Object.prototype.hasOwnProperty.call(F,k)?F[k]:v;};var d=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,"src");if(d&&d.set){Object.defineProperty(HTMLImageElement.prototype,"src",{set:function(v){if(typeof v==="string"&&v.indexOf("${FORGE_PATH}/")!==-1){this.removeAttribute("crossorigin");v=R(v);}d.set.call(this,v);},get:d.get});}var sa=HTMLImageElement.prototype.setAttribute;if(sa){HTMLImageElement.prototype.setAttribute=function(n,v){if(typeof n==="string"&&n.toLowerCase()==="src"&&typeof v==="string"&&v.indexOf("${FORGE_PATH}/")!==-1){this.removeAttribute("crossorigin");v=R(v);}return sa.call(this,n,v);};}})();`;
+	return `<script>(function(){${STORAGE_SHIM_BODY}${forgeImgShim}var O=${safeOrigin},q=[],t=0;function send(){t=0;if(!q.length)return;try{parent.postMessage({"${GAME_MESSAGE}":"errors",errors:q.splice(0)},O);}catch(e){}}function push(m){if(q.length<20)q.push(String(m).slice(0,2000));if(!t)t=setTimeout(send,200);}window.addEventListener("error",function(e){push((e.message||"Error")+(e.lineno?" (line "+e.lineno+")":""));});window.addEventListener("unhandledrejection",function(e){push("Unhandled promise: "+(e.reason&&e.reason.message||e.reason));});window.addEventListener("keydown",function(e){if(e.key==="Escape"){try{parent.postMessage({"${GAME_MESSAGE}":"exit"},O);}catch(_){}}});})();</script>`;
 }
 
 const OFFLINE_CSP_META =
@@ -249,7 +254,33 @@ async function gamePage(request: HttpRequest, ctx: Ctx): Promise<HttpResponse> {
 	if (page === null || (page.hidden && !configures)) return { kind: "html", status: 404, body: "" };
 	const rRow = (await store.robots.one.page({ robot: auth.robot }, 1, ctx)).items[0];
 	const { settings: studioSettings } = await activeStudioSettings(ctx);
-	const body = injectIntoHead(page.html, relayScriptFor(request.origin));
+
+	// Inline referenced built-in Pixel Forge PNG strips & runtime JS so sandboxed opaque-origin iframes load them
+	// instantaneously without triggering cross-site 403 / ORB rejections from Pi Roam's HTTP middleware.
+	let liveHtml = page.html;
+	const forgeDataMap: Record<string, string> = {};
+	const forgeHashes = new Set<string>();
+	for (const m of liveHtml.matchAll(FORGE_PNG_REF_RE)) {
+		if (m[1]) forgeHashes.add(m[1].toLowerCase());
+		if (forgeHashes.size >= 32) break;
+	}
+	for (const hash of forgeHashes) {
+		const b64 = await store.getForgedPng({ hash }, ctx);
+		if (b64 !== null) {
+			forgeDataMap[`${FORGE_PATH}/pf-${hash}.png`] = `data:image/png;base64,${b64}`;
+		}
+	}
+	const forgeRuntimeScriptRe = new RegExp(
+		`<script\\b[^>]*\\bsrc=["'](?:https?:\\/\\/[^"'\\s]+)?${escapeRegExp(FORGE_PATH)}\\/pixel-forge\\.min\\.js(?:\\?[^"']*)?["'][^>]*>\\s*<\\/script>`,
+		"gi",
+	);
+	if (forgeRuntimeScriptRe.test(liveHtml)) {
+		forgeRuntimeScriptRe.lastIndex = 0;
+		const safeRuntimeJs = buildPixelForgeRuntimeJs().replaceAll("</script", "<\\/script");
+		liveHtml = liveHtml.replace(forgeRuntimeScriptRe, () => `<script>${safeRuntimeJs}</script>`);
+	}
+
+	const body = injectIntoHead(liveHtml, relayScriptFor(request.origin, forgeDataMap));
 	return {
 		kind: "html",
 		status: 200,

@@ -123,18 +123,22 @@ export function KidStatusBanners({
 	magic,
 	settings,
 	buildActive,
+	voiceActive,
 	onShowGame,
 }: {
 	readonly magic: StudioKidState;
 	readonly settings: LabSettings;
 	readonly buildActive?: boolean;
+	readonly voiceActive?: boolean;
 	readonly onShowGame?: (game: GameId) => void;
 }) {
 	const { t } = useLabMessages(settings.language);
 	const [upgradeIdx, setUpgradeIdx] = useState(0);
+	const [upgradeOpen, setUpgradeOpen] = useState(false);
 	const count = magic.pendingUpgrades.length;
 	useEffect(() => {
 		if (upgradeIdx >= count && count > 0) setUpgradeIdx(0);
+		if (count === 0) setUpgradeOpen(false);
 	}, [upgradeIdx, count]);
 
 	if (!magic.available) return null;
@@ -148,10 +152,13 @@ export function KidStatusBanners({
 		pendingUpgrades,
 		actionError,
 	} = magic;
+	const busy = Boolean(buildActive || voiceActive);
 	const showTwist = !younger && magic.twistOpen && !isBuildingSurprise && !limitReached && !creditsDepleted;
-	const showLimitBanner = limitReached && !creditsDepleted;
+	const showLimitBanner = limitReached && !creditsDepleted && !busy;
 	const showSurprisePill = isBuildingSurprise && activeSurprise !== undefined && !buildActive;
-	const currentUpgrade = pendingUpgrades[Math.min(upgradeIdx, Math.max(0, pendingUpgrades.length - 1))];
+	const currentUpgrade = busy
+		? undefined
+		: pendingUpgrades[Math.min(upgradeIdx, Math.max(0, pendingUpgrades.length - 1))];
 	if (!liveAlert && !showTwist && !showLimitBanner && !showSurprisePill && !actionError && !currentUpgrade)
 		return null;
 
@@ -216,69 +223,100 @@ export function KidStatusBanners({
 			) : null}
 
 			{currentUpgrade !== undefined ? (
-				<div className={styles.upgradeBanner} data-arcade-kid-upgrade={currentUpgrade.upgrade}>
-					<div className={styles.upgradeHead}>
-						<strong className={styles.upgradeHeading}>
-							🎁 {t("kidUpgradeHeading", currentUpgrade.gameTitle, currentUpgrade.featureTitle)}
-						</strong>
-						{pendingUpgrades.length > 1 ? (
-							<div className={styles.upgradePager}>
+				upgradeOpen ? (
+					<div className={styles.upgradeBanner} data-arcade-kid-upgrade={currentUpgrade.upgrade}>
+						<div className={styles.upgradeHead}>
+							<strong className={styles.upgradeHeading}>
+								🎁 {t("kidUpgradeHeading", currentUpgrade.gameTitle, currentUpgrade.featureTitle)}
+							</strong>
+							<div className={styles.upgradeHeadRight}>
+								{pendingUpgrades.length > 1 ? (
+									<div className={styles.upgradePager}>
+										<button
+											aria-label={t("kidPrevious")}
+											className={styles.pagerBtn}
+											onClick={() =>
+												setUpgradeIdx((i) => (i - 1 + pendingUpgrades.length) % pendingUpgrades.length)
+											}
+											type="button"
+										>
+											‹
+										</button>
+										<span>
+											{Math.min(upgradeIdx + 1, pendingUpgrades.length)} / {pendingUpgrades.length}
+										</span>
+										<button
+											aria-label={t("kidNext")}
+											className={styles.pagerBtn}
+											onClick={() => setUpgradeIdx((i) => (i + 1) % pendingUpgrades.length)}
+											type="button"
+										>
+											›
+										</button>
+									</div>
+								) : null}
 								<button
-									aria-label={t("kidPrevious")}
+									aria-label={t("kidClose")}
 									className={styles.pagerBtn}
-									onClick={() =>
-										setUpgradeIdx((i) => (i - 1 + pendingUpgrades.length) % pendingUpgrades.length)
-									}
+									onClick={() => setUpgradeOpen(false)}
 									type="button"
 								>
-									‹
-								</button>
-								<span>
-									{Math.min(upgradeIdx + 1, pendingUpgrades.length)} / {pendingUpgrades.length}
-								</span>
-								<button
-									aria-label={t("kidNext")}
-									className={styles.pagerBtn}
-									onClick={() => setUpgradeIdx((i) => (i + 1) % pendingUpgrades.length)}
-									type="button"
-								>
-									›
+									✕
 								</button>
 							</div>
-						) : null}
-					</div>
-					<div className={styles.upgradeSummary}>{currentUpgrade.featureSummary}</div>
-					<div className={styles.upgradeBtns}>
-						{onShowGame ? (
+						</div>
+						<div className={styles.upgradeSummary}>{currentUpgrade.featureSummary}</div>
+						<div className={styles.upgradeBtns}>
+							{onShowGame ? (
+								<button
+									className={styles.tryBtn}
+									data-arcade-kid-try={currentUpgrade.upgrade}
+									onClick={() => onShowGame(currentUpgrade.game)}
+									type="button"
+								>
+									▶ {t("kidTryFirst")}
+								</button>
+							) : null}
 							<button
-								className={styles.tryBtn}
-								data-arcade-kid-try={currentUpgrade.upgrade}
-								onClick={() => onShowGame(currentUpgrade.game)}
+								className={styles.keepBtn}
+								data-arcade-kid-keep={currentUpgrade.upgrade}
+								disabled={magic.actionPending}
+								onClick={() => void magic.onDecideUpgrade(currentUpgrade, true)}
 								type="button"
 							>
-								▶ {t("kidTryFirst")}
+								👍 {younger ? t("kidKeepYoung") : t("kidKeepOlder")}
 							</button>
-						) : null}
-						<button
-							className={styles.keepBtn}
-							data-arcade-kid-keep={currentUpgrade.upgrade}
-							disabled={magic.actionPending}
-							onClick={() => void magic.onDecideUpgrade(currentUpgrade, true)}
-							type="button"
-						>
-							👍 {younger ? t("kidKeepYoung") : t("kidKeepOlder")}
-						</button>
-						<button
-							className={styles.revertBtn}
-							data-arcade-kid-revert={currentUpgrade.upgrade}
-							disabled={!canRevert}
-							onClick={() => void magic.onDecideUpgrade(currentUpgrade, false)}
-							type="button"
-						>
-							↩️ {younger ? t("kidRevertYoung") : t("kidRevertOlder")}
-						</button>
+							<button
+								className={styles.revertBtn}
+								data-arcade-kid-revert={currentUpgrade.upgrade}
+								disabled={!canRevert}
+								onClick={() => void magic.onDecideUpgrade(currentUpgrade, false)}
+								type="button"
+							>
+								↩️ {younger ? t("kidRevertYoung") : t("kidRevertOlder")}
+							</button>
+						</div>
 					</div>
-				</div>
+				) : (
+					<button
+						aria-expanded="false"
+						className={styles.upgradePill}
+						data-arcade-kid-upgrade-pill={currentUpgrade.upgrade}
+						onClick={() => setUpgradeOpen(true)}
+						type="button"
+					>
+						<span aria-hidden="true">🎁</span>
+						<span className={styles.upgradePillText}>
+							{t("kidUpgradeHeading", currentUpgrade.gameTitle, currentUpgrade.featureTitle)}
+						</span>
+						{pendingUpgrades.length > 1 ? (
+							<em className={styles.upgradePillCount}>+{pendingUpgrades.length - 1}</em>
+						) : null}
+						<span aria-hidden="true" className={styles.upgradePillChevron}>
+							▾
+						</span>
+					</button>
+				)
 			) : null}
 		</div>
 	);

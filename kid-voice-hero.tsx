@@ -265,7 +265,13 @@ export function VoiceHero({
 					</button>
 				</form>
 			) : null}
-			<KidStatusBanners buildActive={buildActive} magic={magic} onShowGame={onShowGame} settings={settings} />
+			<KidStatusBanners
+				buildActive={buildActive}
+				magic={magic}
+				onShowGame={onShowGame}
+				settings={settings}
+				voiceActive={effectivePhase !== "off"}
+			/>
 			{friendlyVoiceError === undefined ? null : (
 				<div className={styles.error} role="alert">
 					⚠️ {friendlyVoiceError}

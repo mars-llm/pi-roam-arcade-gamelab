@@ -161,6 +161,52 @@ export async function verifyExternalAssetRefs(html: string, assetApiUrl: string)
 	}
 }
 
+type RawCatalogItem = {
+	readonly kind?: unknown;
+	readonly pack?: unknown;
+	readonly name?: unknown;
+	readonly url?: unknown;
+	readonly size?: unknown;
+	readonly hint?: unknown;
+	readonly duration?: unknown;
+};
+
+type RawCatalogPack = {
+	readonly pack?: unknown;
+	readonly kind?: unknown;
+	readonly count?: unknown;
+	readonly samples?: unknown;
+	readonly license?: unknown;
+};
+
+function normalizeCatalogUrl(rawUrl: string): string {
+	// Convert absolute sidecar asset URLs (`https://host/assets/packs/...`) into host-agnostic `/assets/packs/...`
+	// so games stay portable and never trigger private-hostname privacy blocks on offline export.
+	const m = /^https?:\/\/[^/]+(\/assets\/packs\/.+)$/i.exec(rawUrl);
+	return m ? m[1]! : rawUrl;
+}
+
+/** Projects an untrusted sidecar item strictly onto `AssetItem` (strips extra fields like `hint` that fail strict tool schemas). */
+export function sanitizeAssetItem(raw: RawCatalogItem, probedDims?: string): AssetItem | null {
+	if (typeof raw?.url !== "string" || !raw.url) return null;
+	const kind = typeof raw.kind === "string" ? raw.kind : "image";
+	const pack = typeof raw.pack === "string" ? raw.pack : "";
+	const name = typeof raw.name === "string" ? raw.name : "";
+	const url = normalizeCatalogUrl(raw.url);
+	const rawSize = typeof raw.size === "string" ? raw.size.trim() : "";
+	const rawHint = typeof raw.hint === "string" ? raw.hint.trim() : "";
+	const size = probedDims ?? (rawSize || rawHint || undefined);
+	const duration = typeof raw.duration === "number" && Number.isFinite(raw.duration) ? raw.duration : undefined;
+	return {
+		kind,
+		pack,
+		name,
+		url,
+		...(size ? { size } : {}),
+		...(duration !== undefined ? { duration } : {}),
+	};
+}
+
 /** Searches an optional external asset catalog sidecar and enriches PNG results with exact pixel dimensions. */
 export async function searchExternalAssets(
 	assetApiUrl: string,
@@ -173,7 +219,7 @@ export async function searchExternalAssets(
 		if (args.kind) params.set("kind", args.kind);
 		if (args.pack) params.set("pack", args.pack);
 		if (args.limit) params.set("limit", String(args.limit));
-		const data = await fetchBoundedJson<{ count?: number; items?: AssetItem[] }>(
+		const data = await fetchBoundedJson<{ count?: number; items?: RawCatalogItem[] }>(
 			`${api}/search?${params}`,
 			{ redirect: "error", signal: AbortSignal.timeout(5000), allowQuery: true },
 			MAX_CATALOG_JSON_BYTES,
@@ -181,18 +227,19 @@ export async function searchExternalAssets(
 		if (!data) return { count: 0, items: [] };
 		const rawItems = Array.isArray(data.items) ? data.items : [];
 		const extRoot = externalAssetRootFromApi(api);
-		const enriched = extRoot
-			? await Promise.all(
-					rawItems.map(async (item) => {
-						if (item.url.toLowerCase().endsWith(".png")) {
-							const dims = await probePngDimensions(extRoot, item.url);
-							if (dims) return { ...item, size: dims };
-						}
-						return item;
-					}),
-				)
-			: rawItems;
-		return { count: data.count ?? enriched.length, items: enriched };
+		const enriched = (
+			await Promise.all(
+				rawItems.map(async (item) => {
+					const rawUrl = typeof item?.url === "string" ? item.url : "";
+					const dims =
+						extRoot && rawUrl.toLowerCase().endsWith(".png")
+							? await probePngDimensions(extRoot, rawUrl)
+							: undefined;
+					return sanitizeAssetItem(item, dims);
+				}),
+			)
+		).filter((x): x is AssetItem => x !== null);
+		return { count: typeof data.count === "number" ? data.count : enriched.length, items: enriched };
 	} catch {
 		return { count: 0, items: [] };
 	}
@@ -209,12 +256,21 @@ export async function listExternalAssetPacks(
 		const params = new URLSearchParams();
 		if (args.kind) params.set("kind", args.kind);
 		if (args.query) params.set("q", args.query);
-		const data = await fetchBoundedJson<{ packs?: AssetPack[] }>(
+		const data = await fetchBoundedJson<{ packs?: RawCatalogPack[] }>(
 			`${api}/packs?${params}`,
 			{ redirect: "error", signal: AbortSignal.timeout(5000), allowQuery: true },
 			MAX_CATALOG_JSON_BYTES,
 		);
-		return { packs: Array.isArray(data?.packs) ? data.packs : [] };
+		const packs = (Array.isArray(data?.packs) ? data.packs : [])
+			.filter((p): p is RawCatalogPack & { pack: string } => typeof p?.pack === "string" && p.pack.length > 0)
+			.map((p) => ({
+				pack: p.pack,
+				kind: typeof p.kind === "string" ? p.kind : "image",
+				count: typeof p.count === "number" && Number.isFinite(p.count) ? Math.trunc(p.count) : 0,
+				samples: Array.isArray(p.samples) ? p.samples.filter((s): s is string => typeof s === "string") : [],
+				...(typeof p.license === "string" ? { license: p.license } : {}),
+			}));
+		return { packs };
 	} catch {
 		return { packs: [] };
 	}

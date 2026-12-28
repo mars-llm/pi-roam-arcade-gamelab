@@ -31,7 +31,7 @@ export function KidGamesShelf({
 	readonly onUnhideAll: () => void;
 }) {
 	const { t } = useLabMessages(settings.language);
-	const quickLimit = younger ? 3 : 4;
+	const quickLimit = younger ? 2 : 3;
 	const quickGames = visibleGames.slice(0, quickLimit);
 
 	return (

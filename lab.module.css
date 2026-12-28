@@ -1046,6 +1046,61 @@
 	gap: 10px;
 }
 
+.upgradeHeadRight {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	flex-shrink: 0;
+}
+
+.upgradePill {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	max-inline-size: min(92vw, 560px);
+	padding: 8px 14px;
+	border-radius: 999px;
+	border: 1.5px solid rgba(250, 204, 21, 0.52);
+	background: rgba(12, 22, 42, 0.88);
+	color: #fef08a;
+	font:
+		600 13px / 1.25 system-ui,
+		-apple-system,
+		sans-serif;
+	cursor: pointer;
+	box-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+	transition:
+		transform 0.14s ease,
+		border-color 0.14s ease;
+}
+
+.upgradePill:hover {
+	transform: translateY(-1px);
+	border-color: rgba(250, 204, 21, 0.85);
+}
+
+.upgradePillText {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.upgradePillCount {
+	flex-shrink: 0;
+	font-style: normal;
+	font-weight: 800;
+	font-size: 11px;
+	padding: 2px 7px;
+	border-radius: 999px;
+	background: rgba(250, 204, 21, 0.2);
+	color: #fde047;
+}
+
+.upgradePillChevron {
+	flex-shrink: 0;
+	opacity: 0.78;
+}
+
 .upgradeHeading {
 	font-size: 14px;
 	line-height: 1.3;

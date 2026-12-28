@@ -384,14 +384,10 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 				saveGame: async ({ game, title, emoji, html, tags }, ctx) => {
 					if (game !== undefined) await visible(game, ctx);
 					const { studioId, settings: studioSettings } = await activeStudioSettings(ctx);
-					const hasExternalCatalog = Boolean(
-						studioSettings.sidecars.assetApiUrl && studioSettings.sidecars.assetBaseUrl,
-					);
 					const rejected = validateGameHtmlOnServer(html, studioSettings.maxHtmlKb, {
 						strictSandboxGuard: studioSettings.strictSandboxGuard,
 						enforcePerformanceBudget: studioSettings.enforcePerformanceBudget,
 						requireVisualAssets: game === undefined,
-						requireRasterAssets: game === undefined && hasExternalCatalog,
 					});
 					if (rejected !== null) throw invalid("args", rejected);
 					await verifyExternalAssetRefs(html, studioSettings.sidecars.assetApiUrl);

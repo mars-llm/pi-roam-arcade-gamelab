@@ -10,6 +10,7 @@ import { OneThing } from "@earendil-works/pi-roam/v1/server";
 import { type KindServer, kindServer, within } from "@earendil-works/pi-roam/v1/testing";
 import { type RobotId, RobotKind, type StudioId, StudioKind } from "../contract.ts";
 import { arcadePlugin } from "../plugin.ts";
+import { sanitizeAssetItem } from "../server/external-assets.ts";
 import arcadeServer from "../server.ts";
 import { checkGameGuardrails, robotPromptSection, studioPromptSection } from "../worker.ts";
 
@@ -52,6 +53,24 @@ describe("worker.ts", () => {
 			checkGameGuardrails(forgedLarge, 220, { requireVisualAssets: true, requireRasterAssets: true }),
 			null,
 		);
+
+		// External asset sanitizer strips unknown sidecar fields (`hint`) and normalizes host-prefixed URLs
+		const cleanItem = sanitizeAssetItem({
+			kind: "image",
+			pack: "pixel/greek-myth-olympus",
+			name: "boss-zeus-hover",
+			url: "https://example.local/assets/packs/extra/greek-myth-olympus/boss-zeus-hover.png",
+			size: "134x160",
+			hint: "[single-sprite, 134x160]",
+		});
+		assert.deepEqual(cleanItem, {
+			kind: "image",
+			pack: "pixel/greek-myth-olympus",
+			name: "boss-zeus-hover",
+			url: "/assets/packs/extra/greek-myth-olympus/boss-zeus-hover.png",
+			size: "134x160",
+		});
+		assert.equal("hint" in (cleanItem as Record<string, unknown>), false);
 	});
 
 	it("renders age-adaptive robot and Studio prompt sections on live held things", async () => {
