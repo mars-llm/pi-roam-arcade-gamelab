@@ -55,8 +55,8 @@ describe("voice/speech-text.ts", () => {
 		assert.ok(speakable("Schau auf https://example.com nach", "de").includes("ein Link"));
 	});
 
-	it("flushes first clause early for low TTFA and emits remaining sentences", () => {
-		const chunker = new SpeechChunker("en");
+	it("flushes first clause early for low TTFA in fast mode and emits remaining sentences", () => {
+		const chunker = new SpeechChunker("en", "fast");
 		const first = chunker.feed("Awesome space adventure idea, let us add bouncy stars! Ready to play?");
 		assert.ok(first.length >= 2);
 		assert.ok(first[0]!.endsWith(","));

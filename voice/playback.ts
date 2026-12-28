@@ -3,11 +3,11 @@
 // Web Audio PCM playback scheduler with voice EQ/compressor chain, instant filler handoff,
 // adaptive underrun rebuffering, barge-in reference tap, and stalled-context watchdog.
 
-const INITIAL_PREBUFFER_SEC = 0.06;
+const INITIAL_PREBUFFER_SEC = 0.035;
 const SCHEDULE_LEAD_SEC = 0.02;
-const REBUFFER_BASE_SEC = 0.15;
-const REBUFFER_STEP_SEC = 0.1;
-const REBUFFER_MAX_SEC = 0.5;
+const REBUFFER_BASE_SEC = 0.08;
+const REBUFFER_STEP_SEC = 0.08;
+const REBUFFER_MAX_SEC = 0.4;
 const FILLER_BREATH_SEC = 0.025;
 const HUMAN_PREBUFFER_SEC = 0.15;
 const HUMAN_PREBUFFER_STEP_SEC = 0.1;
@@ -54,37 +54,26 @@ function decodePcm16Mono(ctx: AudioContext, bytes: Uint8Array, sampleRate: numbe
 }
 
 function createVoiceFilterChain(ctx: AudioContext, referenceBus: AudioNode | undefined): AudioNode[] {
+	// Transparent vocal playback chain: sub-bass rumble filter + gentle peak limiter (no nasal EQ or pumping).
 	const hp = ctx.createBiquadFilter();
 	hp.type = "highpass";
-	hp.frequency.value = 150;
+	hp.frequency.value = 65;
 
-	const lp = ctx.createBiquadFilter();
-	lp.type = "lowpass";
-	lp.frequency.value = 7200;
-
-	const presence = ctx.createBiquadFilter();
-	presence.type = "peaking";
-	presence.frequency.value = 2600;
-	presence.Q.value = 0.9;
-	presence.gain.value = 3.5;
-
-	const comp = ctx.createDynamicsCompressor();
-	comp.threshold.value = -24;
-	comp.knee.value = 18;
-	comp.ratio.value = 3;
-	comp.attack.value = 0.006;
-	comp.release.value = 0.12;
+	const limiter = ctx.createDynamicsCompressor();
+	limiter.threshold.value = -3;
+	limiter.knee.value = 6;
+	limiter.ratio.value = 4;
+	limiter.attack.value = 0.003;
+	limiter.release.value = 0.08;
 
 	const out = ctx.createGain();
-	out.gain.value = 0.98;
+	out.gain.value = 0.96;
 
-	hp.connect(lp);
-	lp.connect(presence);
-	presence.connect(comp);
-	comp.connect(out);
+	hp.connect(limiter);
+	limiter.connect(out);
 	out.connect(ctx.destination);
 	if (referenceBus) out.connect(referenceBus);
-	return [hp, lp, presence, comp, out];
+	return [hp, limiter, out];
 }
 
 export class SpeechPlayback {

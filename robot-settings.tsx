@@ -224,9 +224,9 @@ export function RobotSettings({
 									: undefined
 							}
 							options={[
-								{ value: "fast", label: t("voiceResponseFast") },
-								{ value: "balanced", label: t("voiceResponseBalanced") },
 								{ value: "sentence", label: t("voiceResponseSentence") },
+								{ value: "balanced", label: t("voiceResponseBalanced") },
+								{ value: "fast", label: t("voiceResponseFast") },
 							]}
 							value={voiceProfile.responseSpeed}
 						/>
@@ -275,8 +275,8 @@ export function RobotSettings({
 									: undefined
 							}
 							options={[
-								{ value: "on", label: t("instantReactionsOn") },
 								{ value: "off", label: t("instantReactionsOff") },
+								{ value: "on", label: t("instantReactionsOn") },
 							]}
 							value={voiceProfile.instantReactions ? "on" : "off"}
 						/>

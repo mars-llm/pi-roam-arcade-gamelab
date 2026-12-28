@@ -182,10 +182,10 @@ export const VoiceProfile = obj({
 export type VoiceProfile = Static<typeof VoiceProfile>;
 
 export const DEFAULT_VOICE_PROFILE: VoiceProfile = {
-	responseSpeed: "fast",
+	responseSpeed: "sentence",
 	sttEngine: "auto",
 	ttsQuality: "high",
-	instantReactions: true,
+	instantReactions: false,
 };
 
 export const LabSettings = obj({

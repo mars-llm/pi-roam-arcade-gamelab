@@ -403,7 +403,7 @@ function useVoice(
 	const voiceSpeed = settings.voice?.speed ?? 1;
 
 	useEffect(() => {
-		if (!speechReady) return;
+		if (!speechReady || !voiceProfile.instantReactions) return;
 		instantCache.warm({
 			workspace: lab,
 			robot,
@@ -411,7 +411,18 @@ function useVoice(
 			voice: voiceEngine || voiceName ? { engine: voiceEngine, voice: voiceName, speed: voiceSpeed } : null,
 			language: settings.language,
 		});
-	}, [instantCache, speechReady, lab, robot, settings.age, voiceEngine, voiceName, voiceSpeed, settings.language]);
+	}, [
+		instantCache,
+		speechReady,
+		voiceProfile.instantReactions,
+		lab,
+		robot,
+		settings.age,
+		voiceEngine,
+		voiceName,
+		voiceSpeed,
+		settings.language,
+	]);
 
 	const engine = useMemo(
 		() =>

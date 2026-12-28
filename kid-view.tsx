@@ -646,16 +646,10 @@ function KidScreen({
 			<KidGamesShelf
 				drawerOpen={drawerOpen}
 				hiddenCount={hiddenCount}
-				moreAfter={games.moreAfter}
-				onImproveError={showToast}
-				onImproveToggled={handleImproveToggled}
-				onLoadMore={() => void overlap((ctx) => play.more(ctx))}
 				onShowGame={show}
 				onToggleDrawer={() => (drawerOpen ? closeDrawer() : openDrawer())}
 				onUnhideAll={unhideAll}
-				robot={robot}
 				settings={settings}
-				studio={studio}
 				visibleGames={visibleGames}
 				younger={magic.younger}
 			/>

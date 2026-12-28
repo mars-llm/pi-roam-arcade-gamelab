@@ -155,19 +155,21 @@ export class InstantVoiceCache {
 	}
 }
 
-export function playVoiceChime(context: AudioContext, kind: "listen-start" | "surprise"): void {
+export function playVoiceChime(context: AudioContext, kind: "listen-start" | "surprise" | "ack"): void {
 	try {
 		const now = context.currentTime + 0.01;
-		const notes = kind === "listen-start" ? [523.25, 659.25] : [523.25, 659.25, 783.99];
-		const step = kind === "surprise" ? 0.065 : 0.055;
-		const dur = kind === "surprise" ? 0.14 : 0.11;
+		const notes =
+			kind === "surprise" ? [523.25, 659.25, 783.99] : kind === "ack" ? [587.33, 783.99] : [523.25, 659.25];
+		const step = kind === "surprise" ? 0.065 : kind === "ack" ? 0.045 : 0.055;
+		const dur = kind === "surprise" ? 0.14 : kind === "ack" ? 0.09 : 0.11;
+		const peak = kind === "ack" ? 0.045 : 0.075;
 		notes.forEach((freq, idx) => {
 			const osc = context.createOscillator();
 			const gain = context.createGain();
 			osc.type = "sine";
 			osc.frequency.setValueAtTime(freq, now + idx * step);
 			gain.gain.setValueAtTime(0.0001, now + idx * step);
-			gain.gain.exponentialRampToValueAtTime(0.075, now + idx * step + 0.014);
+			gain.gain.exponentialRampToValueAtTime(peak, now + idx * step + 0.014);
 			gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * step + dur);
 			osc.connect(gain);
 			gain.connect(context.destination);

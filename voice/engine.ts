@@ -84,6 +84,11 @@ const UNSET_TOKEN_CODE = 1013;
 const UNSET_TOKEN_RETRY_MS = 10_000;
 const PERMANENT_CLOSE_CODES = new Set([1008, 4401, 4403]);
 const MAX_REMEMBERED_ANSWERS = 200;
+const SPOKEN_DEDUP_WINDOW_MS = 20_000;
+
+function normalizeDedupText(text: string): string {
+	return stripMarkdownForDisplay(text).toLowerCase().replace(/\s+/g, " ").trim();
+}
 
 type MicTrackConstraints = MediaTrackConstraints & { latency?: ConstrainDouble };
 type BaselineSnapshot = { readonly maxEntryId: number; readonly liveKey: string | undefined };
@@ -201,6 +206,7 @@ export class VoiceEngine {
 	readonly #skipAnswers = new Set<string>();
 	readonly #displaySkipped = new Set<string>();
 	readonly #silencedAnswers = new Set<string>();
+	readonly #spokenTexts = new Map<string, number>();
 	readonly #chunkers = new Map<string, SpeechChunker>();
 	readonly #sentenceCounters = new Map<string, number>();
 	readonly #sentenceLabels = new Map<string, string>();
@@ -415,6 +421,7 @@ export class VoiceEngine {
 			.then(() => {
 				if (!this.#speechOutputEnabled) return;
 				playVoiceChime(ctx, "surprise");
+				if (this.#getSettings().instantReactions !== true) return;
 				const seq = this.#fillerSeq;
 				window.setTimeout(() => {
 					if (seq !== this.#fillerSeq || !this.#speechOutputEnabled) return;
@@ -433,7 +440,9 @@ export class VoiceEngine {
 		if (this.#isSpeaking()) this.#silenceCurrentAnswers("new typed message");
 		if (!this.#running) this.startSpeakerOnly();
 		this.unlockAudio();
-		void this.#playInstantClip(classifyKidIntent(text));
+		if (this.#getSettings().instantReactions === true) {
+			void this.#playInstantClip(classifyKidIntent(text));
+		}
 	}
 
 	playListenChime(): void {
@@ -682,6 +691,7 @@ export class VoiceEngine {
 		this.#wakeLock = undefined;
 		this.#skipAnswers.clear();
 		this.#displaySkipped.clear();
+		this.#spokenTexts.clear();
 		this.#chunkers.clear();
 		this.#silencedAnswers.clear();
 		this.#sentenceCounters.clear();
@@ -913,8 +923,18 @@ export class VoiceEngine {
 		if (msg.interrupts) this.#silenceCurrentAnswers("new utterance");
 		this.#transcripts.push(msg.text, msg.interrupts && !alreadyStopped);
 		if (this.#autoMuteAfterUtterance) this.setMuted(true);
-		if (msg.interrupts && this.#isProducer()) {
-			void this.#playInstantClip(classifyKidIntent(text));
+		if (msg.interrupts && this.#isProducer() && this.#speechOutputEnabled) {
+			if (this.#getSettings().instantReactions === true) {
+				void this.#playInstantClip(classifyKidIntent(text));
+			} else {
+				const ctx = this.#playback.context();
+				void ctx
+					.resume()
+					.catch(() => {})
+					.then(() => {
+						if (this.#speechOutputEnabled) playVoiceChime(ctx, "ack");
+					});
+			}
 		}
 	}
 
@@ -987,15 +1007,24 @@ export class VoiceEngine {
 				if (clean) this.lastReplyText = clean.length > 340 ? `…${clean.slice(-337)}` : clean;
 			}
 			if (this.#skipAnswers.has(ans.key)) continue;
+			const dedupKey = normalizeDedupText(ans.text);
+			if (ans.done && !this.#chunkers.has(ans.key) && this.#wasRecentlySpoken(dedupKey)) {
+				addBounded(this.#skipAnswers, ans.key);
+				continue;
+			}
 
 			let chunker = this.#chunkers.get(ans.key);
 			if (!chunker) {
 				const cfg = this.#getSettings();
-				chunker = new SpeechChunker(cfg.language, cfg.responseSpeed ?? "fast");
+				chunker = new SpeechChunker(cfg.language, cfg.responseSpeed ?? "sentence");
 				this.#chunkers.set(ans.key, chunker);
 			}
-			for (const sentence of chunker.push(ans.text, ans.done || ans.closed)) {
+			const emitted = chunker.push(ans.text, ans.done || ans.closed);
+			for (const sentence of emitted) {
 				this.#queueSentence(ans.key, sentence);
+			}
+			if (dedupKey && (emitted.length > 0 || ans.done || ans.closed)) {
+				this.#rememberSpokenText(dedupKey);
 			}
 			if (ans.done) {
 				this.#chunkers.delete(ans.key);
@@ -1131,7 +1160,7 @@ export class VoiceEngine {
 	}
 
 	async #playInstantClip(category: InstantCategory): Promise<void> {
-		if (!this.#instant || !this.#speechOutputEnabled || this.#getSettings().instantReactions === false) return;
+		if (!this.#instant || !this.#speechOutputEnabled || this.#getSettings().instantReactions !== true) return;
 		const seq = ++this.#fillerSeq;
 		const ctx = this.#playback.context();
 		if (ctx.state !== "running") await ctx.resume().catch(() => {});
@@ -1264,6 +1293,29 @@ export class VoiceEngine {
 		this.#cancelAllSpeech("audio blocked");
 		this.audioBlocked = true;
 		this.#showError("Audio is blocked: tap anywhere", true);
+	}
+
+	#wasRecentlySpoken(normalized: string): boolean {
+		if (!normalized) return false;
+		const ts = this.#spokenTexts.get(normalized);
+		if (ts === undefined) return false;
+		if (Date.now() - ts <= SPOKEN_DEDUP_WINDOW_MS) return true;
+		this.#spokenTexts.delete(normalized);
+		return false;
+	}
+
+	#rememberSpokenText(normalized: string): void {
+		if (!normalized) return;
+		const now = Date.now();
+		this.#spokenTexts.delete(normalized);
+		this.#spokenTexts.set(normalized, now);
+		for (const [key, ts] of this.#spokenTexts) {
+			if (now - ts > SPOKEN_DEDUP_WINDOW_MS || this.#spokenTexts.size > 32) {
+				this.#spokenTexts.delete(key);
+			} else {
+				break;
+			}
+		}
 	}
 
 	#isUtteranceSilenced(id: string): boolean {

@@ -149,7 +149,7 @@ export class SpeechChunker {
 	readonly #language: string;
 	readonly #responseSpeed: VoiceResponseSpeed;
 
-	constructor(language = "en", responseSpeed: VoiceResponseSpeed = "fast") {
+	constructor(language = "en", responseSpeed: VoiceResponseSpeed = "sentence") {
 		this.#language = language;
 		this.#responseSpeed = responseSpeed;
 	}

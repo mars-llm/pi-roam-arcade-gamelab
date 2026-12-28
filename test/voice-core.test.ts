@@ -5,8 +5,9 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/pi-roam/v1";
 import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
-import type { GameId } from "../contract.ts";
+import { DEFAULT_VOICE_PROFILE, type GameId } from "../contract.ts";
 import { LAB_SETTINGS, LAB_STUDIO, labRoute, MAIN } from "../lab-route.ts";
 import { responses } from "../voice/answers.ts";
 import { ttsStepsForQuality, VoiceEngine } from "../voice/engine.ts";
@@ -219,6 +220,18 @@ describe("voice/speech-text.ts responseSpeed & ttsStepsForQuality", () => {
 		assert.equal(ttsStepsForQuality("balanced"), 4);
 		assert.equal(ttsStepsForQuality("high"), 5);
 		assert.equal(ttsStepsForQuality(undefined), 5);
+
+		// Default profile prioritizes natural complete sentences, full TTS quality, and no double-talking fillers
+		assert.equal(DEFAULT_VOICE_PROFILE.responseSpeed, "sentence");
+		assert.equal(DEFAULT_VOICE_PROFILE.ttsQuality, "high");
+		assert.equal(DEFAULT_VOICE_PROFILE.instantReactions, false);
+
+		// Default SpeechChunker must NOT split mid-sentence at commas
+		const defaultChunker = new SpeechChunker("de");
+		assert.deepEqual(defaultChunker.feed("Alles klar, ich baue dir sofort ein Spiel"), []);
+		assert.deepEqual(defaultChunker.flush("Alles klar, ich baue dir sofort ein Spiel!"), [
+			"Alles klar, ich baue dir sofort ein Spiel!",
+		]);
 	});
 });
 
@@ -330,6 +343,82 @@ describe("voice/engine.ts room config race protection", () => {
 			});
 			assert.equal(guestWs.sent.length, 0);
 			guestEngine.stop();
+
+			// Case 3: Streaming answer that later commits with a different timestamp must NEVER be spoken twice!
+			let onView: ((v: ConversationView | null) => void) | undefined;
+			const fakeView = {
+				value: { entries: [], docs: {} } as unknown as ConversationView,
+				watch: async () => ({
+					value: { entries: [], docs: {} } as unknown as ConversationView,
+					start: (cb: (msg: { kind: "value"; value: ConversationView | null }) => Promise<void>) => {
+						onView = (v) => void cb({ kind: "value", value: v });
+					},
+				}),
+			};
+			const dedupEngine = new VoiceEngine(
+				{ address: async () => "/x/arcade.gamelab/voice/room/ws/r1" },
+				() => ({
+					view: fakeView as unknown as import("../voice/engine.ts").VoiceChat["view"],
+					chatMode: false,
+					agentName: "Byte",
+					run: (async (fn: (ctx: typeof BACKGROUND_CONTEXT) => Promise<unknown>) => ({
+						kind: "ok",
+						value: await fn(BACKGROUND_CONTEXT),
+					})) as unknown as import("../voice/engine.ts").VoiceChat["run"],
+					send: async () => {},
+					stop: async () => ({ restored: [] }),
+				}),
+				() => ({ engine: "supertonic", voice: "supertonic-F2", speed: 1, language: "de" }),
+				() => {},
+				() => true,
+			);
+			dedupEngine.startSpeakerOnly();
+			await new Promise((r) => setTimeout(r, 15));
+			const dedupWs = FakeWebSocket.instances.at(-1)!;
+			dedupWs.emit({
+				type: "welcome",
+				room: "p2-arcade-r1",
+				you: { id: "p1", name: "Kid", role: "owner", connections: 1, connectionId: "c3" },
+				members: [{ id: "p1", name: "Kid", role: "owner", connections: 1 }],
+				tts: { engine: "supertonic", voice: "supertonic-F1", speed: null, language: "en" },
+				current: null,
+				micSampleRate: 16000,
+			});
+			// Streaming reply arrives with timestamp 1001
+			onView?.({
+				entries: [],
+				docs: {
+					"pi.live": {
+						run: {},
+						generation: {
+							message: {
+								role: "assistant",
+								timestamp: 1001,
+								content: [{ type: "text", text: "Cool! Ich baue dir ein Spiel!" }],
+							},
+						},
+					},
+				},
+			} as unknown as ConversationView);
+			// Committed entry arrives with a drifted timestamp 1002 and identical text
+			onView?.({
+				entries: [
+					{
+						id: 1,
+						model: [
+							{
+								role: "assistant",
+								timestamp: 1002,
+								content: [{ type: "text", text: "Cool! Ich baue dir ein Spiel!" }],
+							},
+						],
+					},
+				],
+				docs: {},
+			} as unknown as ConversationView);
+			const speaks = dedupWs.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "speak");
+			assert.equal(speaks.length, 2, "Should speak the two short sentences exactly once (not four times)");
+			dedupEngine.stop();
 		} finally {
 			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
 			(globalThis as { location: unknown }).location = prevLoc;
