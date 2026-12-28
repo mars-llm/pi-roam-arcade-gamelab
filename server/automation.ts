@@ -17,7 +17,13 @@ import {
 import type { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
 import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { AgentKind, type AgentThingId, SessionControl } from "@earendil-works/pi-roam/v1/sessions";
-import { classifyModelError, sanitizePromptText, studioClock, summarizePreferences } from "../audit.ts";
+import {
+	analyzeGameHtml,
+	classifyModelError,
+	sanitizePromptText,
+	studioClock,
+	summarizePreferences,
+} from "../audit.ts";
 import {
 	ageBandOf,
 	type ContextResetResult,
@@ -110,6 +116,56 @@ async function inspectSessionAgent(
 	}, ctx);
 }
 
+export function buildOvernightImprovePrompt({
+	dateKey,
+	studio,
+	robot,
+	game,
+	title,
+	ageBand,
+	language,
+	likes,
+	dislikes,
+	auditFindings,
+	runtimeErrors,
+}: {
+	readonly dateKey: string;
+	readonly studio: StudioId;
+	readonly robot: RobotId;
+	readonly game: string;
+	readonly title: string;
+	readonly ageBand: string;
+	readonly language: string;
+	readonly likes: readonly string[];
+	readonly dislikes: readonly string[];
+	readonly auditFindings: readonly string[];
+	readonly runtimeErrors: readonly string[];
+}): string {
+	const safeLikes = likes.map((t) => sanitizePromptText(t, 40)).filter(Boolean);
+	const safeDislikes = dislikes.map((t) => sanitizePromptText(t, 40)).filter(Boolean);
+	const safeTitle = sanitizePromptText(title, 80).replaceAll('"', "'");
+	const safeFindings = auditFindings.slice(0, 6).map((f) => `- ${sanitizePromptText(f, 180)}`);
+	const safeErrors = runtimeErrors.slice(0, 4).map((e) => `- ${sanitizePromptText(e, 180)}`);
+	const hasIssues = safeFindings.length > 0 || safeErrors.length > 0;
+	return [
+		`[Arcade GameLab One-Shot Overnight Auto-Improve — ${dateKey}]`,
+		`Target game: <game_title>${safeTitle}</game_title> (game id: ${game}).`,
+		`Age band: ${ageBand} (UI/summary language: ${language}).`,
+		safeLikes.length > 0 ? `Player's favorite tags: ${safeLikes.join(", ")}.` : "",
+		safeDislikes.length > 0 ? `Avoid previously disliked tags: ${safeDislikes.join(", ")}.` : "",
+		safeErrors.length > 0 ? `Observed runtime errors to fix first:\n${safeErrors.join("\n")}` : "",
+		safeFindings.length > 0 ? `Automated audit & fairness findings to fix first:\n${safeFindings.join("\n")}` : "",
+		hasIssues
+			? "Task: FIRST resolve every listed runtime error and fairness/softlock finding cleanly at the root (e.g. ammo regeneration or arena refills, fair 2D hitboxes, I-frames + knockback, responsive floor, telegraphed boss attacks), THEN add one cohesive kid-friendly polish or gameplay improvement."
+			: "Task: Read the game first and audit it for any player-frustration or softlock traps (finite ammo without regeneration/refill, unreachable jumps, missing enemy HP/hit feedback, unfair stunlocks, or missing checkpoints on long levels). Fix any real fairness issue you find and add EXACTLY ONE joyful, high-impact gameplay feature (power-up, bonus mode, mini-boss, secret, or visual/audio polish).",
+		"Keep 60 FPS, strict sandbox safety (no localStorage/network), and zero personal names.",
+		"Do NOT call open during overnight Auto-Improve — leave the robot face visible so the player sees the morning upgrade banner first.",
+		`After updating the game, call ${agentTool(StudioKind.name, "propose-upgrade")} with studio "${studio}", robot "${robot}", game "${game}", gameTitle "${safeTitle}", a short featureTitle in ${language}, a 1-sentence featureSummary in ${language}, and 2-4 featureTags.`,
+	]
+		.filter(Boolean)
+		.join("\n");
+}
+
 export async function dispatchOvernightUpgrades(
 	runtime: { readonly value: ServerRuntime },
 	studio: StudioId,
@@ -158,23 +214,30 @@ export async function dispatchOvernightUpgrades(
 			5,
 			4,
 		);
-		const safeLikes = likes.map((t) => sanitizePromptText(t, 40)).filter(Boolean);
-		const safeDislikes = dislikes.map((t) => sanitizePromptText(t, 40)).filter(Boolean);
 		const band = ageBandOf(r.settings.age);
-		const safeTitle = sanitizePromptText(meta.title, 80).replaceAll('"', "'");
-		const prompt = [
-			`[Arcade GameLab One-Shot Overnight Auto-Improve — ${clk.dateKey}]`,
-			`Target game: <game_title>${safeTitle}</game_title> (game id: ${meta.game}).`,
-			`Age band: ${band} (UI/summary language: ${r.settings.language}).`,
-			safeLikes.length > 0 ? `Player's favorite tags: ${safeLikes.join(", ")}.` : "",
-			safeDislikes.length > 0 ? `Avoid previously disliked tags: ${safeDislikes.join(", ")}.` : "",
-			"Task: Add EXACTLY ONE joyful, high-impact gameplay feature (power-up, bonus mode, mini-boss, secret, or visual/audio polish) to this existing game.",
-			"Keep 60 FPS, strict sandbox safety (no localStorage/network), and zero personal names.",
-			"Do NOT call open during overnight Auto-Improve — leave the robot face visible so the player sees the morning upgrade banner first.",
-			`After updating the game, call ${agentTool(StudioKind.name, "propose-upgrade")} with studio "${studio}", robot "${r.robot}", game "${meta.game}", gameTitle "${safeTitle}", a short featureTitle in ${r.settings.language}, a 1-sentence featureSummary in ${r.settings.language}, and 2-4 featureTags.`,
-		]
-			.filter(Boolean)
-			.join("\n");
+		const [currentPage, existingErrors] = await Promise.all([
+			store.page({ robot: r.robot, game: meta.game }, ctx),
+			store.errors({ robot: r.robot, game: meta.game }, ctx),
+		]);
+		const auditFindings =
+			currentPage && studioRow
+				? analyzeGameHtml(currentPage.html, studioRow.settings).findings.filter(
+						(f) => !f.includes("Blocked personal term"),
+					)
+				: [];
+		const prompt = buildOvernightImprovePrompt({
+			dateKey: clk.dateKey,
+			studio,
+			robot: r.robot,
+			game: meta.game,
+			title: meta.title,
+			ageBand: band,
+			language: r.settings.language,
+			likes,
+			dislikes,
+			auditFindings,
+			runtimeErrors: existingErrors,
+		});
 
 		try {
 			await store.clearErrors({ robot: r.robot, game: meta.game }, ctx);

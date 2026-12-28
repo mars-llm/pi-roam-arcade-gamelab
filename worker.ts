@@ -103,7 +103,11 @@ const LANGUAGES: Readonly<Record<string, string>> = {
 export function checkGameGuardrails(
 	html: string,
 	maxHtmlKb = GAME_MAX / 1024,
-	options?: { readonly requireVisualAssets?: boolean; readonly requireRasterAssets?: boolean },
+	options?: {
+		readonly requireVisualAssets?: boolean;
+		readonly requireRasterAssets?: boolean;
+		readonly enforceGameplayFairness?: boolean;
+	},
 ): string | null {
 	return validateGameHtmlOnServer(html, maxHtmlKb, options);
 }
@@ -263,7 +267,10 @@ const makeGame = defineTool({
 	}),
 	structuredOutputSchema: obj({ game: GameId }),
 	execute: async ({ robot, title, emoji, html, tags }, _api, context) => {
-		const rejected = checkGameGuardrails(html, GAME_MAX / 1024, { requireVisualAssets: true });
+		const rejected = checkGameGuardrails(html, GAME_MAX / 1024, {
+			requireVisualAssets: true,
+			enforceGameplayFairness: true,
+		});
 		if (rejected !== null) throw new Error(rejected);
 		return answered(
 			await chord(

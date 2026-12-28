@@ -5,7 +5,7 @@
 // Runs on EVERY `saveGame`, `editGame` (atomically on full post-edit HTML), and `proposeUpgrade` before persisting.
 
 import vm from "node:vm";
-import { matchesSandboxTrap, PERF_TRAPS, SANDBOX_TRAPS } from "./audit.ts";
+import { detectGameplayFairnessFindings, matchesSandboxTrap, PERF_TRAPS, SANDBOX_TRAPS } from "./audit.ts";
 import {
 	detectHtmlScriptDefects,
 	extractInlineScripts,
@@ -73,6 +73,7 @@ export function validateGameHtmlOnServer(
 		readonly enforcePerformanceBudget?: boolean;
 		readonly requireVisualAssets?: boolean;
 		readonly requireRasterAssets?: boolean;
+		readonly enforceGameplayFairness?: boolean;
 	} = {},
 ): string | null {
 	const problems: string[] = [];
@@ -123,6 +124,13 @@ export function validateGameHtmlOnServer(
 				? "VISUAL CRAFT GATE: External asset catalog is active — new games must load real raster sprites & backgrounds from /assets/packs/... (via arcade__gamelab__robot__assets) and/or forged pixel-art strips from /x/arcade.gamelab/forge/... (via arcade__gamelab__studio__forge-sprite). Pure SVG-only or primitive ctx.arc()/fillRect() builds are rejected."
 				: "VISUAL CRAFT GATE: New games must load real sprites/backgrounds (via arcade__gamelab__robot__assets or arcade__gamelab__studio__forge-sprite) instead of primitive ctx.arc()/fillRect() shapes.",
 		);
+	}
+
+	// 6. Anti-softlock & kid-fairness gate on full newly generated games (prevents ammo softlocks, clipped floors, stunlocks at creation time).
+	if (options.enforceGameplayFairness === true && byteLen > 1500) {
+		for (const finding of detectGameplayFairnessFindings(html)) {
+			problems.push(`FAIRNESS GATE: ${finding}`);
+		}
 	}
 
 	return problems.length > 0 ? `GAME GUARDRAIL REJECTED — ${problems.slice(0, 5).join(" | ")}` : null;

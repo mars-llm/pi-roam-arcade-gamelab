@@ -21,7 +21,9 @@ import {
 	studioClock,
 	validateOutboundServiceUrl,
 } from "../audit.ts";
-import { defaultStudioSettings, type PreferenceRow, type RobotId } from "../contract.ts";
+import { defaultStudioSettings, type PreferenceRow, type RobotId, type StudioId } from "../contract.ts";
+import { buildOvernightImprovePrompt } from "../server/automation.ts";
+import { validateGameHtmlOnServer } from "../server-validator.ts";
 
 const CLEAN_GAME = `<!DOCTYPE html>
 <html lang="en">
@@ -386,5 +388,48 @@ describe("audit.ts", () => {
 		const good = analyzeGameHtml(fairHtml, defaultStudioSettings(), []);
 		assert.equal(good.grade, "A");
 		assert.deepEqual(good.findings, []);
+
+		// Server pre-flight creation gate rejects ammo softlocks / stunlocks on new full builds (>1.5KB)
+		const paddedBuggy = `${buggyHtml}\n<!-- ${"x".repeat(1600)} -->`;
+		const rejected = validateGameHtmlOnServer(paddedBuggy, 220, { enforceGameplayFairness: true });
+		assert.ok(rejected?.includes("FAIRNESS GATE") && rejected.includes("ammo softlock"));
+
+		const paddedFair = `${fairHtml}\n<!-- ${"x".repeat(1600)} -->`;
+		assert.equal(validateGameHtmlOnServer(paddedFair, 220, { enforceGameplayFairness: true }), null);
+	});
+
+	it("feeds automated audit findings and runtime errors directly into overnight Auto-Improve prompts", () => {
+		const fixFirst = buildOvernightImprovePrompt({
+			dateKey: "2026-12-28",
+			studio: "s1" as StudioId,
+			robot: "r1" as RobotId,
+			game: "g1",
+			title: "Forest Quest",
+			ageBand: "young",
+			language: "de",
+			likes: ["ninja"],
+			dislikes: [],
+			auditFindings: ['Potential ammo softlock: "shurikens" is consumed without regen'],
+			runtimeErrors: ["ReferenceError: boss is not defined"],
+		});
+		assert.ok(fixFirst.includes("Observed runtime errors to fix first:"));
+		assert.ok(fixFirst.includes("Automated audit & fairness findings to fix first:"));
+		assert.ok(fixFirst.includes("FIRST resolve every listed runtime error and fairness/softlock finding"));
+
+		const cleanPrompt = buildOvernightImprovePrompt({
+			dateKey: "2026-12-28",
+			studio: "s1" as StudioId,
+			robot: "r1" as RobotId,
+			game: "g1",
+			title: "Forest Quest",
+			ageBand: "tween",
+			language: "en",
+			likes: ["arena"],
+			dislikes: [],
+			auditFindings: [],
+			runtimeErrors: [],
+		});
+		assert.ok(cleanPrompt.includes("audit it for any player-frustration or softlock traps"));
+		assert.ok(!cleanPrompt.includes("Observed runtime errors to fix first:"));
 	});
 });

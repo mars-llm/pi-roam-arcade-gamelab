@@ -388,6 +388,7 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 						strictSandboxGuard: studioSettings.strictSandboxGuard,
 						enforcePerformanceBudget: studioSettings.enforcePerformanceBudget,
 						requireVisualAssets: game === undefined,
+						enforceGameplayFairness: game === undefined,
 					});
 					if (rejected !== null) throw invalid("args", rejected);
 					await verifyExternalAssetRefs(html, studioSettings.sidecars.assetApiUrl);
