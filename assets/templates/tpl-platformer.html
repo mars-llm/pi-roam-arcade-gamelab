@@ -42,6 +42,7 @@
 
   const chaserBrain = GameBrain.load("platformer-chaser");
   const buddyBrain = GameBrain.load("platformer-companion");
+  const bg = GameKit.createParallax("sunset");
   const imgs = GameKit.loadImages({
     hero: "/assets/packs/extra/svg-arcade/hero-knight.svg",
     enemy: "/assets/packs/extra/svg-arcade/enemy-slime.svg",
@@ -153,9 +154,8 @@
     else { ctx.fillStyle = fallbackColor; ctx.fillRect(x, y, w, h); }
   }
 
-  function render() {
-    ctx.fillStyle = "#0f172a";
-    ctx.fillRect(0, 0, state.w, state.h);
+  function render(nowSec) {
+    bg.draw(ctx, player.x * 0.6, state.w, state.h, nowSec);
     const sx = state.w / 1280, sy = state.h / 720;
     ctx.save();
     ctx.scale(sx, sy);
@@ -177,7 +177,7 @@
     started = true;
     document.getElementById("overlay").style.display = "none";
   });
-  GameKit.createLoop((dt) => { update(dt); render(); }).start();
+  GameKit.createLoop((dt, nowSec) => { update(dt); render(nowSec); }).start();
 })();
 </script>
 </body>

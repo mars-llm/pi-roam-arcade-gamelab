@@ -30,6 +30,8 @@
   const { ctx, state } = GameKit.setupCanvas(document.getElementById("game"));
   const input = GameKit.createInput();
   const pilotBrain = GameBrain.load("scroller-pilot");
+  const bg = GameKit.createParallax("night");
+  let scrollX = 0;
   const imgs = GameKit.loadImages({
     ship: "/assets/packs/extra/svg-arcade/ship-blue.svg",
     wing: "/assets/packs/extra/svg-arcade/ship-gold.svg",
@@ -99,9 +101,9 @@
     else { ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, w / 2, 0, Math.PI * 2); ctx.fill(); }
   }
 
-  function render() {
-    ctx.fillStyle = "#020617";
-    ctx.fillRect(0, 0, state.w, state.h);
+  function render(nowSec) {
+    if (started) scrollX += 2.2;
+    bg.draw(ctx, scrollX, state.w, state.h, nowSec);
     ctx.save();
     ctx.scale(state.w / 1280, state.h / 720);
     drawImg(imgs.star, star.x, star.y, 38, 38, "#facc15");
@@ -120,7 +122,7 @@
     autopilot = !autopilot;
     aiBtn.textContent = autopilot ? "🤖 KI-Autopilot: AN" : "🤖 KI-Autopilot: AUS";
   });
-  GameKit.createLoop((dt) => { update(dt); render(); }).start();
+  GameKit.createLoop((dt, nowSec) => { update(dt); render(nowSec); }).start();
 })();
 </script>
 </body>

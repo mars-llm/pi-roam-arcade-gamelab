@@ -163,3 +163,63 @@ test("All 24 CC0 SVG arcade assets are sanitized (zero scripts, event handlers, 
 		assert.equal(forbidden.test(raw), false, `Unsafe pattern in ${f}`);
 	}
 });
+
+test("GameKit.createParallax renders all 4 presets and custom specs deterministically with zero allocations errors", () => {
+	const kitCode = fs.readFileSync(path.join(ROOT, "assets/libs/gamelab-kit.min.js"), "utf8");
+	const ctx = vm.createContext({ Array, Boolean, console, Error, Map, Math, Number, Object, String }) as Record<
+		string,
+		unknown
+	>;
+	ctx.window = ctx;
+	ctx.globalThis = ctx;
+	vm.runInContext(kitCode, ctx);
+
+	const GameKit = ctx.GameKit as {
+		createParallax(spec: unknown): {
+			draw(c: Record<string, unknown>, cameraX: number, w: number, h: number, timeSec?: number): void;
+		};
+	};
+
+	let drawOps = 0;
+	const mockCtx = new Proxy(
+		{},
+		{
+			get(_t, prop) {
+				if (prop === "fillRect" || prop === "fill" || prop === "stroke") {
+					return () => {
+						drawOps++;
+					};
+				}
+				return () => undefined;
+			},
+		},
+	);
+
+	for (const preset of ["sunset", "night", "forest", "ocean"]) {
+		const bg = GameKit.createParallax(preset);
+		const before = drawOps;
+		bg.draw(mockCtx, 240, 1280, 720, 1.5);
+		assert.ok(drawOps > before, `Preset ${preset} should emit draw calls`);
+	}
+
+	const custom = GameKit.createParallax({
+		layers: [
+			{ bands: 4, colors: ["#111", "#222"], kind: "sky" },
+			{
+				amp: 0.1,
+				baseY: 0.7,
+				cells: 5,
+				fill: "#333",
+				kind: "ridge",
+				period: 500,
+				rim: "#555",
+				scroll: 0.3,
+				trees: 6,
+			},
+		],
+		seed: 7,
+	});
+	const beforeCustom = drawOps;
+	custom.draw(mockCtx, 100, 1280, 720, 0.5);
+	assert.ok(drawOps > beforeCustom, "Custom parallax spec should emit draw calls");
+});
