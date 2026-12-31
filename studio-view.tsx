@@ -19,7 +19,7 @@ import { SUPPORTED_LOCALES, type SupportedLocale } from "./messages.ts";
 import styles from "./studio.module.css";
 import { useLabMessages } from "./use-lab-messages.ts";
 
-export const STUDIO_VIEW_READ = ["settings", "dailyQuotas", "upgrades", "preferences", "audits"] as const;
+export const STUDIO_VIEW_READ = ["settings", "upgrades", "preferences", "audits"] as const;
 const PI_INFO_READ = ["info"] as const;
 
 type StudioHeld = ThingViewProps<typeof StudioKind, typeof STUDIO_VIEW_READ>["held"];
@@ -119,7 +119,6 @@ export function StudioContent({
 
 	const read = held.can.read;
 	useEffect(() => {
-		void held.data.dailyQuotas;
 		void held.data.upgrades;
 		void held.data.preferences;
 		void held.data.audits;
@@ -142,7 +141,7 @@ export function StudioContent({
 		return () => {
 			gone = true;
 		};
-	}, [read, held.data.dailyQuotas, held.data.upgrades, held.data.preferences, held.data.audits, snapRetrySeq]);
+	}, [read, held.data.upgrades, held.data.preferences, held.data.audits, snapRetrySeq]);
 
 	const configure = held.can.configure;
 	const manage = held.can.manage;

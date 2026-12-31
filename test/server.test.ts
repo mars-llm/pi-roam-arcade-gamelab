@@ -9,14 +9,30 @@
 // - Auto-merged child name privacy scanning on auditHtml & prepareExport
 
 import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT as context, until, Workspace, withTicks } from "@earendil-works/pi-roam/v1";
-import { OneThing } from "@earendil-works/pi-roam/v1/server";
+import {
+	BACKGROUND_CONTEXT as context,
+	type SessionId,
+	ThingsList,
+	until,
+	Workspace,
+	withTicks,
+} from "@earendil-works/pi-roam/v1";
+import { OneThing, type ServerRuntime } from "@earendil-works/pi-roam/v1/server";
+import { AgentConversation, AgentKind, SessionControl } from "@earendil-works/pi-roam/v1/sessions";
 import { type KindServer, kindServer, within } from "@earendil-works/pi-roam/v1/testing";
 import { type GameId, type RobotId, RobotKind, SpeechKind, type StudioId, StudioKind } from "../contract.ts";
 import { arcadePlugin } from "../plugin.ts";
-import { overnightWindowKey } from "../server/automation.ts";
+import {
+	createDailyResetTracker,
+	overnightWindowKey,
+	reconcileStaleOvernightRuns,
+	runResetLabContexts,
+	runScheduledDailyReset,
+} from "../server/automation.ts";
 import arcadeServer from "../server.ts";
 import { ArcadeStore } from "../store.ts";
 
@@ -975,5 +991,434 @@ requestAnimationFrame(() => render([]));
 				),
 			);
 		}, context);
+	});
+
+	it("scopes StudioKind live streams across child Lab workspaces at PI_WORKSPACE and inside a child Lab (SEC-03)", async () => {
+		const studio = await seededStudio();
+		const labA = await k.workspace("sec03-lab-a" as SessionId);
+		const labB = await k.workspace("sec03-lab-b" as SessionId);
+		const rA = await createRobot("Ada", "ByteA", 8, "cyber", labA);
+		const rB = await createRobot("Milo", "NovaB", 11, "celestial", labB);
+
+		// parentA has viewer on Studio at k.pi + editor ONLY on labA (ZERO access on labB / rB)
+		const parentA = await k.person("ParentA", labA);
+		await k.role(k.pi, studio, { kind: "person", person: parentA.person }, "viewer");
+		await k.role(labA, rA, { kind: "person", person: parentA.person }, "editor");
+
+		// parentBoth has viewer on Studio at k.pi + editor on BOTH labA and labB
+		const parentBoth = await k.person("ParentBoth", labA);
+		await k.role(k.pi, studio, { kind: "person", person: parentBoth.person }, "viewer");
+		await k.role(labA, rA, { kind: "person", person: parentBoth.person }, "editor");
+		await k.role(labB, labB, { kind: "person", person: parentBoth.person }, "editor");
+		await k.role(labB, rB, { kind: "person", person: parentBoth.person }, "editor");
+
+		// Populate ALL 7 StudioKind live streams (dailyQuotas, ideas, upgrades, surprises, preferences, audits, health) for BOTH child labs
+		await k.host.root(async (ctx) => {
+			const store = await ctx.get(ArcadeStore, {});
+			const refA = await ctx.get(RobotKind.contract, { workspace: labA, thing: rA });
+			const refB = await ctx.get(RobotKind.contract, { workspace: labB, thing: rB });
+			const gA = (
+				await withTicks(refA, "build")!.saveGame({ title: "Lab A Game", emoji: "🎮", html: VALID_GAME_HTML }, ctx)
+			).game;
+			const gB = (
+				await withTicks(refB, "build")!.saveGame({ title: "Lab B Game", emoji: "🚀", html: VALID_GAME_HTML }, ctx)
+			).game;
+			await store.addIdea(
+				{ studio, robot: rA, title: "Child Lab A Idea", emoji: "💡", tags: ["a"], notes: "" },
+				ctx,
+			);
+			await store.addIdea(
+				{ studio, robot: rB, title: "Child Lab B Idea", emoji: "🔒", tags: ["b"], notes: "" },
+				ctx,
+			);
+			await store.editGame(
+				{ robot: rA, game: gA, oldText: "function loop()", newText: "// upg-a\nfunction loop()" },
+				ctx,
+			);
+			await store.editGame(
+				{ robot: rB, game: gB, oldText: "function loop()", newText: "// upg-b\nfunction loop()" },
+				ctx,
+			);
+			await store.proposeUpgrade(
+				{
+					studio,
+					robot: rA,
+					game: gA,
+					gameTitle: "Lab A Game",
+					featureTitle: "Shield A",
+					featureSummary: "A upgrade",
+					featureTags: ["shield-a"],
+				},
+				ctx,
+			);
+			await store.proposeUpgrade(
+				{
+					studio,
+					robot: rB,
+					game: gB,
+					gameTitle: "Lab B Game",
+					featureTitle: "Shield B",
+					featureSummary: "B upgrade",
+					featureTags: ["shield-b"],
+				},
+				ctx,
+			);
+			await store.triggerSurprise({ studio, robot: rA, twist: "twist-a" }, ctx);
+			await store.triggerSurprise({ studio, robot: rB, twist: "twist-b" }, ctx);
+			await store.recordPreference({ studio, robot: rA, tag: "pref-a", delta: 2 }, ctx);
+			await store.recordPreference({ studio, robot: rB, tag: "pref-b", delta: 2 }, ctx);
+			await store.recordAudit(
+				{ studio, robot: rA, gameTitle: "Lab A Game", html: VALID_GAME_HTML, extraBlocklist: [] },
+				ctx,
+			);
+			await store.recordAudit(
+				{ studio, robot: rB, gameTitle: "Lab B Game", html: VALID_GAME_HTML, extraBlocklist: [] },
+				ctx,
+			);
+			await store.reportProviderError({ studio, robot: rB, detail: "HTTP 503 on B" }, ctx);
+		}, context);
+
+		// 1. At PI_WORKSPACE (k.pi), parentA MUST see all of rA's child-lab rows and NEVER see rB's rows or rB's health alert!
+		await k.holding(parentA, k.pi, studio, async (ref, ctx) => {
+			for (const [name, member] of [
+				["dailyQuotas", ref.dailyQuotas!],
+				["ideas", ref.ideas!],
+				["upgrades", ref.upgrades!],
+				["surprises", ref.surprises!],
+				["preferences", ref.preferences!],
+				["audits", ref.audits!],
+			] as const) {
+				const w = await member.watch(ctx);
+				try {
+					assert.ok(
+						w.value.rows.some((row) => row.robot === rA),
+						`StudioKind.${name} at PI_WORKSPACE must include visible child-lab rA`,
+					);
+					assert.ok(
+						w.value.rows.every((row) => row.robot !== rB),
+						`StudioKind.${name} at PI_WORKSPACE must exclude unauthorized child-lab rB`,
+					);
+				} finally {
+					await w.stop();
+				}
+			}
+			const hW = await ref.health!.watch(ctx);
+			try {
+				assert.equal(hW.value.robot, null, "Health alert for unauthorized child-lab rB must be masked");
+			} finally {
+				await hW.stop();
+			}
+		});
+
+		// When health alert switches to visible child-lab rA, parentA at PI_WORKSPACE sees it live!
+		await k.host.root(async (ctx) => {
+			const store = await ctx.get(ArcadeStore, {});
+			await store.reportProviderError({ studio, robot: rA, detail: "HTTP 503 on A" }, ctx);
+		}, context);
+
+		await k.holding(parentA, k.pi, studio, async (ref, ctx) => {
+			const hW = await ref.health!.watch(ctx);
+			try {
+				assert.equal(hW.value.robot, rA, "Health alert for visible child-lab rA must appear at PI_WORKSPACE");
+			} finally {
+				await hW.stop();
+			}
+		});
+
+		// 2. Inside child lab `labA`, even parentBoth (who has access to BOTH labA & labB) sees strictly labA's rows!
+		await k.holding(parentBoth, labA, studio, async (ref, ctx) => {
+			const w = await ref.ideas!.watch(ctx);
+			try {
+				assert.ok(w.value.rows.some((row) => row.robot === rA));
+				assert.ok(
+					w.value.rows.every((row) => row.robot === rA),
+					"StudioKind viewed inside child labA must scope cleanly to labA",
+				);
+			} finally {
+				await w.stop();
+			}
+		});
+	});
+
+	it("quantizes canonical FORGE_PATH and /assets/packs/ URLs (SEC-05) and blocks participants from setAutoImprove on hidden games (SEC-09)", async () => {
+		const studio = await seededStudio();
+		const r1 = await createRobot("Ada", "Byte", 8, "cyber");
+		const adminUser = await k.person("Admin");
+		const partUser = await k.person("Kid");
+		await k.role(k.pi, studio, { kind: "person", person: adminUser.person }, "admin");
+		await k.role(k.pi, r1, { kind: "person", person: adminUser.person }, "admin");
+		await k.role(k.pi, studio, { kind: "person", person: partUser.person }, "participant");
+		await k.role(k.pi, r1, { kind: "person", person: partUser.person }, "participant");
+
+		// Generate a real forged PNG first to test both canonical FORGE_PATH and local HTTP /assets/packs/ quantization
+		let forgedUrl = "";
+		let forgedBytes = Buffer.alloc(0);
+		await k.holding(adminUser, k.pi, studio, async (ref, ctx) => {
+			const forged = await ref.forgeSprite!({ kind: "autotile", size: 16, material: "moss", seed: 11 }, ctx);
+			forgedUrl = forged.url;
+			await k.host.root(async (rootCtx) => {
+				const store = await rootCtx.get(ArcadeStore, {});
+				const b64 = await store.getForgedPng({ hash: forged.hash }, rootCtx);
+				assert.ok(b64 !== null);
+				forgedBytes = Buffer.from(b64, "base64");
+			}, context);
+		});
+
+		const assetSrv = http.createServer((req, res) => {
+			if (req.url === "/packs/hero/knight.png") {
+				res.writeHead(200, { "Content-Type": "image/png" });
+				res.end(forgedBytes);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => assetSrv.listen(0, "127.0.0.1", resolve));
+		const { port } = assetSrv.address() as AddressInfo;
+
+		try {
+			await k.holding(adminUser, k.pi, studio, async (ref, ctx) => {
+				await ref.updateSettings!(
+					{ sidecars: { assetApiUrl: `http://127.0.0.1:${port}/api`, assetBaseUrl: "/assets" } },
+					ctx,
+				);
+				// SEC-05a: Canonical `/x/arcade.gamelab/forge/pf-<hash>.png` URL quantizes seamlessly
+				const qForge = await ref.forgeSprite!({ kind: "quantize", sourcePath: forgedUrl, size: 16 }, ctx);
+				assert.ok(qForge.hash.length === 16);
+				// SEC-05b: Canonical `/assets/packs/...` URL strips `/assets/` prefix and quantizes seamlessly
+				const qExt = await ref.forgeSprite!(
+					{ kind: "quantize", sourcePath: "/assets/packs/hero/knight.png", size: 16 },
+					ctx,
+				);
+				assert.ok(qExt.hash.length === 16);
+			});
+		} finally {
+			await new Promise<void>((resolve) => assetSrv.close(() => resolve()));
+		}
+
+		// SEC-09: Participant cannot toggle setAutoImprove on a parent-hidden game, while Admin/Editor can
+		const gameId = await k.host.root(async (ctx) => {
+			const ref = await ctx.get(RobotKind.contract, { workspace: k.pi, thing: r1 });
+			const g = (
+				await withTicks(ref, "build")!.saveGame({ title: "Hidden Gem", emoji: "💎", html: VALID_GAME_HTML }, ctx)
+			).game;
+			await withTicks(ref, "configure")!.hideGame({ game: g, hidden: true }, ctx);
+			return g;
+		}, context);
+
+		await k.holding(partUser, k.pi, studio, async (ref, ctx) => {
+			await assert.rejects(
+				ref.setAutoImprove!({ robot: r1, game: gameId, enabled: true }, ctx),
+				/no game/i,
+				"Participant must not toggle autoImprove on a parent-hidden game",
+			);
+		});
+		await k.holding(adminUser, k.pi, studio, async (ref, ctx) => {
+			const row = await ref.setAutoImprove!({ robot: r1, game: gameId, enabled: true }, ctx);
+			assert.equal(row.autoImprove, true);
+		});
+	});
+
+	it("handles empty-lab skip, busy compaction retry, <= 3 failure cap, and 402 abort in daily context reset (SEC-07)", async () => {
+		const studio = await seededStudio();
+		const rEmpty = await createRobot("EmptyKid", "BotEmpty", 8, "cyber");
+		const rBusy = await createRobot("BusyKid", "BotBusy", 9, "forest");
+		const r503 = await createRobot("OutageKid", "Bot503", 10, "celestial");
+		const r402 = await createRobot("CreditsKid", "Bot402", 11, "cyber");
+
+		await k.host.root(async (ctx) => {
+			const store = await ctx.get(ArcadeStore, {});
+			await store.setSession({ robot: rEmpty, session: "sess-empty" }, ctx);
+			await store.setSession({ robot: rBusy, session: "sess-busy" }, ctx);
+			await store.setSession({ robot: r503, session: "sess-503" }, ctx);
+			await store.setSession({ robot: r402, session: "sess-402" }, ctx);
+
+			let sendCalls = 0;
+			let busyAttempt = 0;
+			let outageCalls = 0;
+			let creditsCalls = 0;
+
+			const watchOf = <T>(value: T) => ({
+				watch: async () => ({ value, stop: async () => {} }),
+			});
+
+			const mockRuntime = {
+				value: {
+					host: {
+						root: async <T>(fn: (root: never) => Promise<T>) =>
+							fn({
+								get: async (contract: unknown, params: Record<string, unknown>) => {
+									if (contract === ThingsList) {
+										return { list: watchOf({ rows: [{ thing: `agent-${String(params.workspace)}` }] }) };
+									}
+									if (contract === AgentKind.contract) {
+										const ws = String(params.workspace);
+										if (ws === "sess-empty") {
+											return { main: watchOf(null), conversations: watchOf({ rows: [] }) };
+										}
+										return {
+											main: watchOf("main"),
+											conversations: watchOf({
+												rows: [{ conversation: "main", lastActivityAt: 1, run: { kind: "idle" } }],
+											}),
+										};
+									}
+									if (contract === AgentConversation) {
+										const sess = String(params.session);
+										return {
+											compact: async () => {
+												if (sess === "sess-busy") {
+													busyAttempt++;
+													if (busyAttempt === 1) throw new Error("compaction already running");
+													return null;
+												}
+												if (sess === "sess-503") {
+													outageCalls++;
+													throw new Error("HTTP 503 service overloaded");
+												}
+												if (sess === "sess-402") {
+													creditsCalls++;
+													throw new Error("HTTP 402 payment required");
+												}
+												return null;
+											},
+										};
+									}
+									if (contract === SessionControl) {
+										return {
+											send: async () => {
+												sendCalls++;
+												return null;
+											},
+										};
+									}
+									throw new Error(`Unexpected contract in mock runtime: ${String(contract)}`);
+								},
+							} as never),
+					},
+				} as unknown as ServerRuntime,
+			};
+
+			// Direct check on runResetLabContexts: empty lab skipped without ctrl.send; busy compaction returns skipped (busy)
+			const tracker = createDailyResetTracker();
+			const win = "2026-06-15@05:00";
+
+			const tick1 = await runScheduledDailyReset(tracker, mockRuntime, studio, win, ctx);
+			assert.ok(tick1 !== null);
+			assert.equal(sendCalls, 0, "Empty lab with mainConversation === null must NEVER call ctrl.send");
+			assert.ok(tick1.skipped.some((s) => s.includes("EmptyKid (no conversation yet)")));
+			assert.ok(tick1.doneRobotIds.includes(rEmpty), "Empty lab must be marked done for the window");
+			assert.ok(tick1.skipped.some((s) => s.includes("BusyKid (busy)")));
+			assert.ok(!tick1.doneRobotIds.includes(rBusy), "Busy compaction must NOT mark window done");
+			assert.equal(outageCalls, 1);
+			assert.equal(creditsCalls, 1);
+
+			// Health alert was reported on failure (402 credits_depleted)
+			const health1 = (await store.health.one.page({ studio }, 1, ctx)).items[0]!.health;
+			assert.equal(health1.code, "credits_depleted");
+
+			// Tick 2: rEmpty skipped (done), r402 aborted immediately after 402 (still 1 call!), rBusy now succeeds, r503 retries (2)
+			const tick2 = await runScheduledDailyReset(tracker, mockRuntime, studio, win, ctx);
+			assert.ok(tick2 !== null);
+			assert.equal(sendCalls, 0);
+			assert.equal(creditsCalls, 1, "HTTP 402 credits_depleted must abort immediately with zero retries");
+			assert.equal(busyAttempt, 2, "Busy compaction must retry when idle");
+			assert.ok(tick2.reset.includes("BusyKid"));
+			assert.ok(tick2.doneRobotIds.includes(rBusy));
+			assert.equal(outageCalls, 2);
+
+			// Tick 3: r503 hits its 3rd and final attempt in this window
+			const tick3 = await runScheduledDailyReset(tracker, mockRuntime, studio, win, ctx);
+			assert.ok(tick3 !== null);
+			assert.equal(outageCalls, 3);
+
+			// Tick 4: ALL robots done/capped -> returns null and makes ZERO further calls!
+			const tick4 = await runScheduledDailyReset(tracker, mockRuntime, studio, win, ctx);
+			assert.equal(tick4, null, "Per-window failure cap (<= 3) must halt further retries");
+			assert.equal(outageCalls, 3);
+			assert.equal(creditsCalls, 1);
+			assert.equal(sendCalls, 0);
+
+			// Direct runResetLabContexts sanity check on filterRobot
+			const directEmpty = await runResetLabContexts(mockRuntime, studio, rEmpty, ctx);
+			assert.deepEqual(directEmpty.doneRobotIds, [rEmpty]);
+			assert.equal(sendCalls, 0);
+		}, context);
+	});
+
+	it("preserves kept overnight snapshots during 45-min grace window and restores beforeHtml on expiry (SEC-08)", async () => {
+		const studio = await seededStudio();
+		const r1 = await createRobot("Ada", "Byte", 8, "cyber");
+		const origDateNow = Date.now;
+		try {
+			await k.host.root(async (ctx) => {
+				const store = await ctx.get(ArcadeStore, {});
+				const ref = await ctx.get(RobotKind.contract, { workspace: k.pi, thing: r1 });
+				const g1 = (
+					await withTicks(ref, "build")!.saveGame({ title: "Grace Test", emoji: "⏳", html: VALID_GAME_HTML }, ctx)
+				).game;
+
+				const baseNow = origDateNow();
+				Date.now = () => baseNow;
+
+				await store.setAutoImprove({ robot: r1, game: g1, enabled: true, tags: ["arcade"] }, ctx);
+				const claim = await store.claimOvernightRun(
+					{ studio, robot: r1, game: g1, windowKey: "2026-06-20@03" },
+					ctx,
+				);
+				assert.equal(claim.claimed, true);
+
+				// Overnight agent applies a partial edit, then watchdog times out while busy (`keepSnapshot: true`)
+				await store.editGame(
+					{ robot: r1, game: g1, oldText: "function loop()", newText: "// partial-overnight\nfunction loop()" },
+					ctx,
+				);
+				const timedOut = await store.recordOvernightRun(
+					{
+						robot: r1,
+						game: g1,
+						dateKey: "2026-06-20@03",
+						outcome: "failed_error",
+						note: "Overnight run timed out while still busy",
+						disarm: true,
+						onlyIfDispatched: true,
+						keepSnapshot: true,
+					},
+					ctx,
+				);
+				assert.equal(timedOut, true);
+
+				// At t + 20 min (< 45 min grace): staleOvernightRuns MUST NOT delete the kept snapshot or surface it early!
+				Date.now = () => baseNow + 20 * 60_000;
+				const earlyStale = await store.staleOvernightRuns({ maxAgeMs: 15 * 60_000 }, ctx);
+				assert.deepEqual(earlyStale, [], "Kept overnight snapshot must survive during the 45-min grace window");
+				assert.ok((await store.page({ robot: r1, game: g1 }, ctx))!.html.includes("// partial-overnight"));
+
+				// At t + 50 min (> 45 min grace): staleOvernightRuns surfaces the expired snapshot without blind deletion,
+				// and reconcileStaleOvernightRuns atomically restores `beforeHtml` and deletes the snapshot!
+				Date.now = () => baseNow + 50 * 60_000;
+				const expiredStale = await store.staleOvernightRuns({ maxAgeMs: 15 * 60_000 }, ctx);
+				assert.equal(expiredStale.length, 1);
+				assert.equal(expiredStale[0]!.game, g1);
+
+				const mockRuntime = { value: { host: k.host } as unknown as ServerRuntime };
+				const reconciled = await reconcileStaleOvernightRuns(mockRuntime, studio, ctx);
+				assert.equal(reconciled, 1);
+
+				const restoredPage = (await store.page({ robot: r1, game: g1 }, ctx))!;
+				assert.equal(
+					restoredPage.html,
+					VALID_GAME_HTML,
+					"Expired kept overnight snapshot must atomically restore beforeHtml",
+				);
+				assert.deepEqual(
+					await store.staleOvernightRuns({ maxAgeMs: 15 * 60_000 }, ctx),
+					[],
+					"Snapshot must be deleted after atomic restore",
+				);
+			}, context);
+		} finally {
+			Date.now = origDateNow;
+		}
 	});
 });

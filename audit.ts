@@ -395,12 +395,44 @@ export const OFFLINE_CSP_META =
 
 const HTML_RAW_SKIP_TAGS = ["script", "style", "textarea", "title", "xmp"] as const;
 
-function isHtmlAsciiSpace(code: number): boolean {
+const JS_SCRIPT_MIME_TYPES = new Set([
+	"",
+	"text/javascript",
+	"application/javascript",
+	"module",
+	"text/ecmascript",
+	"application/ecmascript",
+	"text/x-javascript",
+	"application/x-javascript",
+	"text/x-ecmascript",
+	"application/x-ecmascript",
+	"text/jscript",
+	"text/livescript",
+	"text/javascript1.0",
+	"text/javascript1.1",
+	"text/javascript1.2",
+	"text/javascript1.3",
+	"text/javascript1.4",
+	"text/javascript1.5",
+]);
+
+export function isHtmlAsciiSpace(code: number): boolean {
 	return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d;
 }
 
-function isTagNameBoundary(code: number): boolean {
+export function isTagNameBoundary(code: number): boolean {
 	return Number.isNaN(code) || isHtmlAsciiSpace(code) || code === 47 || code === 62;
+}
+
+/** Normalizes a `<script type="...">` attribute value (decoding HTML entities and stripping MIME parameters). */
+export function parseScriptType(rawAttrValue: string | null): string {
+	if (rawAttrValue === null) return "";
+	return decodeBasicHtmlEntities(rawAttrValue).split(";", 1)[0]!.trim().toLowerCase();
+}
+
+/** Returns whether a normalized `<script type>` MIME essence is executed as JavaScript by browsers. */
+export function isExecutableScriptType(normalizedType: string): boolean {
+	return JS_SCRIPT_MIME_TYPES.has(normalizedType);
 }
 
 /** Skips an HTML comment starting at `start` (`<!--`), handling HTML5 `<!-->`, `<!--->`, `-->`, and `--!>`. Returns exclusive end or -1. */
@@ -442,8 +474,10 @@ export function findTagEnd(html: string, start: number): number {
 			if (c === 62) return i;
 			if (c === 61) {
 				state = 4;
-			} else if (isHtmlAsciiSpace(c) || c === 47) {
+			} else if (isHtmlAsciiSpace(c)) {
 				state = 3;
+			} else if (c === 47) {
+				state = 1;
 			}
 			i++;
 		} else if (state === 3) {
@@ -485,10 +519,85 @@ export function findTagEnd(html: string, start: number): number {
 	return -1;
 }
 
-/** Finds the end (exclusive) of a raw/RCDATA HTML element starting at `lt` (`<tag ...>...</tag>`). Returns -1 if not matched. */
-function skipRawElementAt(html: string, lower: string, lt: number): number {
+/**
+ * Quote-aware linear O(N) HTML opening-tag attribute iterator (HTML5 tokenization rules):
+ * handles double-quoted, single-quoted, unquoted (including embedded quotes/slashes/equals), and boolean attributes.
+ * Return `true` from `cb` to stop early.
+ */
+export function forEachTagAttr(openTag: string, cb: (name: string, value: string) => boolean | undefined): void {
+	const n = openTag.length;
+	let i = n > 0 && openTag.charCodeAt(0) === 60 ? 1 : 0;
+	// Skip tag name
+	while (
+		i < n &&
+		!isHtmlAsciiSpace(openTag.charCodeAt(i)) &&
+		openTag.charCodeAt(i) !== 47 &&
+		openTag.charCodeAt(i) !== 62
+	) {
+		i++;
+	}
+	while (i < n) {
+		while (i < n && (isHtmlAsciiSpace(openTag.charCodeAt(i)) || openTag.charCodeAt(i) === 47)) i++;
+		if (i >= n || openTag.charCodeAt(i) === 62) break;
+		const nameStart = i;
+		// Per HTML5 before-attribute-name state, a leading `=` starts the attribute name rather than a value.
+		if (openTag.charCodeAt(i) === 61) i++;
+		while (
+			i < n &&
+			!isHtmlAsciiSpace(openTag.charCodeAt(i)) &&
+			openTag.charCodeAt(i) !== 61 &&
+			openTag.charCodeAt(i) !== 47 &&
+			openTag.charCodeAt(i) !== 62
+		) {
+			i++;
+		}
+		const attrName = openTag.slice(nameStart, i).toLowerCase();
+		while (i < n && isHtmlAsciiSpace(openTag.charCodeAt(i))) i++;
+		let value = "";
+		if (i < n && openTag.charCodeAt(i) === 61) {
+			i++;
+			while (i < n && isHtmlAsciiSpace(openTag.charCodeAt(i))) i++;
+			if (i < n) {
+				const q = openTag.charCodeAt(i);
+				if (q === 34 || q === 39) {
+					const endQ = openTag.indexOf(q === 34 ? '"' : "'", i + 1);
+					if (endQ < 0) {
+						value = openTag.slice(i + 1);
+						if (cb(attrName, value) === true) return;
+						break;
+					}
+					value = openTag.slice(i + 1, endQ);
+					i = endQ + 1;
+				} else if (q !== 62) {
+					const valStart = i;
+					while (i < n && !isHtmlAsciiSpace(openTag.charCodeAt(i)) && openTag.charCodeAt(i) !== 62) i++;
+					value = openTag.slice(valStart, i);
+				}
+			}
+		}
+		if (cb(attrName, value) === true) return;
+	}
+}
+
+/** Quote-aware O(N) attribute reader on a single opening HTML tag (returns first match per HTML5; ignores `data-src` for `src`). */
+export function readTagAttr(openTag: string, targetName: string): string | null {
+	const target = targetName.toLowerCase();
+	let found: string | null = null;
+	forEachTagAttr(openTag, (name, value) => {
+		if (name === target) {
+			found = value;
+			return true;
+		}
+		return false;
+	});
+	return found;
+}
+
+/** Finds the end (exclusive) of a raw/RCDATA HTML element (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`) starting at `lt`. Returns -1 if not matched. */
+export function skipRawHtmlElement(html: string, lower: string, lt: number, exceptTag?: string): number {
 	const n = html.length;
 	for (const tag of HTML_RAW_SKIP_TAGS) {
+		if (tag === exceptTag) continue;
 		if (!lower.startsWith(`<${tag}`, lt)) continue;
 		const after = lower.charCodeAt(lt + 1 + tag.length);
 		if (!isTagNameBoundary(after)) continue;
@@ -589,7 +698,7 @@ function stripHtmlRawSpans(html: string): string {
 			last = commentEnd;
 			continue;
 		}
-		const rawEnd = skipRawElementAt(html, lower, lt);
+		const rawEnd = skipRawHtmlElement(html, lower, lt);
 		if (rawEnd >= 0) {
 			parts.push(html.slice(last, lt), " ");
 			pos = rawEnd;
@@ -835,7 +944,7 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 }
 
 /** Extracts executable JS (inline `<script>` blocks + HTML `on*` handler attributes) in O(N) time and strips comments/strings. */
-function extractJsForAudit(html: string, stripStrings: boolean): string {
+export function extractJsForAudit(html: string, stripStrings: boolean): string {
 	const n = html.length;
 	const lower = html.toLowerCase();
 	const chunks: string[] = [];
@@ -870,19 +979,10 @@ function extractJsForAudit(html: string, stripStrings: boolean): string {
 				}
 				search = idx + 8;
 			}
-			const hasExternalSrc = /(?:^|[\s/])src\s*=/i.test(openTag);
-			const typeMatch = /(?:^|[\s/])type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/i.exec(openTag);
-			const rawType = (typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? "")
-				.split(";", 1)[0]!
-				.trim()
-				.toLowerCase();
-			const isJsType =
-				rawType === "" ||
-				rawType === "text/javascript" ||
-				rawType === "application/javascript" ||
-				rawType === "module" ||
-				rawType === "text/ecmascript" ||
-				rawType === "application/ecmascript";
+			const srcAttr = readTagAttr(openTag, "src");
+			const hasExternalSrc = srcAttr !== null && srcAttr.trim() !== "";
+			const rawType = parseScriptType(readTagAttr(openTag, "type"));
+			const isJsType = isExecutableScriptType(rawType);
 			if (!hasExternalSrc && isJsType) {
 				const body = closeIdx >= 0 ? html.slice(openEnd + 1, closeIdx) : html.slice(openEnd + 1);
 				chunks.push(stripJsComments(body, stripStrings));
@@ -891,7 +991,7 @@ function extractJsForAudit(html: string, stripStrings: boolean): string {
 			pos = closeGt + 1;
 			continue;
 		}
-		const rawEnd = skipRawElementAt(html, lower, lt);
+		const rawEnd = skipRawHtmlElement(html, lower, lt, "script");
 		if (rawEnd >= 0) {
 			sawHtmlTag = true;
 			pos = rawEnd;
@@ -907,15 +1007,15 @@ function extractJsForAudit(html: string, stripStrings: boolean): string {
 			sawHtmlTag = true;
 			const tagEnd = findTagEnd(html, lt);
 			if (tagEnd < 0) break;
-			// Inspect inline `on*` event handler attributes on non-script HTML elements
+			// Inspect inline `on*` event handler attributes (quoted AND unquoted) on non-script HTML elements
 			if (nextCode !== 47 && nextCode !== 33) {
 				const tagText = html.slice(lt, tagEnd + 1);
-				for (const m of tagText.matchAll(/(?:^|[\s/])on[a-z]{2,24}\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
-					const handler = m[1] ?? m[2] ?? "";
-					if (handler) {
-						chunks.push(stripJsComments(decodeBasicHtmlEntities(handler), stripStrings));
+				forEachTagAttr(tagText, (name, value) => {
+					if (name.length >= 4 && name.length <= 26 && name.startsWith("on") && /^on[a-z]+$/.test(name) && value) {
+						chunks.push(stripJsComments(decodeBasicHtmlEntities(value), stripStrings));
 					}
-				}
+					return false;
+				});
 			}
 			pos = tagEnd + 1;
 			continue;
@@ -949,7 +1049,10 @@ export const SANDBOX_TRAPS: readonly {
 		re: /<meta\b[^>]{0,2048}>/gi,
 		msg: "Uses <meta http-equiv='refresh'> (disallowed in sandboxed game pages).",
 		scope: "meta",
-		check: (tag: string) => /\bhttp-equiv\s*=\s*["']?refresh\b/i.test(tag),
+		check: (tag: string) =>
+			decodeBasicHtmlEntities(readTagAttr(tag, "http-equiv") ?? "")
+				.trim()
+				.toLowerCase() === "refresh",
 	},
 	{
 		re: /<\s*(?:iframe|object|embed)\b/i,
@@ -978,7 +1081,7 @@ export function forEachMetaTag(
 			pos = commentEnd;
 			continue;
 		}
-		const rawEnd = skipRawElementAt(html, lower, lt);
+		const rawEnd = skipRawHtmlElement(html, lower, lt);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
 			continue;
@@ -987,6 +1090,13 @@ export function forEachMetaTag(
 			const gt = findTagEnd(html, lt);
 			if (gt < 0) break;
 			if (cb(html.slice(lt, gt + 1), lt, gt + 1) === true) return;
+			pos = gt + 1;
+			continue;
+		}
+		const nextCode = html.charCodeAt(lt + 1);
+		if ((nextCode >= 65 && nextCode <= 90) || (nextCode >= 97 && nextCode <= 122)) {
+			const gt = findTagEnd(html, lt);
+			if (gt < 0) break;
 			pos = gt + 1;
 			continue;
 		}
@@ -999,7 +1109,10 @@ export function stripCspAndRefreshMeta(html: string): string {
 	const out: string[] = [];
 	let last = 0;
 	forEachMetaTag(html, (tag, start, end) => {
-		if (/\bhttp-equiv\s*=\s*["']?(?:Content-Security-Policy|refresh)\b/i.test(tag)) {
+		const httpEquiv = decodeBasicHtmlEntities(readTagAttr(tag, "http-equiv") ?? "")
+			.trim()
+			.toLowerCase();
+		if (httpEquiv === "content-security-policy" || httpEquiv === "refresh") {
 			out.push(html.slice(last, start));
 			last = end;
 		}
@@ -1451,7 +1564,7 @@ export function stripMetadataForExport(html: string): string {
 			last = commentEnd;
 			continue;
 		}
-		const rawEnd = skipRawElementAt(html, lower, lt);
+		const rawEnd = skipRawHtmlElement(html, lower, lt);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
 			continue;
@@ -1466,10 +1579,13 @@ export function stripMetadataForExport(html: string): string {
 	const out: string[] = [];
 	let metaLast = 0;
 	forEachMetaTag(noComments, (tag, start, end) => {
-		if (
-			/\bname\s*=\s*["']?(?:author|generator|creator)\b/i.test(tag) ||
-			/\bhttp-equiv\s*=\s*["']?refresh\b/i.test(tag)
-		) {
+		const metaName = decodeBasicHtmlEntities(readTagAttr(tag, "name") ?? "")
+			.trim()
+			.toLowerCase();
+		const httpEquiv = decodeBasicHtmlEntities(readTagAttr(tag, "http-equiv") ?? "")
+			.trim()
+			.toLowerCase();
+		if (metaName === "author" || metaName === "generator" || metaName === "creator" || httpEquiv === "refresh") {
 			out.push(noComments.slice(metaLast, start));
 			metaLast = end;
 		}
@@ -1694,7 +1810,7 @@ function findLastCloseBodyOutsideRaw(html: string): number {
 			pos = commentEnd;
 			continue;
 		}
-		const rawEnd = skipRawElementAt(html, lower, lt);
+		const rawEnd = skipRawHtmlElement(html, lower, lt);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
 			continue;

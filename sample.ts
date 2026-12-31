@@ -99,7 +99,7 @@ async function sample(
 		engine === "" ||
 		voice === "" ||
 		engine.length > 64 ||
-		voice.length > 64 ||
+		voice.length > 80 ||
 		language.length > 32 ||
 		!Number.isFinite(speed) ||
 		speed < 0.5 ||

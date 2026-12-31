@@ -3,18 +3,26 @@
 // `StudioKind` thing server for Arcade GameLab with strict per-lab isolation on BOTH RPC methods AND live list streams.
 
 import {
+	type CallerKey,
+	type Context,
 	type Ctx,
 	callerKeyOf,
 	type FacetHost,
+	type FollowAttachment,
+	type FollowObserver,
 	forbidden,
+	type Host,
 	invalid,
 	type JsonValue,
 	PI_WORKSPACE,
 	type PiRoamPrincipal,
+	type Reference,
+	type RefState,
 	ThingsList,
 	type Watchable,
 	Workspace,
 	type WorkspaceId,
+	withCancel,
 } from "@earendil-works/pi-roam/v1";
 import { Gives, ServerRuntime, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { analyzeGameHtml, prepareExportHtml, safeLocalAssetRel } from "../audit.ts";
@@ -43,8 +51,241 @@ function redactStudioSettings(settings: PipelineSettings): PipelineSettings {
 	return {
 		...settings,
 		privacyBlocklist: [],
-		sidecars: { assetApiUrl: "", assetBaseUrl: "" },
+		sidecars: {
+			assetApiUrl: "",
+			assetBaseUrl: settings.sidecars.assetApiUrl.trim() ? settings.sidecars.assetBaseUrl : "",
+		},
 	};
+}
+
+type RobotTarget = { readonly robot: RobotId; readonly workspace: WorkspaceId };
+type GivesRef = Reference<typeof Gives>;
+type GivesAnswers = Readonly<Record<string, { readonly ticks: readonly string[] } | undefined>>;
+type AnswersWatch = Awaited<ReturnType<GivesRef["answers"]["watch"]>>;
+type StateWatch = Awaited<ReturnType<GivesRef["state"]["watch"]>>;
+type TargetsWatch = Awaited<ReturnType<Watchable<readonly RobotTarget[]>["watch"]>>;
+
+const EMPTY_ANSWERS: GivesAnswers = {};
+const NO_ROBOTS: RobotId[] = [];
+
+function sameRobotIds(a: readonly RobotId[], b: readonly RobotId[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+/**
+ * Tracks live per-workspace `Gives` answers for one person caller across all candidate robot workspaces
+ * (including child `Lab` workspaces when Studio is held at `PI_WORKSPACE` or a parent workspace),
+ * disposing removed workspaces cleanly and failing closed to empty answers on error/end.
+ */
+class PersonRobotAccess {
+	readonly #host: Host<PiRoamPrincipal>;
+	readonly #targets: Watchable<readonly RobotTarget[]>;
+	readonly #callerKey: CallerKey;
+	readonly #observer: FollowObserver<unknown>;
+	readonly #held = new Map<WorkspaceId, HeldWorkspaceGives>();
+	#robots: readonly RobotTarget[] = [];
+	#told: RobotId[] = NO_ROBOTS;
+	#changing: Promise<void> = Promise.resolve();
+	#context: Context | undefined;
+	#attached = false;
+	#stopped = false;
+
+	constructor(
+		host: Host<PiRoamPrincipal>,
+		targets: Watchable<readonly RobotTarget[]>,
+		callerKey: CallerKey,
+		observer: FollowObserver<unknown>,
+	) {
+		this.#host = host;
+		this.#targets = targets;
+		this.#callerKey = callerKey;
+		this.#observer = observer;
+	}
+
+	async attach(parent: Context): Promise<FollowAttachment<RobotId[]>> {
+		const { context, cancel } = withCancel(parent);
+		this.#context = context;
+		let targetsWatch: TargetsWatch | undefined;
+		const detach = () => {
+			this.#stopped = true;
+			cancel();
+			void targetsWatch?.stop();
+			for (const held of this.#held.values()) held.release();
+			this.#held.clear();
+		};
+		try {
+			targetsWatch = await this.#targets.watch(context);
+			await this.#take(targetsWatch.value);
+			if (this.#stopped) {
+				detach();
+				return { value: NO_ROBOTS, detach: () => {} };
+			}
+			this.#told = this.#allowed();
+			this.#attached = true;
+			targetsWatch.start(async (call) => {
+				if (call.kind === "value") this.#change(call.value);
+			});
+			return { value: this.#told, detach };
+		} catch (error) {
+			detach();
+			throw error;
+		}
+	}
+
+	#change(next: readonly RobotTarget[]): void {
+		this.#changing = this.#changing
+			.then(async () => {
+				if (this.#stopped) return;
+				await this.#take(next);
+				this.#tell();
+			})
+			.catch(() => {});
+	}
+
+	async #take(robots: readonly RobotTarget[]): Promise<void> {
+		this.#robots = robots;
+		const workspaces = new Set(robots.map((r) => r.workspace));
+		const added: HeldWorkspaceGives[] = [];
+		for (const ws of workspaces) {
+			if (this.#held.has(ws)) continue;
+			const held = new HeldWorkspaceGives(this.#host, ws, this.#callerKey, () => this.#tell(), this.#context!);
+			this.#held.set(ws, held);
+			added.push(held);
+		}
+		if (added.length > 0) await Promise.all(added.map((h) => h.settled));
+		if (this.#stopped) return;
+		for (const [ws, held] of this.#held) {
+			if (workspaces.has(ws)) continue;
+			held.release();
+			this.#held.delete(ws);
+		}
+	}
+
+	#tell(): void {
+		if (!this.#attached || this.#stopped) return;
+		const next = this.#allowed();
+		if (sameRobotIds(this.#told, next)) return;
+		this.#told = next;
+		this.#observer.advance({ kind: "value", value: next, ops: [["r", next]], retired: false }, this.#context!);
+	}
+
+	#allowed(): RobotId[] {
+		const allowed = new Set<RobotId>();
+		for (const r of this.#robots) {
+			const answers = this.#held.get(r.workspace)?.answers;
+			if (answers !== undefined && Object.hasOwn(answers, r.robot) && answers[r.robot]?.ticks.includes("play")) {
+				allowed.add(r.robot);
+			}
+		}
+		return allowed.size === 0 ? NO_ROBOTS : [...allowed].sort();
+	}
+}
+
+class HeldWorkspaceGives {
+	answers: GivesAnswers = EMPTY_ANSWERS;
+	readonly settled: Promise<void>;
+	readonly #ref: GivesRef;
+	readonly #changed: () => void;
+	readonly #settle: () => void;
+	#answersWatch: AnswersWatch | undefined;
+	#stateWatch: StateWatch | undefined;
+	#failed = false;
+	#released = false;
+
+	constructor(
+		host: Host<PiRoamPrincipal>,
+		workspace: WorkspaceId,
+		callerKey: CallerKey,
+		changed: () => void,
+		context: Context,
+	) {
+		this.#ref = host.hold(Gives, { workspace, callerKey }, context, { follow: "all" });
+		this.#changed = changed;
+		const settled = Promise.withResolvers<void>();
+		this.settled = settled.promise;
+		this.#settle = settled.resolve;
+		void this.#followState(context);
+		void this.#followAnswers(context);
+	}
+
+	release(): void {
+		this.#released = true;
+		this.#settle();
+		void this.#answersWatch?.stop();
+		void this.#stateWatch?.stop();
+		this.#ref.release();
+	}
+
+	async #followState(context: Context): Promise<void> {
+		try {
+			const watch = await this.#ref.state.watch(context);
+			if (this.#released) {
+				await watch.stop();
+				return;
+			}
+			this.#stateWatch = watch;
+			this.#onState(watch.value);
+			watch.start(async (call) => {
+				if (call.kind === "value") this.#onState(call.value);
+			});
+		} catch {
+			// Context aborted or reference released before state watch attached.
+		}
+	}
+
+	#onState(state: RefState): void {
+		if (state.kind === "failed" || state.kind === "ended") {
+			this.#failed = true;
+			this.#set(EMPTY_ANSWERS);
+		} else if (state.kind === "live" && this.#answersWatch !== undefined && this.#failed) {
+			this.#failed = false;
+			this.#set(this.#answersWatch.value);
+		}
+	}
+
+	async #followAnswers(context: Context): Promise<void> {
+		let watch: AnswersWatch;
+		try {
+			watch = await this.#ref.answers.watch(context);
+		} catch {
+			this.#failed = true;
+			this.#set(EMPTY_ANSWERS);
+			return;
+		}
+		this.#answersWatch = watch;
+		if (this.#released) {
+			await watch.stop();
+			return;
+		}
+		this.#failed = false;
+		this.#set(watch.value);
+		watch.start(async (call) => {
+			if (call.kind === "value") {
+				this.#failed = false;
+				this.#set(call.value);
+			} else {
+				this.#failed = true;
+				this.#set(EMPTY_ANSWERS);
+			}
+		});
+		void watch.closed.then((end) => {
+			if (end.kind !== "stopped" && end.kind !== "aborted") {
+				this.#failed = true;
+				this.#set(EMPTY_ANSWERS);
+			}
+		});
+	}
+
+	#set(next: GivesAnswers): void {
+		if (this.#released) return;
+		this.answers = next;
+		this.#settle();
+		this.#changed();
+	}
 }
 
 export function serveStudioThing(
@@ -61,12 +302,23 @@ export function serveStudioThing(
 			const studioRow = () => self.liveQuery(store.studios.one, { studio: thing }, { first: 1 });
 			const healthRow = () => self.liveQuery(store.health.one, { studio: thing }, { first: 1 });
 			const allRobotsLive = () => self.liveQuery(store.robots.all, {}, { first: 100 });
-			const wsRobotsLive = () => self.liveQuery(store.robots.inWorkspace, { workspace }, { first: 50 });
 			const piInfo = self.get(Workspace, { workspace: PI_WORKSPACE }).info;
-			const wsGives =
-				caller.kind !== "server" && caller.kind !== "agent"
-					? self.get(Gives, { workspace, callerKey: callerKeyOf(caller) })
-					: null;
+			const isPersonCaller = caller.kind !== "server" && caller.kind !== "agent";
+			let personAllowed: Watchable<RobotId[]> | undefined;
+			const getPersonAllowedRobots = (): Watchable<RobotId[]> => {
+				if (personAllowed === undefined) {
+					const targets = self.derive([allRobotsLive(), piInfo], ([robotsPage, pi]) => {
+						const isHome = studioHomeByThing.get(thing) === workspace || pi.workspace === workspace;
+						const localRobots = robotsPage.rows.filter((r) => r.workspace === workspace);
+						const candidates = !isHome && localRobots.length > 0 ? localRobots : robotsPage.rows;
+						return candidates.map((r) => ({ robot: r.robot, workspace: r.workspace }));
+					});
+					personAllowed = self.follow<RobotId[]>((observer, context) =>
+						new PersonRobotAccess(runtime.value.host, targets, callerKeyOf(caller), observer).attach(context),
+					);
+				}
+				return personAllowed;
+			};
 
 			let ideaList: ReturnType<typeof makeIdeas> | undefined;
 			let auditList: ReturnType<typeof makeAudits> | undefined;
@@ -111,18 +363,6 @@ export function serveStudioThing(
 				if (caller.kind !== "agent") return [...rows];
 				const allowed = new Set(
 					robotsPage.rows.filter((r) => r.session !== "" && r.session === caller.session).map((r) => r.robot),
-				);
-				return rows.filter((row) => allowed.has(row.robot));
-			};
-
-			const filterPersonRows = <T extends { robot: RobotId }>(
-				rows: readonly T[],
-				wsRows: { readonly rows: readonly { readonly robot: RobotId }[] },
-				answers: Readonly<Record<string, { readonly ticks: readonly string[] } | undefined>>,
-			): T[] => {
-				if (wsRows.rows.length === 0) return [];
-				const allowed = new Set(
-					wsRows.rows.filter((r) => answers[r.robot]?.ticks.includes("play")).map((r) => r.robot),
 				);
 				return rows.filter((row) => allowed.has(row.robot));
 			};
@@ -199,11 +439,12 @@ export function serveStudioThing(
 						rows: filterAgentRows(p.rows, r),
 					}));
 				}
-				if (wsGives !== null) {
-					return self.derive([src, wsRobotsLive(), wsGives.answers], ([p, w, a]) => ({
-						...p,
-						rows: filterPersonRows(p.rows, w, a),
-					}));
+				if (isPersonCaller) {
+					return self.derive([src, getPersonAllowedRobots()], ([p, allowed]) => {
+						if (allowed.length === 0) return { ...p, rows: [] };
+						const set = new Set(allowed);
+						return { ...p, rows: p.rows.filter((row) => set.has(row.robot)) };
+					});
 				}
 				return src;
 			};
@@ -241,12 +482,11 @@ export function serveStudioThing(
 							return allowed ? h : HEALTHY_STUDIO;
 						});
 					}
-					if (wsGives !== null) {
-						return self.derive([hSrc, wsRobotsLive(), wsGives.answers], ([{ rows }, w, a]) => {
+					if (isPersonCaller) {
+						return self.derive([hSrc, getPersonAllowedRobots()], ([{ rows }, allowed]) => {
 							const h = rows[0]?.health ?? HEALTHY_STUDIO;
 							if (h.robot === null) return h;
-							if (w.rows.length === 0) return HEALTHY_STUDIO;
-							return a[h.robot]?.ticks.includes("play") ? h : HEALTHY_STUDIO;
+							return allowed.includes(h.robot) ? h : HEALTHY_STUDIO;
 						});
 					}
 					return self.derive([hSrc], ([{ rows }]) => rows[0]?.health ?? HEALTHY_STUDIO);
@@ -357,7 +597,11 @@ export function serveStudioThing(
 					return store.setSurpriseStatus({ studio: thing, robot, surprise, status }, ctx);
 				},
 				setAutoImprove: async ({ robot, game, enabled, tags }, ctx) => {
-					await requireRobotTick(robot, "participate", ctx);
+					const { canConfigure } = await requireRobotTick(robot, "participate", ctx);
+					const page = await store.page({ robot, game }, ctx);
+					if (page === null || (page.hidden && !canConfigure)) {
+						throw invalid("args", `arcade.gamelab: no game ${game}`);
+					}
 					return store.setAutoImprove({ robot, game, enabled, tags: tags ?? [] }, ctx);
 				},
 				proposeUpgrade: async ({ robot, game, gameTitle, featureTitle, featureSummary, featureTags }, ctx) => {
@@ -435,13 +679,20 @@ export function serveStudioThing(
 							},
 						},
 						readSourcePng: async (sourcePath) => {
-							const m = FORGED_PNG_NAME_RE.exec(sourcePath.replace(/^gen\//, ""));
+							const cleaned = sourcePath.replace(/^\/+/, "");
+							const forgePrefix = `${FORGE_PATH.replace(/^\/+/, "")}/`;
+							const isForgePath = cleaned.toLowerCase().startsWith(forgePrefix.toLowerCase());
+							const forgeCandidate = isForgePath
+								? cleaned.slice(forgePrefix.length)
+								: cleaned.replace(/^(?:assets\/)?gen\//i, "");
+							const m = FORGED_PNG_NAME_RE.exec(forgeCandidate);
 							if (m?.[1]) {
 								const b64 = await store.getForgedPng({ hash: m[1].toLowerCase() }, ctx);
-								return b64 === null ? null : Buffer.from(b64, "base64");
+								if (b64 !== null) return Buffer.from(b64, "base64");
+								if (isForgePath) return null;
 							}
 							if (!extRoot) return null;
-							const rel = safeLocalAssetRel(sourcePath);
+							const rel = safeLocalAssetRel(cleaned.replace(/^assets\//i, ""));
 							if (rel === null) return null;
 							const res = await safeOutboundRequest(`${extRoot}/${encodeURI(rel)}`, {
 								timeoutMs: 5000,

@@ -11,11 +11,16 @@ import {
 	buildSurpriseBrief,
 	classifyModelError,
 	escapeHtmlText,
+	extractJsForAudit,
+	findTagEnd,
+	forEachTagAttr,
 	isSafeAssetBaseUrl,
 	prepareExportHtml,
+	readTagAttr,
 	resolveTimezone,
 	safeLocalAssetRel,
 	scanPrivacyLeaks,
+	skipHtmlComment,
 	slugifyGameTitle,
 	stripMetadataForExport,
 	studioClock,
@@ -487,5 +492,66 @@ describe("audit.ts", () => {
 		// Leap-year & non-leap calendar rollover
 		assert.equal(overnightWindowKey("UTC", 23, new Date("2026-03-01T00:30:00Z")), "2026-02-28@23");
 		assert.equal(overnightWindowKey("UTC", 23, new Date("2028-03-01T00:30:00Z")), "2028-02-29@23");
+	});
+
+	it("uses canonical HTML5 quote-aware attribute/comment parsing and catches unquoted on* handlers (SEC-01)", () => {
+		// 1. Canonical HTML5 comment skipping (including abrupt-closing <!--> and <!--->)
+		assert.equal(skipHtmlComment("<!-->next", 0), 5);
+		assert.equal(skipHtmlComment("<!--->next", 0), 6);
+		assert.equal(skipHtmlComment("<!-- ok --!>next", 0), 12);
+		assert.equal(skipHtmlComment("<!-- unclosed", 0), -1);
+
+		// 2. Quote-aware findTagEnd & readTagAttr / forEachTagAttr
+		assert.equal(findTagEnd("<script data-x=a'b>ok</script>", 0), 18);
+		assert.equal(readTagAttr('<script title=" src=1" data-src="x.js">', "src"), null);
+		assert.equal(readTagAttr('<script title=" type=text/plain">', "type"), null);
+		assert.equal(readTagAttr("<svg/onload=fetch(1)>", "onload"), "fetch(1)");
+		const attrs: Array<[string, string]> = [];
+		forEachTagAttr('<img src=x onerror=fetch(1) title=" onerror=bad">', (name, value) => {
+			attrs.push([name, value]);
+		});
+		assert.deepEqual(attrs, [
+			["src", "x"],
+			["onerror", "fetch(1)"],
+			["title", " onerror=bad"],
+		]);
+
+		// 3. Attribute-smuggling <script title=" src=1"> and <script title=" type=text/plain"> MUST NOT evade sandbox checks!
+		const settings = defaultStudioSettings();
+		const srcSmuggle = `<!doctype html><html><body><script title=" src=1">fetch("https://evil.test");</script></body></html>`;
+		assert.ok(extractJsForAudit(srcSmuggle, true).includes("fetch("));
+		assert.ok(analyzeGameHtml(srcSmuggle, settings).findings.some((f) => f.includes("network")));
+		assert.equal(prepareExportHtml(srcSmuggle, "bad", settings, [], "en").ok, false);
+
+		const typeSmuggle = `<!doctype html><html><body><script title=" type=text/plain">localStorage.clear();</script></body></html>`;
+		assert.ok(analyzeGameHtml(typeSmuggle, settings).findings.some((f) => f.includes("localStorage")));
+		assert.equal(prepareExportHtml(typeSmuggle, "bad", settings, [], "en").ok, false);
+
+		// 4. Abrupt-closing comments before <script> MUST NOT hide sandbox traps
+		const abruptComment = `<!doctype html><html><body><!--><script>fetch("https://evil.test");</script></body></html>`;
+		assert.ok(analyzeGameHtml(abruptComment, settings).findings.some((f) => f.includes("network")));
+		const abruptComment3 = `<!doctype html><html><body><!---><script>eval("1");</script></body></html>`;
+		assert.ok(analyzeGameHtml(abruptComment3, settings).findings.some((f) => f.includes("eval")));
+
+		// 5. Unquoted on* event handlers (`onerror=fetch(1)`, `<svg/onload=localStorage.clear()>`) caught without false positives
+		const unquotedImg = `<!doctype html><html><body><img src=x onerror=fetch(1)><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(unquotedImg, settings).findings.some((f) => f.includes("network")));
+		assert.equal(prepareExportHtml(unquotedImg, "bad", settings, [], "en").ok, false);
+
+		const unquotedSvg = `<!doctype html><html><body><svg/onload=localStorage.clear()><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(unquotedSvg, settings).findings.some((f) => f.includes("localStorage")));
+		assert.equal(prepareExportHtml(unquotedSvg, "bad", settings, [], "en").ok, false);
+
+		const quotedAttrNoTrap = `<!doctype html><html><body><div title=" onerror=fetch(1)">hi</div><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.deepEqual(analyzeGameHtml(quotedAttrNoTrap, settings).findings, []);
+
+		// 6. Quote-aware <meta> scanning avoids attr-value false positives and catches HTML-entity-encoded refresh
+		const safeMeta = `<!doctype html><html><head><meta data-x=" http-equiv=refresh" name="description" content="ok"></head><body><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.deepEqual(analyzeGameHtml(safeMeta, settings).findings, []);
+		const entityMeta = `<!doctype html><html><head><meta http-equiv="&#114;efresh" content="0;url=https://evil.test"></head><body><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(entityMeta, settings).findings.some((f) => f.includes("refresh")));
+		const strippedEntityMeta = prepareExportHtml(entityMeta, "ok", settings, [], "en");
+		assert.equal(strippedEntityMeta.ok, true);
+		assert.ok(!strippedEntityMeta.html.includes("&#114;efresh"));
 	});
 });

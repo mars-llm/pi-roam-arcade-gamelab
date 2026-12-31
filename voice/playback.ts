@@ -99,6 +99,7 @@ export class SpeechPlayback {
 	#ctx: AudioContext | undefined;
 	#stream: PcmStreamState | undefined;
 	#refBus: GainNode | undefined;
+	#refTap: ScriptProcessorNode | undefined;
 	#humans: HumanRelayBus | undefined;
 	readonly #disconnectTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -119,7 +120,12 @@ export class SpeechPlayback {
 		if (this.#ctx) return this.#ctx;
 		const ctx = new AudioContext();
 		this.#ctx = ctx;
-		ctx.onstatechange = () => this.#deps.onContextState(ctx);
+		ctx.onstatechange = () => {
+			this.#deps.onContextState(ctx);
+			if (ctx.state === "running" && this.#stream?.suspendedWatchdogArmed) {
+				this.#armWatchdog(this.#stream, ctx);
+			}
+		};
 
 		const refBus = ctx.createGain();
 		const tap = ctx.createScriptProcessor(1024, 1, 1);
@@ -133,6 +139,7 @@ export class SpeechPlayback {
 		tap.connect(muteSink);
 		muteSink.connect(ctx.destination);
 		this.#refBus = refBus;
+		this.#refTap = tap;
 		this.#deps.onContextState(ctx);
 		return ctx;
 	}
@@ -358,7 +365,19 @@ export class SpeechPlayback {
 			} catch {}
 			this.#humans = undefined;
 		}
-		this.#refBus = undefined;
+		if (this.#refTap) {
+			this.#refTap.onaudioprocess = null;
+			try {
+				this.#refTap.disconnect();
+			} catch {}
+			this.#refTap = undefined;
+		}
+		if (this.#refBus) {
+			try {
+				this.#refBus.disconnect();
+			} catch {}
+			this.#refBus = undefined;
+		}
 		if (this.#ctx) this.#ctx.onstatechange = null;
 		void this.#ctx?.close().catch(() => {});
 		this.#ctx = undefined;
@@ -448,30 +467,28 @@ export class SpeechPlayback {
 	}
 
 	#armWatchdog(stream: PcmStreamState, ctx: AudioContext): void {
-		if (ctx.state !== "running") {
-			if (stream.suspendedWatchdogArmed) return;
-			stream.suspendedWatchdogArmed = true;
-			clearTimeout(stream.watchdogTimer);
-			stream.watchdogTimer = setTimeout(() => {
-				if (this.#stream !== stream || stream.activeSources === 0) return;
-				this.#deps.log(`playback watchdog triggered (ctx=${ctx.state})`);
-				this.#teardownStream(true);
-				this.#deps.onSpeakingChange(false);
-				this.#deps.setMicInputBlockedUntil(Date.now() + POST_SPEECH_MIC_GUARD_MS);
-				if (ctx.state !== "running") this.#deps.onStalled(ctx);
-			}, SUSPENDED_WATCHDOG_MS);
-			return;
-		}
-		stream.suspendedWatchdogArmed = false;
-		clearTimeout(stream.watchdogTimer);
-		const remainingMs = Math.max(0, ((stream.nextStartSec ?? ctx.currentTime) - ctx.currentTime) * 1000);
-		stream.watchdogTimer = setTimeout(() => {
+		const onWatchdogExpired = () => {
 			if (this.#stream !== stream || stream.activeSources === 0) return;
+			if (ctx.state === "running" && stream.suspendedWatchdogArmed) {
+				this.#armWatchdog(stream, ctx);
+				return;
+			}
 			this.#deps.log(`playback watchdog triggered (ctx=${ctx.state})`);
 			this.#teardownStream(true);
 			this.#deps.onSpeakingChange(false);
 			this.#deps.setMicInputBlockedUntil(Date.now() + POST_SPEECH_MIC_GUARD_MS);
 			if (ctx.state !== "running") this.#deps.onStalled(ctx);
-		}, remainingMs + WATCHDOG_MARGIN_MS);
+		};
+		if (ctx.state !== "running") {
+			if (stream.suspendedWatchdogArmed) return;
+			stream.suspendedWatchdogArmed = true;
+			clearTimeout(stream.watchdogTimer);
+			stream.watchdogTimer = setTimeout(onWatchdogExpired, SUSPENDED_WATCHDOG_MS);
+			return;
+		}
+		stream.suspendedWatchdogArmed = false;
+		clearTimeout(stream.watchdogTimer);
+		const remainingMs = Math.max(0, ((stream.nextStartSec ?? ctx.currentTime) - ctx.currentTime) * 1000);
+		stream.watchdogTimer = setTimeout(onWatchdogExpired, remainingMs + WATCHDOG_MARGIN_MS);
 	}
 }

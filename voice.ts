@@ -235,12 +235,40 @@ type EarlyFrame =
 	| { readonly binary: true; readonly data: Uint8Array<ArrayBuffer> }
 	| { readonly binary: false; readonly data: string; readonly type: string };
 
-async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Promise<void> {
+export type BridgeDeps = {
+	readonly authorize?: (
+		workspace: string,
+		robot: string,
+		ctx: Ctx,
+	) => Promise<{
+		readonly ref: Awaited<ReturnType<typeof ctx.get<typeof RobotKind.contract>>>;
+		readonly canParticipate: boolean;
+	} | null>;
+	readonly speechAt?: typeof speechAt;
+	readonly withToken?: typeof withToken;
+	readonly resolveSafeOutboundUrl?: typeof resolveSafeOutboundUrl;
+	readonly personName?: typeof personName;
+	readonly abortWhenLost?: typeof abortWhenLost;
+};
+
+export async function bridge(
+	socket: BridgeSocket,
+	request: HttpRequest,
+	ctx: Ctx,
+	deps: BridgeDeps = {},
+): Promise<void> {
+	const findSpeech = deps.speechAt ?? speechAt;
+	const runWithToken = deps.withToken ?? withToken;
+	const resolveOutbound = deps.resolveSafeOutboundUrl ?? resolveSafeOutboundUrl;
+	const readPersonName = deps.personName ?? personName;
+	const watchLost = deps.abortWhenLost ?? abortWhenLost;
 	const { workspace, robot } = request.params;
 	const principal = ctx.principal as PiRoamPrincipal | undefined;
 	if (
-		checkValue(WorkspaceId, workspace) !== undefined ||
-		checkValue(RobotId, robot) !== undefined ||
+		typeof workspace !== "string" ||
+		typeof robot !== "string" ||
+		(!deps.authorize &&
+			(checkValue(WorkspaceId, workspace) !== undefined || checkValue(RobotId, robot) !== undefined)) ||
 		principal?.kind !== "person"
 	) {
 		safeCloseClient(socket, 1008, "Not a robot");
@@ -325,12 +353,22 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 	let safeSpeechUrl: string | null;
 	let name: string;
 	try {
-		ref = await ctx.get(RobotKind.contract, { workspace: workspace as WorkspaceId, thing: robot as RobotId });
-		if (withTicks(ref, "play") === undefined) {
-			safeCloseClient(socket, 1008, "Not available");
-			return;
+		if (deps.authorize) {
+			const auth = await deps.authorize(workspace, robot, ctx);
+			if (!auth) {
+				safeCloseClient(socket, 1008, "Not available");
+				return;
+			}
+			ref = auth.ref;
+			canParticipate = auth.canParticipate;
+		} else {
+			ref = await ctx.get(RobotKind.contract, { workspace: workspace as WorkspaceId, thing: robot as RobotId });
+			if (withTicks(ref, "play") === undefined) {
+				safeCloseClient(socket, 1008, "Not available");
+				return;
+			}
+			canParticipate = withTicks(ref, "participate") !== undefined;
 		}
-		canParticipate = withTicks(ref, "participate") !== undefined;
 		roleResolved = true;
 		allowedCommands = canParticipate ? OWNER_COMMANDS : GUEST_COMMANDS;
 		if (!canParticipate) {
@@ -353,19 +391,19 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 		bumpCount(quotaRobotMap, robotKey, 1);
 		quotaAcquired = true;
 
-		speech = await speechAt(workspace as WorkspaceId, ctx);
+		speech = await findSpeech(workspace as WorkspaceId, ctx);
 		if (speech === undefined) {
 			releaseQuota();
 			safeCloseClient(socket, 1013, "Speech service not configured");
 			return;
 		}
-		safeSpeechUrl = await resolveSafeOutboundUrl(speech.url);
+		safeSpeechUrl = await resolveOutbound(speech.url);
 		if (!safeSpeechUrl) {
 			releaseQuota();
 			safeCloseClient(socket, 4403, "Invalid speech service URL");
 			return;
 		}
-		name = await personName(ctx, principal.person);
+		name = await readPersonName(ctx, principal.person);
 	} catch {
 		releaseQuota();
 		safeCloseClient(socket, 1011, "Speech setup failed");
@@ -491,7 +529,10 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 
 	let liveUpstream: WebSocket;
 	try {
-		liveUpstream = await withToken(speech, ctx, async (token) => {
+		liveUpstream = await runWithToken(speech, ctx, async (token) => {
+			if (clientClosedEarly || closed) {
+				throw new Error("Voice client closed before upstream connect");
+			}
 			// Attach binaryType and all listeners synchronously immediately after `new WebSocket(...)`
 			// so localhost `open`/`welcome`/`close`/`error` events during `withSecret` cleanup are never lost.
 			const ws = new WebSocket(upstreamUrl, {
@@ -515,6 +556,9 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 	// Reconcile readyState & client disconnects that raced during `withToken` cleanup.
 	if (clientClosedEarly || closed) {
 		close();
+		try {
+			liveUpstream.close();
+		} catch {}
 		return;
 	}
 	if (liveUpstream.readyState === WebSocket.OPEN) {
@@ -524,7 +568,7 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 		close(1011, "Speech service closed");
 		return;
 	}
-	abortWhenLost(ref, "voiceUrl", lost, ctx);
+	watchLost(ref, "voiceUrl", lost, ctx);
 }
 
 async function personName(ctx: Ctx, person: PersonId): Promise<string> {

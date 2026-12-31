@@ -22,8 +22,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { BACKGROUND_CONTEXT as context, until, Workspace, withTicks } from "@earendil-works/pi-roam/v1";
-import { OneThing } from "@earendil-works/pi-roam/v1/server";
+import { BACKGROUND_CONTEXT as context, type SessionId, until, Workspace, withTicks } from "@earendil-works/pi-roam/v1";
+import { OneThing, type ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { kindServer, within } from "@earendil-works/pi-roam/v1/testing";
 import {
 	analyzeGameHtml,
@@ -47,6 +47,7 @@ import { defaultStudioSettings, FORGE_PATH, type RobotId, RobotKind, type Studio
 import { arcadePlugin } from "../plugin.ts";
 import { sanitizeAssetItem, searchExternalAssets } from "../server/external-assets.ts";
 import {
+	dynamicManifestRoute,
 	escapeInlineJs,
 	exportGamePage,
 	gamePage,
@@ -748,6 +749,189 @@ describe("http-routes.ts live & export handlers", () => {
 			await new Promise<void>((resolve) => assetSrv.close(() => resolve()));
 		}
 	});
+
+	it("redacts privacyBlocklist findings for non-root callers in exportGamePage (SEC-04) and blocks path-normalization bypass in dynamicManifestRoute (SEC-06)", async () => {
+		const k = await kindServer({ name: arcadePlugin.name, root: ROOT, server: arcadeServer }, StudioKind, context);
+		try {
+			const studio = await k.host.root(async (ctx) => {
+				const seeded = await ctx.get(OneThing, { kind: StudioKind.name });
+				await until(seeded.thing, (id) => id !== "", within("seeded arcade studio", ctx));
+				return seeded.thing.value as StudioId;
+			}, context);
+
+			const labWs = await k.workspace("sec04-lab" as SessionId);
+			const { robotId, gameId } = await k.host.root(async (ctx) => {
+				const store = await ctx.get(ArcadeStore, {});
+				await store.updateStudioSettings(
+					{
+						studio,
+						settings: { ...defaultStudioSettings(), privacyBlocklist: ["TopSecretWord"] },
+					},
+					ctx,
+				);
+				const ws = await ctx.get(Workspace, { workspace: labWs });
+				const made = await ws.makeThing!(
+					{
+						kind: RobotKind.name,
+						name: "Robo",
+						input: {
+							robot: "Robo",
+							child: "Ada",
+							age: 9,
+							language: "en",
+							spokenRobotName: "",
+							theme: "cyber",
+							voice: null,
+							listenPauseSec: 1.4,
+							dailyNewGamesLimit: null,
+							sources: [],
+							model: null,
+						},
+					},
+					ctx,
+				);
+				const rId = made.thing as RobotId;
+				const rRef = await ctx.get(RobotKind.contract, { workspace: labWs, thing: rId });
+				const saved = await withTicks(rRef, "build")!.saveGame(
+					{
+						title: "Star Hop",
+						emoji: "⭐",
+						html: "<!doctype html><html><head><title>Star Hop</title></head><body><h1>Star Hop</h1><script>requestAnimationFrame(()=>{});</script></body></html>",
+					},
+					ctx,
+				);
+				return { robotId: rId, gameId: saved.game };
+			}, context);
+
+			const mockRuntime = { value: { host: k.host } as unknown as ServerRuntime };
+
+			// 1. Single-lab Editor (configure on labWs/robot, NO root Studio manage) cannot probe privacyBlocklist via ?renameTitle=
+			const singleLabEditor = await k.person("SingleLabEditor", labWs);
+			await k.role(labWs, robotId, { kind: "person", person: singleLabEditor.person }, "editor");
+
+			const editorRes = await k.host.root(
+				(ctx) =>
+					exportGamePage(
+						{
+							params: { workspace: labWs, robot: robotId, game: gameId },
+							origin: "https://arcade.example",
+							query: new URLSearchParams({ renameTitle: "TopSecretWord" }),
+						} as never,
+						ctx,
+						mockRuntime,
+					),
+				context,
+				{ principal: singleLabEditor },
+			);
+			assert.equal(editorRes.kind, "json");
+			assert.equal(editorRes.status, 422);
+			const editorFindings = (editorRes as unknown as { value: { findings: string[] } }).value.findings;
+			assert.ok(editorFindings.length > 0);
+			assert.ok(
+				editorFindings.every((f) => !f.includes("TopSecretWord")),
+				"Single-lab Editor must receive redacted privacy findings on export",
+			);
+
+			// 2. Child-lab Admin (admin on child labWs only, NOT root Studio manage at k.pi) also receives redacted findings
+			const childLabAdmin = await k.person("ChildLabAdmin", labWs);
+			await k.role(labWs, labWs, { kind: "person", person: childLabAdmin.person }, "admin");
+			await k.role(labWs, robotId, { kind: "person", person: childLabAdmin.person }, "admin");
+
+			const childAdminRes = await k.host.root(
+				(ctx) =>
+					exportGamePage(
+						{
+							params: { workspace: labWs, robot: robotId, game: gameId },
+							origin: "https://arcade.example",
+							query: new URLSearchParams({ renameTitle: "TopSecretWord" }),
+						} as never,
+						ctx,
+						mockRuntime,
+					),
+				context,
+				{ principal: childLabAdmin },
+			);
+			assert.equal(childAdminRes.kind, "json");
+			assert.equal(childAdminRes.status, 422);
+			const childAdminFindings = (childAdminRes as unknown as { value: { findings: string[] } }).value.findings;
+			assert.ok(childAdminFindings.length > 0);
+			assert.ok(
+				childAdminFindings.every((f) => !f.includes("TopSecretWord")),
+				"Child-lab Admin without root Studio manage must receive redacted privacy findings",
+			);
+
+			// 3. Root Studio Admin (manage on Studio in k.pi + configure on robot) sees unredacted diagnostic term
+			const rootAdmin = await k.person("RootAdmin");
+			await k.role(k.pi, studio, { kind: "person", person: rootAdmin.person }, "admin");
+			await k.role(labWs, robotId, { kind: "person", person: rootAdmin.person }, "admin");
+
+			const adminRes = await k.host.root(
+				(ctx) =>
+					exportGamePage(
+						{
+							params: { workspace: labWs, robot: robotId, game: gameId },
+							origin: "https://arcade.example",
+							query: new URLSearchParams({ renameTitle: "TopSecretWord" }),
+						} as never,
+						ctx,
+						mockRuntime,
+					),
+				context,
+				{ principal: rootAdmin },
+			);
+			assert.equal(adminRes.kind, "json");
+			assert.equal(adminRes.status, 422);
+			const adminFindings = (adminRes as unknown as { value: { findings: string[] } }).value.findings;
+			assert.ok(
+				adminFindings.some((f) => f.includes("TopSecretWord")),
+				"Root Studio Admin should receive unredacted finding for diagnostics",
+			);
+
+			// 4. SEC-06: dynamicManifestRoute blocks dot-segment protocol-relative bypass (`/a/..//evil.com/`)
+			const manifestBypass = await k.host.root(
+				(ctx) =>
+					dynamicManifestRoute(
+						{
+							params: { workspace: labWs, robot: robotId },
+							origin: "https://arcade.example",
+							query: new URLSearchParams({ start: "/a/..//evil.com/?app=arcade.gamelab.app" }),
+						} as never,
+						ctx,
+					),
+				context,
+				{ principal: singleLabEditor },
+			);
+			assert.equal(manifestBypass.kind, "json");
+			assert.equal(manifestBypass.status, 200);
+			assert.equal(
+				(manifestBypass as unknown as { value: { start_url: string } }).value.start_url,
+				"/?app=arcade.gamelab.app",
+				"Normalized //evil.com/ pathname must fall back to default start_url",
+			);
+
+			const manifestValid = await k.host.root(
+				(ctx) =>
+					dynamicManifestRoute(
+						{
+							params: { workspace: labWs, robot: robotId },
+							origin: "https://arcade.example",
+							query: new URLSearchParams({ start: "/lab/play?app=arcade.gamelab.app&token=secret123" }),
+						} as never,
+						ctx,
+					),
+				context,
+				{ principal: singleLabEditor },
+			);
+			assert.equal(manifestValid.kind, "json");
+			assert.equal(manifestValid.status, 200);
+			assert.equal(
+				(manifestValid as unknown as { value: { start_url: string } }).value.start_url,
+				"/lab/play?app=arcade.gamelab.app",
+			);
+		} finally {
+			await k.close();
+		}
+	});
 });
 
 describe("scripts/check-privacy-hygiene.mjs hardening", () => {
@@ -834,6 +1018,53 @@ describe("scripts/check-privacy-hygiene.mjs hardening", () => {
 					}),
 				"Corrupt explicit ARCADE_PRIVACY_STORE_DB must fail closed",
 			);
+
+			// SEC-11: NFKC normalization catches NFD-encoded filenames AND NFD-encoded file contents
+			const nfdDir = path.join(tmpDir, "repo-nfd");
+			fs.mkdirSync(nfdDir);
+			const nfkcFilenameTerm = "ÜbungLeak";
+			const nfkcLineTerm = "MünchenLeak";
+			const nfdPath = path.join(nfdDir, `${nfkcFilenameTerm.normalize("NFD")}.txt`);
+			fs.writeFileSync(nfdPath, "clean content\n");
+			let nfdPathErr = "";
+			try {
+				execFileSync(process.execPath, [scriptPath], {
+					env: {
+						...process.env,
+						ARCADE_PRIVACY_SCAN_ROOT: nfdDir,
+						ARCADE_PRIVACY_STORE_DB: dbPath,
+						ARCADE_PRIVACY_EXTRA: `${nfkcFilenameTerm},${nfkcLineTerm}`,
+					},
+					encoding: "utf8",
+					stdio: "pipe",
+				});
+				assert.fail("Expected scanner to catch NFD-encoded filename");
+			} catch (err) {
+				nfdPathErr = String((err as { stderr?: string }).stderr ?? "");
+			}
+			assert.ok(nfdPathErr.includes("forbidden path segment"));
+			assert.ok(!nfdPathErr.includes(nfkcFilenameTerm));
+
+			fs.rmSync(nfdPath);
+			fs.writeFileSync(path.join(nfdDir, "notes.txt"), `Visit ${nfkcLineTerm.normalize("NFD")} soon\n`);
+			let nfdLineErr = "";
+			try {
+				execFileSync(process.execPath, [scriptPath], {
+					env: {
+						...process.env,
+						ARCADE_PRIVACY_SCAN_ROOT: nfdDir,
+						ARCADE_PRIVACY_STORE_DB: dbPath,
+						ARCADE_PRIVACY_EXTRA: `${nfkcFilenameTerm},${nfkcLineTerm}`,
+					},
+					encoding: "utf8",
+					stdio: "pipe",
+				});
+				assert.fail("Expected scanner to catch NFD-encoded file line");
+			} catch (err) {
+				nfdLineErr = String((err as { stderr?: string }).stderr ?? "");
+			}
+			assert.ok(nfdLineErr.includes("learned-privacy-term-#"));
+			assert.ok(!nfdLineErr.includes(nfkcLineTerm));
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}

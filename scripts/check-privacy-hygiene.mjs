@@ -247,17 +247,18 @@ function walk(dir) {
 		if (BINARY_EXTS.has(path.extname(entry.name).toLowerCase())) continue;
 		const rel = path.relative(SCAN_ROOT, full).replaceAll("\\", "/");
 		if (rel === "scripts/check-privacy-hygiene.mjs") continue;
+		const relNorm = rel.normalize("NFKC");
 		for (const rule of FORBIDDEN) {
-			if (rule.re.test(rel)) {
+			if (rule.re.test(relNorm)) {
 				findings.push(`${rel}:0: [${rule.name}] forbidden path segment`);
 			}
 		}
 		const text = fs.readFileSync(full, "utf8");
 		const lines = text.split("\n");
 		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i];
+			const lineNorm = lines[i].normalize("NFKC");
 			for (const rule of FORBIDDEN) {
-				if (rule.re.test(line)) {
+				if (rule.re.test(lineNorm)) {
 					findings.push(`${rel}:${i + 1}: [${rule.name}]`);
 				}
 			}

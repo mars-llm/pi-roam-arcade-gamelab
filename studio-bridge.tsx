@@ -162,7 +162,7 @@ export function KidStatusBanners({
 	if (!liveAlert && !showTwist && !showLimitBanner && !showSurprisePill && !actionError && !currentUpgrade)
 		return null;
 
-	const canRevert = magic.canSend && !creditsDepleted && !magic.actionPending;
+	const canRevert = !magic.actionPending;
 
 	return (
 		<div className={styles.magicWrap} data-arcade-kid-magic="">

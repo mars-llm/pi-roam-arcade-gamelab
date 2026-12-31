@@ -22,7 +22,8 @@ const MIN_CLIP_BYTES = 128;
 export class InstantVoiceCache {
 	#signature = "";
 	#warmingSignature = "";
-	#generation = 0;
+	#warmGen = 0;
+	#decodeGen = 0;
 	#raw = new Map<string, ArrayBuffer>();
 	#decoded = new Map<string, AudioBuffer>();
 	#decoding = new Map<string, Promise<AudioBuffer | undefined>>();
@@ -46,7 +47,8 @@ export class InstantVoiceCache {
 		this.#warmAbort?.abort();
 		const abort = new AbortController();
 		this.#warmAbort = abort;
-		const gen = ++this.#generation;
+		const warmGen = ++this.#warmGen;
+		this.#decodeGen += 1;
 		this.#warmingSignature = sig;
 		this.#raw.clear();
 		this.#decoded.clear();
@@ -61,9 +63,9 @@ export class InstantVoiceCache {
 			const url = `${SAMPLE_PATH}/phrase/${target.workspace}/${target.robot}/${phrase.id}`;
 			const p = fetch(url, { headers, cache: "reload", signal: abort.signal })
 				.then(async (reply) => {
-					if (!reply.ok || abort.signal.aborted || gen !== this.#generation) return undefined;
+					if (!reply.ok || abort.signal.aborted || warmGen !== this.#warmGen) return undefined;
 					const buf = await reply.arrayBuffer();
-					if (abort.signal.aborted || gen !== this.#generation || buf.byteLength <= MIN_CLIP_BYTES)
+					if (abort.signal.aborted || warmGen !== this.#warmGen || buf.byteLength <= MIN_CLIP_BYTES)
 						return undefined;
 					this.#raw.set(phrase.id, buf);
 					return buf;
@@ -80,7 +82,7 @@ export class InstantVoiceCache {
 			let nextIdx = 0;
 			let okCount = 0;
 			const worker = async () => {
-				while (!abort.signal.aborted && gen === this.#generation) {
+				while (!abort.signal.aborted && warmGen === this.#warmGen) {
 					const idx = nextIdx++;
 					const item = items[idx];
 					if (!item) return;
@@ -95,13 +97,18 @@ export class InstantVoiceCache {
 		const rest = this.#phrases.filter((p) => p.category !== "surprise" && p.category !== "ack");
 
 		void (async () => {
-			// Warm surprise + ack fallback first with bounded concurrency so immediate clicks play instantly.
-			let fetched = await runPool(priority, WARM_CONCURRENCY);
-			if (abort.signal.aborted || gen !== this.#generation) return;
-			fetched += await runPool(rest, WARM_CONCURRENCY);
-			if (!abort.signal.aborted && gen === this.#generation) {
-				if (fetched > 0) this.#signature = sig;
-				if (this.#warmingSignature === sig) this.#warmingSignature = "";
+			try {
+				// Warm surprise + ack fallback first with bounded concurrency so immediate clicks play instantly.
+				let fetched = await runPool(priority, WARM_CONCURRENCY);
+				if (abort.signal.aborted || warmGen !== this.#warmGen) return;
+				fetched += await runPool(rest, WARM_CONCURRENCY);
+				if (!abort.signal.aborted && warmGen === this.#warmGen && fetched > 0) {
+					this.#signature = sig;
+				}
+			} finally {
+				if (warmGen === this.#warmGen && this.#warmingSignature === sig) {
+					this.#warmingSignature = "";
+				}
 			}
 		})();
 	}
@@ -110,7 +117,8 @@ export class InstantVoiceCache {
 		category: InstantCategory,
 		context: AudioContext,
 	): Promise<{ readonly phrase: InstantPhrase; readonly buffer: AudioBuffer } | undefined> {
-		const gen = this.#generation;
+		const warmGen = this.#warmGen;
+		const decodeGen = this.#decodeGen;
 		let pool = this.#phrases.filter((p) => p.category === category && this.#raw.has(p.id));
 		if (pool.length === 0) {
 			// If a phrase of this category is actively warming right now (e.g. clicked right after load), wait briefly!
@@ -136,7 +144,7 @@ export class InstantVoiceCache {
 				} finally {
 					clearTimeout(waitTimer);
 				}
-				if (gen !== this.#generation) return undefined;
+				if (warmGen !== this.#warmGen || decodeGen !== this.#decodeGen) return undefined;
 				pool = this.#phrases.filter((p) => p.category === category && this.#raw.has(p.id));
 			}
 		}
@@ -158,7 +166,7 @@ export class InstantVoiceCache {
 			pending = context
 				.decodeAudioData(raw.slice(0))
 				.then((buf) => {
-					if (gen !== this.#generation) return undefined;
+					if (warmGen !== this.#warmGen || decodeGen !== this.#decodeGen) return undefined;
 					this.#decoded.set(chosen.id, buf);
 					return buf;
 				})
@@ -169,17 +177,20 @@ export class InstantVoiceCache {
 			this.#decoding.set(chosen.id, pending);
 		}
 		const buffer = await pending;
-		return buffer && gen === this.#generation ? { phrase: chosen, buffer } : undefined;
+		return buffer && warmGen === this.#warmGen && decodeGen === this.#decodeGen
+			? { phrase: chosen, buffer }
+			: undefined;
 	}
 
 	dropDecoded(): void {
-		this.#generation += 1;
+		this.#decodeGen += 1;
 		this.#decoded.clear();
 		this.#decoding.clear();
 	}
 
 	dispose(): void {
-		this.#generation += 1;
+		this.#warmGen += 1;
+		this.#decodeGen += 1;
 		this.#warmAbort?.abort();
 		this.#warmAbort = undefined;
 		this.#signature = "";

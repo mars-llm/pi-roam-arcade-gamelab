@@ -5,7 +5,13 @@
 // Runs on EVERY `saveGame`, `editGame` (atomically on full post-edit HTML), and `proposeUpgrade` before persisting.
 
 import vm from "node:vm";
-import { detectGameplayFairnessFindings, matchesSandboxTrap, PERF_TRAPS, SANDBOX_TRAPS } from "./audit.ts";
+import {
+	detectGameplayFairnessFindings,
+	extractJsForAudit,
+	matchesSandboxTrap,
+	PERF_TRAPS,
+	SANDBOX_TRAPS,
+} from "./audit.ts";
 import {
 	detectHtmlScriptDefects,
 	extractInlineScripts,
@@ -124,10 +130,11 @@ export function validateGameHtmlOnServer(
 		}
 	}
 
-	// 4. 60-FPS performance guardrails
+	// 4. 60-FPS performance guardrails (run on comment-stripped JS so comments/HTML text never false-positive)
 	if (enforcePerformanceBudget && byteLen > 1500) {
+		const jsCommentsStripped = extractJsForAudit(html, false);
 		for (const trap of PERF_TRAPS) {
-			if (trap.re.test(html)) problems.push(trap.msg);
+			if (trap.re.test(jsCommentsStripped)) problems.push(trap.msg);
 		}
 	}
 

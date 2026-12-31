@@ -230,8 +230,9 @@ export function buildOvernightImprovePrompt({
 
 const STALE_DISPATCH_MS = 15 * 60_000;
 const STALE_BUSY_HARD_CAP_MS = 30 * 60_000;
+const MAX_RESET_FAILURES_PER_WINDOW = 3;
 
-/** Reconciles stale `"dispatched"` overnight rows stranded across server restarts or missed watchdogs (>15 min). */
+/** Reconciles stale `"dispatched"` overnight rows (>15 min) AND expired kept `"overnight"` snapshots (>45 min). */
 export async function reconcileStaleOvernightRuns(
 	runtime: { readonly value: ServerRuntime },
 	studio: StudioId,
@@ -246,6 +247,13 @@ export async function reconcileStaleOvernightRuns(
 	const pendingUpgrades = (await store.upgrades.ofStudio.page({ studio }, 200, ctx)).items.filter(
 		(u) => u.status === "pending",
 	);
+	const gameMetaByKey = new Map<string, { readonly lastRunOutcome: OvernightOutcome }>();
+	const staleRobots = new Set(stale.map((s) => s.robot));
+	for (const robot of staleRobots) {
+		if (allowedRobots !== undefined && !allowedRobots.has(robot)) continue;
+		const metas = (await store.gameMeta.ofRobot.page({ robot }, 200, ctx)).items;
+		for (const m of metas) gameMetaByKey.set(`${robot}\0${m.game}`, { lastRunOutcome: m.lastRunOutcome });
+	}
 	let reconciled = 0;
 	const now = Date.now();
 	for (const item of stale) {
@@ -259,6 +267,15 @@ export async function reconcileStaleOvernightRuns(
 			} catch {
 				runKind = "unknown";
 			}
+		}
+		const meta = gameMetaByKey.get(`${item.robot}\0${item.game}`);
+		if (meta === undefined || meta.lastRunOutcome !== "dispatched") {
+			// Expired kept `"overnight"` snapshot (e.g. after busy timeout) with no pending upgrade:
+			// wait if agent is still busy, otherwise atomically restore `beforeHtml` before deleting the snapshot.
+			if (runKind === "busy") continue;
+			const restored = await store.restoreOvernightSnapshot({ robot: item.robot, game: item.game }, ctx);
+			if (restored) reconciled++;
+			continue;
 		}
 		if (runKind === "busy") {
 			if (now - item.lastRunAt < STALE_BUSY_HARD_CAP_MS) continue;
@@ -612,18 +629,40 @@ export async function applyModelRoutingToLabs(
 	return { updated, skipped };
 }
 
-async function runResetLabContexts(
+export type ContextResetExecution = ContextResetResult & {
+	readonly doneRobotIds: readonly RobotId[];
+	readonly failedRobots: readonly {
+		readonly robot: RobotId;
+		readonly error: string;
+		readonly creditsDepleted: boolean;
+	}[];
+};
+
+export type DailyResetTracker = {
+	readonly doneWindowByRobot: Map<RobotId, string>;
+	readonly failuresByRobot: Map<RobotId, { readonly windowKey: string; count: number }>;
+};
+
+export function createDailyResetTracker(): DailyResetTracker {
+	return {
+		doneWindowByRobot: new Map(),
+		failuresByRobot: new Map(),
+	};
+}
+
+export async function runResetLabContexts(
 	runtime: { readonly value: ServerRuntime },
-	_studio: StudioId,
+	studio: StudioId,
 	filterRobot: RobotId | undefined,
 	ctx: Ctx,
 	allowedRobots?: ReadonlySet<RobotId>,
-): Promise<ContextResetResult & { readonly resetRobotIds: readonly RobotId[] }> {
+): Promise<ContextResetExecution> {
 	const store = await ctx.get(ArcadeStore, {});
 	const allRobots = (await store.robots.all.page({}, 100, ctx)).items;
 	const reset: string[] = [];
 	const skipped: string[] = [];
-	const resetRobotIds: RobotId[] = [];
+	const doneRobotIds: RobotId[] = [];
+	const failedRobots: { readonly robot: RobotId; readonly error: string; readonly creditsDepleted: boolean }[] = [];
 	for (const r of allRobots) {
 		if (filterRobot !== undefined && r.robot !== filterRobot) continue;
 		if (allowedRobots !== undefined && !allowedRobots.has(r.robot)) continue;
@@ -639,50 +678,106 @@ async function runResetLabContexts(
 				skipped.push(`${safeChild} (busy)`);
 				continue;
 			}
+			// Brand-new / empty lab with no conversation yet: skip `ctrl.send` (do not burn LLM turns!) and mark window done.
+			if (info.mainConversation === null) {
+				skipped.push(`${safeChild} (no conversation yet)`);
+				doneRobotIds.push(r.robot);
+				continue;
+			}
 			const gamesCount = (await store.gameMeta.ofRobot.page({ robot: r.robot }, 200, ctx)).items.length;
 			const instructions = `Keep only active game themes, child preferences, and the fact that ${gamesCount} games are stored safely in ArcadeStore for ${safeRobotName}. Drop old build transcripts and verbose tool outputs.`;
 			const summary = `[Arcade GameLab Zero-Loss Daily Fresh Context] Start a clean conversation context for ${safeRobotName} (${gamesCount} games stored safely in ArcadeStore).`;
-			await runtime.value.host.root(async (root) => {
-				let compacted = false;
-				if (info.mainConversation !== null) {
-					const conv = await root.get(AgentConversation, {
-						session: r.session as SessionId,
-						conversation: info.mainConversation,
-					});
-					if (conv.compact) {
-						try {
-							await conv.compact({ instructions }, root);
-							compacted = true;
-						} catch (err) {
-							const msg = err instanceof Error ? err.message : String(err);
-							if (/nothing to compact|already running/i.test(msg)) {
-								compacted = true;
-							} else {
-								throw err;
-							}
-						}
+			const outcome = await runtime.value.host.root<"done" | "busy">(async (root) => {
+				const conv = await root.get(AgentConversation, {
+					session: r.session as SessionId,
+					conversation: info.mainConversation!,
+				});
+				if (conv.compact) {
+					try {
+						await conv.compact({ instructions }, root);
+						return "done";
+					} catch (err) {
+						const msg = err instanceof Error ? err.message : String(err);
+						if (/nothing to compact/i.test(msg)) return "done";
+						if (/already running/i.test(msg)) return "busy";
+						throw err;
 					}
 				}
-				if (!compacted) {
-					const ctrl = await root.get(SessionControl, { session: r.session as SessionId });
-					await ctrl.send(
-						{
-							text: summary,
-							author: { kind: "plugin", plugin: arcadePlugin.name, name: "Arcade Context Reset" },
-							whenBusy: "followUp",
-							requestId: `reset-${Date.now()}-${r.robot}-${crypto.randomUUID().slice(0, 6)}`,
-						},
-						root,
-					);
-				}
+				const ctrl = await root.get(SessionControl, { session: r.session as SessionId });
+				await ctrl.send(
+					{
+						text: summary,
+						author: { kind: "plugin", plugin: arcadePlugin.name, name: "Arcade Context Reset" },
+						whenBusy: "followUp",
+						requestId: `reset-${Date.now()}-${r.robot}-${crypto.randomUUID().slice(0, 6)}`,
+					},
+					root,
+				);
+				return "done";
 			}, ctx);
+			if (outcome === "busy") {
+				skipped.push(`${safeChild} (busy)`);
+				continue;
+			}
 			reset.push(safeChild);
-			resetRobotIds.push(r.robot);
+			doneRobotIds.push(r.robot);
 		} catch (err) {
-			skipped.push(`${safeChild} (${err instanceof Error ? err.message : String(err)})`);
+			if (isHostClosedError(err)) throw err;
+			const msg = err instanceof Error ? err.message : String(err);
+			const classified = classifyModelError(msg);
+			await store.reportProviderError({ studio, robot: r.robot, detail: msg }, ctx).catch(() => {});
+			failedRobots.push({ robot: r.robot, error: msg, creditsDepleted: classified.code === "credits_depleted" });
+			skipped.push(`${safeChild} (${msg})`);
 		}
 	}
-	return { reset, skipped, resetRobotIds };
+	return { reset, skipped, doneRobotIds, failedRobots };
+}
+
+export async function runScheduledDailyReset(
+	tracker: DailyResetTracker,
+	runtime: { readonly value: ServerRuntime },
+	studioId: StudioId,
+	resetWindowKey: string,
+	root: Ctx,
+	state: AutomationState = { disposed: false },
+): Promise<ContextResetExecution | null> {
+	const store = await root.get(ArcadeStore, {});
+	const allRobots = (await store.robots.all.page({}, 100, root)).items;
+	const activeIds = new Set(allRobots.map((r) => r.robot));
+	for (const id of tracker.doneWindowByRobot.keys()) {
+		if (!activeIds.has(id)) tracker.doneWindowByRobot.delete(id);
+	}
+	for (const [id, entry] of tracker.failuresByRobot) {
+		if (!activeIds.has(id) || entry.windowKey !== resetWindowKey) {
+			tracker.failuresByRobot.delete(id);
+		}
+	}
+	const dueRobots = new Set(
+		allRobots.filter((r) => tracker.doneWindowByRobot.get(r.robot) !== resetWindowKey).map((r) => r.robot),
+	);
+	if (dueRobots.size === 0 || state.disposed) return null;
+	const res = await runResetLabContexts(runtime, studioId, undefined, root, dueRobots);
+	for (const robotId of res.doneRobotIds) {
+		tracker.doneWindowByRobot.set(robotId, resetWindowKey);
+		tracker.failuresByRobot.delete(robotId);
+	}
+	for (const failed of res.failedRobots) {
+		if (failed.creditsDepleted) {
+			// Abort immediately on HTTP 402 credits depleted — zero further retries in this window.
+			tracker.doneWindowByRobot.set(failed.robot, resetWindowKey);
+			tracker.failuresByRobot.delete(failed.robot);
+			continue;
+		}
+		const prev = tracker.failuresByRobot.get(failed.robot);
+		const nextCount = prev?.windowKey === resetWindowKey ? prev.count + 1 : 1;
+		if (nextCount >= MAX_RESET_FAILURES_PER_WINDOW) {
+			tracker.doneWindowByRobot.set(failed.robot, resetWindowKey);
+			tracker.failuresByRobot.delete(failed.robot);
+		} else {
+			tracker.failuresByRobot.set(failed.robot, { windowKey: resetWindowKey, count: nextCount });
+		}
+	}
+	return res;
 }
 
 export async function resetLabContexts(
@@ -705,7 +800,7 @@ export function serveScheduler(
 	contribute(host, arcadePlugin.id("scheduler"), (self) => {
 		const runtime = self.registry(ServerRuntime);
 		let inFlight = false;
-		const lastResetWindowByRobot = new Map<RobotId, string>();
+		const resetTracker = createDailyResetTracker();
 		const shutdown = () => {
 			if (state.disposed) return;
 			state.disposed = true;
@@ -721,7 +816,7 @@ export function serveScheduler(
 					if (state.disposed) return;
 					const { studioId, settings } = await activeStudioSettings(root);
 					if (studioId === null || state.disposed) return;
-					// Always reconcile stranded "dispatched" overnight runs (>15 min, e.g. after server restart).
+					// Always reconcile stranded "dispatched" overnight runs (>15 min) & expired kept snapshots (>45 min).
 					await reconcileStaleOvernightRuns(runtime, studioId, root).catch(() => {});
 					if (state.disposed) return;
 					const { schedule } = settings;
@@ -740,23 +835,7 @@ export function serveScheduler(
 							schedule.dailyResetHour,
 							schedule.dailyResetMinute,
 						);
-						const store = await root.get(ArcadeStore, {});
-						const allRobots = (await store.robots.all.page({}, 100, root)).items;
-						const activeIds = new Set(allRobots.map((r) => r.robot));
-						for (const id of lastResetWindowByRobot.keys()) {
-							if (!activeIds.has(id)) lastResetWindowByRobot.delete(id);
-						}
-						const dueRobots = new Set(
-							allRobots
-								.filter((r) => lastResetWindowByRobot.get(r.robot) !== resetWindowKey)
-								.map((r) => r.robot),
-						);
-						if (dueRobots.size > 0 && !state.disposed) {
-							const res = await runResetLabContexts(runtime, studioId, undefined, root, dueRobots);
-							for (const robotId of res.resetRobotIds) {
-								lastResetWindowByRobot.set(robotId, resetWindowKey);
-							}
-						}
+						await runScheduledDailyReset(resetTracker, runtime, studioId, resetWindowKey, root, state);
 					}
 				}, BACKGROUND_CONTEXT)
 				.catch((err) => {

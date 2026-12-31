@@ -233,7 +233,7 @@ function KidScreen({
 		setDrawerOpen(false);
 		const opener = drawerOpenerRef.current;
 		drawerOpenerRef.current = null;
-		opener?.focus();
+		if (opener?.isConnected) opener.focus();
 	}, []);
 
 	const show = useCallback(
@@ -287,7 +287,14 @@ function KidScreen({
 		} else if (prev !== null) {
 			const opener = playerOpenerRef.current;
 			playerOpenerRef.current = null;
-			opener?.focus?.();
+			const drawerOpener = drawerOpenerRef.current;
+			drawerOpenerRef.current = null;
+			const target = opener?.isConnected
+				? opener
+				: drawerOpener?.isConnected
+					? drawerOpener
+					: document.querySelector<HTMLElement>("[data-shelf-manage]");
+			target?.focus?.();
 		}
 		setRestartSeq(0);
 	}, [showing]);

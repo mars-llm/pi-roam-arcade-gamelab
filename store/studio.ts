@@ -83,6 +83,7 @@ const MAX_IDEAS_PER_STUDIO = 300;
 const MAX_PREFERENCES_PER_STUDIO = 400;
 const ACTIVE_SURPRISE_WINDOW_MS = 4 * 60_000;
 const OVERNIGHT_SNAPSHOT_SLOT = "overnight";
+const OVERNIGHT_SNAPSHOT_GRACE_MS = 45 * 60_000;
 
 function definedPatch<T extends object>(changes: T): Partial<T> {
 	return Object.fromEntries(Object.entries(changes).filter(([, v]) => v !== undefined)) as Partial<T>;
@@ -551,7 +552,9 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 
 		staleOvernightRuns: ({ maxAgeMs }: { maxAgeMs: number }, ctx: Ctx) =>
 			self.tx(async (tx) => {
-				const cutoff = Date.now() - Math.max(0, maxAgeMs);
+				const now = Date.now();
+				const cutoff = now - Math.max(0, maxAgeMs);
+				const snapshotGraceCutoff = now - Math.max(Math.max(0, maxAgeMs), OVERNIGHT_SNAPSHOT_GRACE_MS);
 				const dispatched = (
 					await tx.page(
 						games,
@@ -560,12 +563,16 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 					)
 				).items;
 				const stale: { robot: RobotId; game: GameId; dateKey: string; lastRunAt: EpochMs }[] = [];
+				const seenKeys = new Set<string>();
 				for (const g of dispatched) {
 					if (g.lastRunAt <= cutoff) {
 						stale.push({ robot: g.robot, game: g.game, dateKey: g.lastRunDateKey, lastRunAt: g.lastRunAt });
+						seenKeys.add(`${g.robot}\0${g.game}`);
 					}
 				}
-				// Clean up orphaned overnight snapshots whose game is gone or no longer dispatched.
+				// Preserve kept `"overnight"` snapshots across a 45-min grace window (> STALE_BUSY_HARD_CAP_MS),
+				// and surface expired non-dispatched snapshots without pending upgrades so reconciliation can atomically
+				// restore `beforeHtml` once the agent is idle/failed instead of leaking partial edits.
 				const snaps = (
 					await tx.page(
 						upgradeSnapshots,
@@ -574,10 +581,40 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 					)
 				).items;
 				for (const s of snaps) {
-					if (s.createdAt > cutoff) continue;
 					const gRow = await tx.get(games, { robot: s.robot, game: s.game });
-					if (gRow === undefined || gRow.lastRunOutcome !== "dispatched") {
+					if (gRow === undefined) {
 						tx.delete(upgradeSnapshots, { robot: s.robot, game: s.game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+						continue;
+					}
+					if (gRow.lastRunOutcome === "dispatched") continue;
+					if (gRow.lastRunOutcome === "succeeded") {
+						if (s.createdAt <= cutoff) {
+							tx.delete(upgradeSnapshots, { robot: s.robot, game: s.game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+						}
+						continue;
+					}
+					// Kept snapshot (e.g. `failed_error` after busy timeout): keep intact during the grace window.
+					if (s.createdAt > snapshotGraceCutoff) continue;
+					const gameUpgrades = (
+						await tx.page(
+							upgrades,
+							query(Upgrades).where((u) => and(eq(u.robot, s.robot), eq(u.game, s.game))),
+							200,
+						)
+					).items;
+					if (gameUpgrades.some((u) => u.status === "pending")) {
+						tx.delete(upgradeSnapshots, { robot: s.robot, game: s.game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+						continue;
+					}
+					const key = `${s.robot}\0${s.game}`;
+					if (!seenKeys.has(key)) {
+						seenKeys.add(key);
+						stale.push({
+							robot: s.robot,
+							game: s.game,
+							dateKey: gRow.lastRunDateKey,
+							lastRunAt: s.createdAt,
+						});
 					}
 				}
 				return stale;
@@ -648,8 +685,20 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 		restoreOvernightSnapshot: ({ robot, game }: { robot: RobotId; game: GameId }, ctx: Ctx) =>
 			self.tx(async (tx) => {
 				const snap = await tx.get(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
-				if (snap === undefined || snap.beforeHtml === "") return false;
+				if (snap === undefined) return false;
 				const gRow = await tx.get(games, { robot, game });
+				const gameUpgrades = (
+					await tx.page(
+						upgrades,
+						query(Upgrades).where((u) => and(eq(u.robot, robot), eq(u.game, game))),
+						200,
+					)
+				).items;
+				const hasPending = gameUpgrades.some((u) => u.status === "pending");
+				if (hasPending || gRow?.lastRunOutcome === "succeeded" || snap.beforeHtml === "") {
+					tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+					return false;
+				}
 				if (gRow !== undefined && gRow.html !== snap.beforeHtml) {
 					tx.update(
 						games,

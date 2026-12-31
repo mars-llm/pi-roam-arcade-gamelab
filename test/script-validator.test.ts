@@ -305,4 +305,52 @@ describe("script-validator.ts & server-validator.ts", () => {
 		assert.equal(hasRealVisualAssets(dataSvgGame, false), true);
 		assert.equal(hasRealVisualAssets(dataSvgGame, true), false);
 	});
+
+	it("shares canonical HTML5 parsing in scanHtmlScripts (SEC-01) and runs PERF_TRAPS on comment-stripped JS (SEC-10)", () => {
+		// SEC-01: Attribute smuggling (`title=" src=1"`, `title=" type=text/plain"`) must NOT skip inline script validation
+		const srcSmuggle = `<!doctype html><html><body><script title=" src=1">const a = b; const b = 1;</script></body></html>`;
+		assert.equal(extractInlineScripts(srcSmuggle).length, 1);
+		assert.ok(detectHtmlScriptDefects(srcSmuggle).some((d) => d.kind === "tdz"));
+		assert.ok(validateGameHtmlOnServer(srcSmuggle)?.includes("Temporal Dead Zone"));
+
+		const typeSmuggle = `<!doctype html><html><body><script title=" type=text/plain">function bad( {</script></body></html>`;
+		assert.equal(extractInlineScripts(typeSmuggle).length, 1);
+		assert.equal(checkScriptsSyntaxV8(typeSmuggle).length, 1);
+		assert.ok(validateGameHtmlOnServer(typeSmuggle)?.includes("SyntaxError"));
+
+		// SEC-01: Abrupt-closing HTML5 comments (`<!-->`, `<!--->`) and unquoted attrs with quotes (`data-x=a'b`)
+		const abruptTdz = `<!doctype html><html><body><!--><script>const a = b; const b = 1;</script></body></html>`;
+		assert.equal(extractInlineScripts(abruptTdz).length, 1);
+		assert.ok(detectHtmlScriptDefects(abruptTdz).some((d) => d.kind === "tdz"));
+
+		const abruptSyntax = `<!doctype html><html><body><!---><script>function bad( {</script></body></html>`;
+		assert.equal(checkScriptsSyntaxV8(abruptSyntax).length, 1);
+
+		const unquotedQuoteAttr = `<!doctype html><html><body><script data-x=a'b>const a = b; const b = 1;</script></body></html>`;
+		assert.equal(extractInlineScripts(unquotedQuoteAttr).length, 1);
+		assert.ok(detectHtmlScriptDefects(unquotedQuoteAttr).some((d) => d.kind === "tdz"));
+
+		// SEC-01: Raw text elements (`<textarea>`, `<title>`, `<xmp>`) containing `<script>` must NOT false-positive
+		const rawElems = `<!doctype html><html><head><title><script>broken(</script></title></head><body><textarea><script>broken(</script></textarea><xmp><script>broken(</script></xmp><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.equal(extractInlineScripts(rawElems).length, 1);
+		assert.deepEqual(checkScriptsSyntaxV8(rawElems), []);
+		assert.equal(validateGameHtmlOnServer(rawElems), null);
+
+		// SEC-10: PERF_TRAPS must ignore JS comments and non-script HTML prose while still catching real active traps
+		const commentedPerf = `<!doctype html><html><body><p>Never use ctx.filter = "blur(4px)" or setInterval(fn, 10)</p><canvas id="c"></canvas><script>
+			// avoid ctx.filter = "blur(4px)" and /* nested */
+			/* also avoid setInterval(tick, 10) */
+			${"// safe padding line\n".repeat(120)}
+			function tick() { requestAnimationFrame(tick); }
+			requestAnimationFrame(tick);
+		</script></body></html>`;
+		assert.ok(Buffer.byteLength(commentedPerf, "utf8") > 1500);
+		assert.equal(validateGameHtmlOnServer(commentedPerf), null);
+
+		const activePerfSmuggled = `<!doctype html><html><body><canvas id="c"></canvas><script title=" src=1">
+			${"// padding\n".repeat(150)}
+			function draw(ctx) { ctx.filter = "blur(4px)"; requestAnimationFrame(() => draw(ctx)); }
+		</script></body></html>`;
+		assert.ok(validateGameHtmlOnServer(activePerfSmuggled)?.includes("blur"));
+	});
 });

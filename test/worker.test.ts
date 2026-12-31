@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { agentTool, BACKGROUND_CONTEXT as context, until, Workspace } from "@earendil-works/pi-roam/v1";
+import { agentTool, BACKGROUND_CONTEXT as context, type SessionId, until, Workspace } from "@earendil-works/pi-roam/v1";
 import { OneThing } from "@earendil-works/pi-roam/v1/server";
 import { type KindServer, kindServer, within } from "@earendil-works/pi-roam/v1/testing";
 import { type RobotId, RobotKind, type StudioId, StudioKind } from "../contract.ts";
@@ -256,5 +256,73 @@ describe("worker.ts", () => {
 			assert.ok(sUnlimited.includes("pixel/cute-critters-sky"));
 			assert.ok(sUnlimited.includes("pixel/underwater-diving"));
 		}, context);
+	});
+
+	it("exposes CSP-public assetBaseUrl while redacting assetApiUrl so agents see extCatalogActive === true (SEC-02)", async () => {
+		const studio = await k.host.root(async (ctx) => {
+			const seeded = await ctx.get(OneThing, { kind: StudioKind.name });
+			await until(seeded.thing, (id) => id !== "", within("seeded studio", ctx));
+			const studioId = seeded.thing.value as StudioId;
+			const sRef = await ctx.get(StudioKind.contract, { workspace: k.pi, thing: studioId });
+			await sRef.updateSettings!(
+				{ sidecars: { assetApiUrl: "http://127.0.0.1:8012/api", assetBaseUrl: "/assets" } },
+				ctx,
+			);
+			return studioId;
+		}, context);
+
+		const session = "sec02-agent-session" as SessionId;
+		const labWs = await k.workspace(session);
+
+		// Agent (non-root) caller holds StudioKind inside its child lab workspace:
+		// internal `assetApiUrl` MUST remain redacted (""), while `assetBaseUrl` ("/assets") IS exposed!
+		await k.holding({ kind: "worker", session }, labWs, studio, async (ref, ctx) => {
+			await until(
+				ref.settings!,
+				(s) => s !== undefined && s.sidecars.assetBaseUrl === "/assets",
+				within("redacted studio settings for agent", ctx),
+			);
+			assert.equal(ref.settings!.value.sidecars.assetApiUrl, "", "assetApiUrl must remain redacted for agents");
+			assert.equal(
+				ref.settings!.value.sidecars.assetBaseUrl,
+				"/assets",
+				"CSP-public assetBaseUrl must be exposed when assetApiUrl is configured",
+			);
+			const rendered =
+				(await studioPromptSection([{ thing: studio, name: "Studio", from: null, ref } as never]).render(
+					{} as never,
+					ctx,
+				)) ?? "";
+			assert.ok(
+				rendered.includes("External CC0 asset catalog IS ACTIVE at `/assets`"),
+				"Agents must see extCatalogActive === true in studioPromptSection",
+			);
+			assert.ok(
+				rendered.includes("gamelab-kit.min.js"),
+				"Agents must see gamelab-kit.min.js when catalog is active",
+			);
+		});
+
+		// When assetApiUrl is cleared (sidecar disabled), redacted callers must see assetBaseUrl === "" and Zero-Sidecar mode
+		await k.host.root(async (ctx) => {
+			const sRef = await ctx.get(StudioKind.contract, { workspace: k.pi, thing: studio });
+			await sRef.updateSettings!({ sidecars: { assetApiUrl: "", assetBaseUrl: "/assets" } }, ctx);
+		}, context);
+
+		await k.holding({ kind: "worker", session }, labWs, studio, async (ref, ctx) => {
+			await until(
+				ref.settings!,
+				(s) => s !== undefined && s.sidecars.assetBaseUrl === "",
+				within("disabled sidecar settings for agent", ctx),
+			);
+			assert.equal(ref.settings!.value.sidecars.assetApiUrl, "");
+			assert.equal(ref.settings!.value.sidecars.assetBaseUrl, "");
+			const rendered =
+				(await studioPromptSection([{ thing: studio, name: "Studio", from: null, ref } as never]).render(
+					{} as never,
+					ctx,
+				)) ?? "";
+			assert.ok(rendered.includes("Zero-Sidecar mode"));
+		});
 	});
 });

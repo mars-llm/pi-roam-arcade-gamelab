@@ -4,8 +4,10 @@
 // capture policy, answer extraction, and app route parsing/formatting.
 
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { describe, it } from "node:test";
-import { BACKGROUND_CONTEXT } from "@earendil-works/pi-roam/v1";
+import { BACKGROUND_CONTEXT, type Ctx, type WorkspaceId } from "@earendil-works/pi-roam/v1";
+import type { HttpRequest } from "@earendil-works/pi-roam/v1/server";
 import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { DEFAULT_VOICE_PROFILE, type GameId } from "../contract.ts";
 import { LAB_SETTINGS, LAB_STUDIO, labRoute, MAIN } from "../lab-route.ts";
@@ -19,7 +21,7 @@ import { bargeInPhase, echoCancellationFor } from "../voice/policy.ts";
 import { AGENT_AUDIO, HUMAN_AUDIO, parseRoomFrame } from "../voice/protocol.ts";
 import { normalizeForTts, SpeechChunker } from "../voice/speech-text.ts";
 import { isTransient, PendingTranscripts, voiceMessage } from "../voice/transcripts.ts";
-import { createSafeWsDispatcher, truncateCloseReason } from "../voice.ts";
+import { bridge, createSafeWsDispatcher, truncateCloseReason } from "../voice.ts";
 
 function deferred<T = void>(): {
 	readonly promise: Promise<T>;
@@ -1051,6 +1053,357 @@ describe("voice/playback.ts, voice/instant-cache.ts & voice.ts helpers", () => {
 		);
 		const err = await gotError.promise;
 		assert.equal((err as { code?: string }).code, "ERR_SSRF_BLOCKED");
+	});
+
+	it("re-arms suspended watchdog on resume, keeps running audio alive, and retains/cleans #refTap (VP-02 & VP-04)", () => {
+		type FakeTap = {
+			onaudioprocess:
+				| ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array; sampleRate: number } }) => void)
+				| null;
+			disconnected: boolean;
+		};
+		const tapNodes: FakeTap[] = [];
+		const stoppedSources: number[] = [];
+		class SuspendedAwareAudioContext {
+			state: AudioContextState = "suspended";
+			onstatechange: (() => void) | null = null;
+			currentTime = 0;
+			destination = { connect() {}, disconnect() {} };
+			async resume() {}
+			async close() {
+				this.state = "closed";
+			}
+			createGain() {
+				return {
+					gain: { value: 1, cancelScheduledValues() {}, setValueAtTime() {}, linearRampToValueAtTime() {} },
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createBiquadFilter() {
+				return { type: "highpass", frequency: { value: 0 }, connect() {}, disconnect() {} };
+			}
+			createDynamicsCompressor() {
+				return {
+					threshold: { value: 0 },
+					knee: { value: 0 },
+					ratio: { value: 0 },
+					attack: { value: 0 },
+					release: { value: 0 },
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createScriptProcessor() {
+				const tap = {
+					onaudioprocess: null as
+						| ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array; sampleRate: number } }) => void)
+						| null,
+					disconnected: false,
+					connect() {},
+					disconnect() {
+						tap.disconnected = true;
+					},
+				};
+				tapNodes.push(tap);
+				return tap;
+			}
+			createBufferSource() {
+				return {
+					buffer: null as unknown,
+					onended: null as (() => void) | null,
+					connect() {},
+					disconnect() {},
+					start() {},
+					stop() {
+						stoppedSources.push(1);
+					},
+				};
+			}
+		}
+
+		const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+		const scheduled: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+		const origSetTimeout = globalThis.setTimeout;
+		const origClearTimeout = globalThis.clearTimeout;
+		(globalThis as { setTimeout: unknown }).setTimeout = (fn: () => void, ms = 0) => {
+			const entry = { fn, ms, cleared: false };
+			scheduled.push(entry);
+			return entry as unknown as ReturnType<typeof setTimeout>;
+		};
+		(globalThis as { clearTimeout: unknown }).clearTimeout = (id?: ReturnType<typeof setTimeout>) => {
+			const entry = id as unknown as { cleared?: boolean } | undefined;
+			if (entry) entry.cleared = true;
+		};
+		(globalThis as { AudioContext: unknown }).AudioContext = SuspendedAwareAudioContext;
+		try {
+			const stalled: AudioContext[] = [];
+			const playbackAudio: Array<{ samples: Float32Array; rate: number }> = [];
+			const pb = new SpeechPlayback({
+				log: () => {},
+				setMicInputBlockedUntil: () => {},
+				onSpeakingChange: () => {},
+				onPlaybackAudio: (samples, rate) => playbackAudio.push({ samples, rate }),
+				onStalled: (ctx) => stalled.push(ctx),
+				onContextState: () => {},
+			});
+
+			// VP-02 Case 1: ctx resumes and fires onstatechange -> re-arms full duration + margin instead of 1500 ms
+			pb.startPcmStream(24000);
+			const ctx = pb.existingContext as unknown as SuspendedAwareAudioContext;
+			pb.pushAudioBuffer({ sampleRate: 24000, length: 72000, duration: 3.0 } as AudioBuffer);
+			const watchdogs1 = () => scheduled.filter((s) => s.ms >= 1500);
+			assert.equal(watchdogs1().length, 1);
+			assert.equal(watchdogs1()[0]!.ms, 1500);
+			ctx.state = "running";
+			ctx.onstatechange?.();
+			assert.equal(watchdogs1()[0]!.cleared, true, "onstatechange must cancel suspended 1500 ms timer");
+			assert.equal(watchdogs1().length, 2);
+			assert.ok(watchdogs1()[1]!.ms >= 5000, `expected >= 5000 ms watchdog, got ${watchdogs1()[1]!.ms}`);
+			assert.equal(pb.speaking, true);
+			assert.equal(stalled.length, 0);
+
+			// VP-04: #refTap forwards playback samples while active and is cleared/disconnected on close()
+			assert.equal(tapNodes.length, 1);
+			assert.equal(typeof tapNodes[0]!.onaudioprocess, "function");
+			tapNodes[0]!.onaudioprocess?.({
+				inputBuffer: { getChannelData: () => new Float32Array([0.5, -0.5]), sampleRate: 24000 },
+			});
+			assert.equal(playbackAudio.length, 1);
+			assert.equal(playbackAudio[0]!.rate, 24000);
+			pb.cancelSpeechForBargeIn();
+
+			// VP-02 Case 2: ctx transitions to "running" WITHOUT onstatechange -> 1500 ms callback re-arms instead
+			ctx.state = "suspended";
+			scheduled.length = 0;
+			pb.startPcmStream(24000);
+			pb.pushAudioBuffer({ sampleRate: 24000, length: 72000, duration: 3.0 } as AudioBuffer);
+			assert.equal(watchdogs1()[0]!.ms, 1500);
+			ctx.state = "running";
+			watchdogs1()[0]!.fn();
+			assert.equal(pb.speaking, true, "must NOT tear down running utterance at 1500 ms");
+			assert.equal(stalled.length, 0);
+			assert.equal(watchdogs1().length, 2);
+			assert.ok(watchdogs1()[1]!.ms >= 5000);
+			pb.cancelSpeechForBargeIn();
+
+			// VP-02 Case 3: ctx remains suspended -> 1500 ms watchdog DOES trigger teardown and onStalled
+			ctx.state = "suspended";
+			scheduled.length = 0;
+			pb.startPcmStream(24000);
+			pb.pushAudioBuffer({ sampleRate: 24000, length: 72000, duration: 3.0 } as AudioBuffer);
+			watchdogs1()[0]!.fn();
+			assert.equal(pb.speaking, false);
+			assert.equal(stalled.length, 1);
+			assert.ok(stoppedSources.length >= 1);
+
+			pb.close();
+			assert.equal(tapNodes[0]!.onaudioprocess, null, "close() must clear tap.onaudioprocess");
+			assert.equal(tapNodes[0]!.disconnected, true, "close() must disconnect #refTap");
+		} finally {
+			(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+			globalThis.setTimeout = origSetTimeout;
+			globalThis.clearTimeout = origClearTimeout;
+		}
+	});
+
+	it("keeps InstantVoiceCache warm alive across mid-warm dropDecoded() and clears #warmingSignature (VP-03)", async () => {
+		const prevFetch = globalThis.fetch;
+		let mode: "gated" | "503" | "200" = "gated";
+		const fetchGate = deferred<void>();
+		let fetchCalls = 0;
+		const inflightFetches = new Set<Promise<Response>>();
+		globalThis.fetch = (() => {
+			fetchCalls += 1;
+			const p = (async () => {
+				if (mode === "gated") {
+					await fetchGate.promise;
+					return new Response(new Uint8Array(256), { status: 200 });
+				}
+				if (mode === "503") return new Response(null, { status: 503 });
+				return new Response(new Uint8Array(256), { status: 200 });
+			})();
+			inflightFetches.add(p);
+			void p.finally(() => inflightFetches.delete(p));
+			return p;
+		}) as typeof fetch;
+		try {
+			const cache = new InstantVoiceCache();
+			const target = {
+				workspace: "ws-vp03" as WorkspaceId,
+				robot: "r-vp03" as import("../contract.ts").RobotId,
+				ageBand: "young" as const,
+				voice: { engine: "supertonic", voice: "v1", speed: 1 },
+				language: "en",
+			};
+			const fakeCtx = {
+				decodeAudioData: async () => ({ duration: 0.4 }) as AudioBuffer,
+			} as unknown as AudioContext;
+
+			// 1. Mid-warm dropDecoded() must NOT abort warm() or lock out #warmingSignature
+			cache.warm(target);
+			cache.dropDecoded();
+			fetchGate.resolve();
+			const picked = await cache.pick("surprise", fakeCtx);
+			assert.ok(picked !== undefined, "warm() must survive mid-warm dropDecoded() and populate clips");
+
+			// Mid-decode dropDecoded() rejects stale decode while keeping raw clips usable for the next pick()
+			const decodeGate = deferred<AudioBuffer>();
+			const gatedCtx = {
+				decodeAudioData: () => decodeGate.promise,
+			} as unknown as AudioContext;
+			const staleDecode = cache.pick("ack", gatedCtx);
+			cache.dropDecoded();
+			decodeGate.resolve({ duration: 0.4 } as AudioBuffer);
+			assert.equal(await staleDecode, undefined, "dropDecoded() must still reject in-flight decodeAudioData()");
+			assert.ok((await cache.pick("surprise", fakeCtx)) !== undefined, "raw clips must survive dropDecoded()");
+
+			// 2. Wait for all failed 503 fetches to drain, then verify #warmingSignature cleared in finally so retry runs
+			cache.dispose();
+			mode = "503";
+			cache.warm(target);
+			while (inflightFetches.size > 0) {
+				await Promise.allSettled([...inflightFetches]);
+				await new Promise((r) => setTimeout(r, 0));
+			}
+			const callsAfterFail = fetchCalls;
+			mode = "200";
+			cache.warm(target);
+			const retried = await cache.pick("surprise", fakeCtx);
+			assert.ok(fetchCalls > callsAfterFail, "failed warm must clear #warmingSignature in finally so retry runs");
+			assert.ok(retried !== undefined);
+			cache.dispose();
+		} finally {
+			globalThis.fetch = prevFetch;
+		}
+	});
+
+	it("aborts/closes upstream WebSocket when client disconnects before or during withToken (VP-01)", async () => {
+		class FakeBridgeSocket extends EventEmitter {
+			readonly OPEN = 1;
+			readyState = 1;
+			closedCalls: Array<{ code?: number; reason?: string }> = [];
+			send() {}
+			close(code?: number, reason?: string) {
+				this.readyState = 3;
+				this.closedCalls.push({ code, reason });
+				this.emit("close");
+			}
+		}
+
+		let wsCreated = 0;
+		const createdUpstream: Array<{ closeCalls: number; readyState: number }> = [];
+		let onConstruct: (() => void) | undefined;
+		class FakeUpstreamWs {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readyState = 0;
+			binaryType = "arraybuffer";
+			bufferedAmount = 0;
+			closeCalls = 0;
+			constructor() {
+				wsCreated += 1;
+				createdUpstream.push(this);
+				onConstruct?.();
+			}
+			addEventListener() {}
+			send() {}
+			close() {
+				this.closeCalls += 1;
+				this.readyState = 3;
+			}
+		}
+
+		const prevWs = globalThis.WebSocket;
+		(globalThis as { WebSocket: unknown }).WebSocket = FakeUpstreamWs;
+		try {
+			const makeCtx = (person: string) =>
+				({
+					principal: { kind: "person", person },
+				}) as unknown as Ctx;
+			const makeReq = (robot: string) =>
+				({
+					params: { workspace: "ws-vp01", robot },
+				}) as unknown as HttpRequest;
+			const baseDeps = {
+				authorize: async () => ({ ref: {} as never, canParticipate: true }),
+				speechAt: async () => ({ speech: "sp1", url: "https://speech.example", token: "tok" }),
+				resolveSafeOutboundUrl: async (url: string) => url,
+				personName: async () => "Kid",
+				abortWhenLost: () => {},
+			};
+
+			// Case 1: Client disconnects while withToken is awaiting secret lookup -> must throw BEFORE new WebSocket(...)
+			const lookupEntered = deferred<void>();
+			const secretGate = deferred<void>();
+			const sock1 = new FakeBridgeSocket();
+			const bridge1 = bridge(sock1, makeReq("r-vp01-a"), makeCtx("p-vp01-a"), {
+				...baseDeps,
+				withToken: async (_speech, _ctx, use) => {
+					lookupEntered.resolve();
+					await secretGate.promise;
+					return use("secret-token");
+				},
+			});
+			await lookupEntered.promise;
+			sock1.close(1000, "bye");
+			secretGate.resolve();
+			await bridge1;
+			assert.equal(wsCreated, 0, "must abort before constructing WebSocket when client already closed");
+
+			// Verify quota was cleanly released (4 subsequent early-closed connections all enter withToken, never 1013)
+			for (let i = 0; i < 4; i++) {
+				let tokenEntered = false;
+				const s = new FakeBridgeSocket();
+				await bridge(s, makeReq("r-vp01-a"), makeCtx("p-vp01-a"), {
+					...baseDeps,
+					withToken: async (_speech, _ctx, use) => {
+						tokenEntered = true;
+						s.close(1000, "loop");
+						return use("secret-token");
+					},
+				});
+				assert.equal(tokenEntered, true, `iteration ${i} must not leak quota slot`);
+			}
+			assert.equal(wsCreated, 0);
+
+			// Case 2: Client closes inside new WebSocket(...) BEFORE attachUpstream -> post-await MUST close liveUpstream!
+			const sock2 = new FakeBridgeSocket();
+			onConstruct = () => {
+				onConstruct = undefined;
+				sock2.close(1000, "race");
+			};
+			await bridge(sock2, makeReq("r-vp01-b"), makeCtx("p-vp01-b"), {
+				...baseDeps,
+				withToken: async (_speech, _ctx, use) => use("secret-token"),
+			});
+			assert.equal(wsCreated, 1);
+			assert.ok(
+				createdUpstream[0]!.closeCalls >= 1,
+				"post-await must explicitly close liveUpstream even when closed === true",
+			);
+
+			// Case 3: Client disconnects during async withToken cleanup after use() -> liveUpstream is closed cleanly
+			const sock3 = new FakeBridgeSocket();
+			const cleanupGate = deferred<void>();
+			const bridge3 = bridge(sock3, makeReq("r-vp01-c"), makeCtx("p-vp01-c"), {
+				...baseDeps,
+				withToken: async (_speech, _ctx, use) => {
+					const ws = await use("secret-token");
+					sock3.close(1000, "cleanup-race");
+					await cleanupGate.promise;
+					return ws;
+				},
+			});
+			cleanupGate.resolve();
+			await bridge3;
+			assert.equal(wsCreated, 2);
+			assert.ok(createdUpstream[1]!.closeCalls >= 1);
+		} finally {
+			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
+		}
 	});
 });
 

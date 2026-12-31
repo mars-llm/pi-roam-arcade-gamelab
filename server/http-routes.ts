@@ -11,21 +11,29 @@ import {
 	checkValue,
 	contribute,
 	type FacetHost,
+	PI_WORKSPACE,
 	type PiRoamPrincipal,
+	ThingsList,
+	Workspace,
+	type WorkspaceId,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
-import { Http, type HttpRequest, type HttpResponse } from "@earendil-works/pi-roam/v1/server";
+import { Http, type HttpRequest, type HttpResponse, ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import {
 	escapeHtmlText,
 	escapeRegExp,
 	findTagEnd,
 	injectDownloadButton,
 	injectIntoHead,
+	isHtmlAsciiSpace,
 	isSafeAssetBaseUrl,
+	isTagNameBoundary,
 	OFFLINE_CSP_META,
+	readTagAttr,
 	safeLocalAssetRel,
 	scanPrivacyLeaks,
 	skipHtmlComment,
+	skipRawHtmlElement,
 	slugifyGameTitle,
 	stripCspAndRefreshMeta,
 	stripMetadataForExport,
@@ -39,6 +47,8 @@ import {
 	LabApp,
 	MANIFEST_PATH,
 	RobotKind,
+	type StudioId,
+	StudioKind,
 } from "../contract.ts";
 import { formatLabTitle } from "../messages.ts";
 import { buildPixelForgeRuntimeJs } from "../pixel-forge.ts";
@@ -107,92 +117,6 @@ export function escapeInlineJs(js: string): string {
 	return js.replace(/<\/script/gi, "<\\/script").replaceAll("<!--", "<\\!--");
 }
 
-function isAsciiSpace(c: number): boolean {
-	return c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
-}
-
-function isTagBoundary(c: number): boolean {
-	return Number.isNaN(c) || isAsciiSpace(c) || c === 47 || c === 62;
-}
-
-/** Quote-aware O(N) attribute reader on a single opening HTML tag (ignores `data-src` when reading `src`). */
-function readTagAttr(openTag: string, targetName: string): string | null {
-	const n = openTag.length;
-	const target = targetName.toLowerCase();
-	let i = 1;
-	// Skip tag name
-	while (
-		i < n &&
-		!isAsciiSpace(openTag.charCodeAt(i)) &&
-		openTag.charCodeAt(i) !== 47 &&
-		openTag.charCodeAt(i) !== 62
-	) {
-		i++;
-	}
-	while (i < n) {
-		while (i < n && (isAsciiSpace(openTag.charCodeAt(i)) || openTag.charCodeAt(i) === 47)) i++;
-		if (i >= n || openTag.charCodeAt(i) === 62) break;
-		const nameStart = i;
-		while (
-			i < n &&
-			!isAsciiSpace(openTag.charCodeAt(i)) &&
-			openTag.charCodeAt(i) !== 61 &&
-			openTag.charCodeAt(i) !== 47 &&
-			openTag.charCodeAt(i) !== 62
-		) {
-			i++;
-		}
-		const attrName = openTag.slice(nameStart, i).toLowerCase();
-		while (i < n && isAsciiSpace(openTag.charCodeAt(i))) i++;
-		let value: string | null = null;
-		if (i < n && openTag.charCodeAt(i) === 61) {
-			i++;
-			while (i < n && isAsciiSpace(openTag.charCodeAt(i))) i++;
-			if (i < n) {
-				const q = openTag.charCodeAt(i);
-				if (q === 34 || q === 39) {
-					const endQ = openTag.indexOf(q === 34 ? '"' : "'", i + 1);
-					if (endQ < 0) break;
-					value = openTag.slice(i + 1, endQ);
-					i = endQ + 1;
-				} else {
-					const valStart = i;
-					while (i < n && !isAsciiSpace(openTag.charCodeAt(i)) && openTag.charCodeAt(i) !== 62) i++;
-					value = openTag.slice(valStart, i);
-				}
-			}
-		}
-		if (attrName === target && value !== null) return value;
-	}
-	return null;
-}
-
-const RAW_HTML_BLOCKS = ["script", "style", "textarea", "title", "xmp"] as const;
-
-function skipRawBlock(html: string, lower: string, lt: number, exceptTag?: string): number {
-	const n = html.length;
-	for (const tag of RAW_HTML_BLOCKS) {
-		if (tag === exceptTag) continue;
-		if (!lower.startsWith(`<${tag}`, lt)) continue;
-		if (!isTagBoundary(lower.charCodeAt(lt + 1 + tag.length))) continue;
-		const openEnd = findTagEnd(html, lt);
-		if (openEnd < 0) return n;
-		const closeNeedle = `</${tag}`;
-		let search = openEnd + 1;
-		while (search < n) {
-			const closeIdx = lower.indexOf(closeNeedle, search);
-			if (closeIdx < 0) return n;
-			if (isTagBoundary(lower.charCodeAt(closeIdx + closeNeedle.length))) {
-				const closeGt = html.indexOf(">", closeIdx + closeNeedle.length);
-				return closeGt >= 0 ? closeGt + 1 : n;
-			}
-			search = closeIdx + closeNeedle.length;
-		}
-		return n;
-	}
-	return -1;
-}
-
 /**
  * Linear O(N) quote-aware `<script src="...">\s*</script>` replacer (zero ReDoS at 512 KB).
  * Skips HTML comments and non-script raw blocks (`<style>`, `<textarea>`, `<title>`, `<xmp>`).
@@ -221,7 +145,7 @@ export function replaceExternalScriptTags(
 			pos = end;
 			continue;
 		}
-		if (lower.startsWith("<script", lt) && isTagBoundary(lower.charCodeAt(lt + 7))) {
+		if (lower.startsWith("<script", lt) && isTagNameBoundary(lower.charCodeAt(lt + 7))) {
 			const openEnd = findTagEnd(html, lt);
 			if (openEnd < 0) break;
 			let search = openEnd + 1;
@@ -230,7 +154,7 @@ export function replaceExternalScriptTags(
 			while (search < n) {
 				const idx = lower.indexOf("</script", search);
 				if (idx < 0) break;
-				if (isTagBoundary(lower.charCodeAt(idx + 8))) {
+				if (isTagNameBoundary(lower.charCodeAt(idx + 8))) {
 					closeIdx = idx;
 					closeGt = html.indexOf(">", idx + 8);
 					break;
@@ -243,7 +167,7 @@ export function replaceExternalScriptTags(
 			if (src !== null && matchSrc(src)) {
 				let wsOnly = true;
 				for (let k = openEnd + 1; k < closeIdx; k++) {
-					if (!isAsciiSpace(html.charCodeAt(k))) {
+					if (!isHtmlAsciiSpace(html.charCodeAt(k))) {
 						wsOnly = false;
 						break;
 					}
@@ -266,7 +190,7 @@ export function replaceExternalScriptTags(
 			pos = closeGt + 1;
 			continue;
 		}
-		const rawEnd = skipRawBlock(html, lower, lt, "script");
+		const rawEnd = skipRawHtmlElement(html, lower, lt, "script");
 		if (rawEnd >= 0) {
 			pos = rawEnd;
 			continue;
@@ -307,7 +231,7 @@ export function replaceElementInner(
 			pos = end;
 			continue;
 		}
-		if (lower.startsWith(openNeedle, lt) && isTagBoundary(lower.charCodeAt(lt + openNeedle.length))) {
+		if (lower.startsWith(openNeedle, lt) && isTagNameBoundary(lower.charCodeAt(lt + openNeedle.length))) {
 			const openEnd = findTagEnd(html, lt);
 			if (openEnd < 0) break;
 			let search = openEnd + 1;
@@ -316,7 +240,7 @@ export function replaceElementInner(
 			while (search < n) {
 				const idx = lower.indexOf(closeNeedle, search);
 				if (idx < 0) break;
-				if (isTagBoundary(lower.charCodeAt(idx + closeNeedle.length))) {
+				if (isTagNameBoundary(lower.charCodeAt(idx + closeNeedle.length))) {
 					closeIdx = idx;
 					closeGt = html.indexOf(">", idx + closeNeedle.length);
 					break;
@@ -333,7 +257,7 @@ export function replaceElementInner(
 			if (!replaceAll) break;
 			continue;
 		}
-		const rawEnd = skipRawBlock(html, lower, lt, tagLower);
+		const rawEnd = skipRawHtmlElement(html, lower, lt, tagLower);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
 			continue;
@@ -389,11 +313,12 @@ function gameCsp(origin: string, sources: readonly string[], assetBaseUrl: strin
 
 export function serveHttpRoutes(host: FacetHost<PiRoamPrincipal>): void {
 	contribute(host, arcadePlugin.id("routes"), (self) => {
+		const runtime = self.registry(ServerRuntime);
 		self.contribute(Http, {
 			routes: {
 				[`GET ${GAME_PATH}/:workspace/:robot/:game`]: { handler: (request, ctx) => gamePage(request, ctx) },
 				[`GET ${GAME_PATH}/export/:workspace/:robot/:game`]: {
-					handler: (request, ctx) => exportGamePage(request, ctx),
+					handler: (request, ctx) => exportGamePage(request, ctx, runtime),
 				},
 				[`GET ${FORGE_PATH}/pixel-forge.min.js`]: {
 					public: true,
@@ -515,7 +440,48 @@ export async function gamePage(request: HttpRequest, ctx: Ctx): Promise<HttpResp
  * - Embeds built-in Pixel Forge PNGs + pixel-forge.min.js + optional external assets (including CSS single-quoted URLs)
  * - Merges all child names into the privacy blocklist and fails closed on leaks or missing assets.
  */
-export async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<HttpResponse> {
+/** Verifies whether the HTTP caller holds `manage` directly on `StudioKind` in its home workspace (never inherited child-lab roles). */
+async function isRootStudioAdminForExport(
+	ctx: Ctx,
+	studioId: StudioId | null,
+	runtime?: { readonly value: ServerRuntime },
+): Promise<boolean> {
+	if ((ctx.principal as PiRoamPrincipal | undefined)?.kind === "server") return true;
+	if (studioId === null) return false;
+	try {
+		const resolveHome = async (reader: Ctx): Promise<WorkspaceId | null> => {
+			const pi = await reader.get(Workspace, { workspace: PI_WORKSPACE });
+			const piW = await pi.info.watch(reader);
+			let piWs: WorkspaceId;
+			try {
+				piWs = piW.value.workspace;
+			} finally {
+				await piW.stop();
+			}
+			const list = await reader.get(ThingsList, { workspace: piWs, kind: StudioKind.name, from: "" });
+			const listed = await list.list.watch(reader);
+			try {
+				const entry = listed.value.rows.find((r) => r.thing === studioId);
+				if (entry === undefined) return null;
+				return entry.from === null ? piWs : entry.from;
+			} finally {
+				await listed.stop();
+			}
+		};
+		const homeWs = runtime ? await runtime.value.host.root((root) => resolveHome(root), ctx) : await resolveHome(ctx);
+		if (homeWs === null) return false;
+		const sRef = await ctx.get(StudioKind.contract, { workspace: homeWs, thing: studioId });
+		return withTicks(sRef, "manage") !== undefined;
+	} catch {
+		return false;
+	}
+}
+
+export async function exportGamePage(
+	request: HttpRequest,
+	ctx: Ctx,
+	runtime?: { readonly value: ServerRuntime },
+): Promise<HttpResponse> {
 	const { game } = request.params;
 	if (checkValue(GameId, game) !== undefined) return { kind: "error", status: 400 };
 	const auth = await authorizeRobotRoute(request, ctx, "configure");
@@ -529,7 +495,7 @@ export async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<Ht
 	}
 	activeExports++;
 	try {
-		return await runExportGamePage(request, ctx, auth.robot, game as GameId);
+		return await runExportGamePage(request, ctx, auth.robot, game as GameId, runtime);
 	} finally {
 		activeExports--;
 	}
@@ -540,6 +506,7 @@ async function runExportGamePage(
 	ctx: Ctx,
 	robot: import("../contract.ts").RobotId,
 	game: GameId,
+	runtime?: { readonly value: ServerRuntime },
 ): Promise<HttpResponse> {
 	const exportSignal = AbortSignal.timeout(30_000);
 	const store = await ctx.get(ArcadeStore, {});
@@ -547,7 +514,9 @@ async function runExportGamePage(
 	if (page === null) return { kind: "error", status: 404 };
 	const allRobots = (await store.robots.all.page({}, 100, ctx)).items;
 	const rRow = allRobots.find((r) => r.robot === robot);
-	const { settings: studioSettings } = await activeStudioSettings(ctx);
+	const { studioId, settings: studioSettings } = await activeStudioSettings(ctx);
+	const isRootAdmin = await isRootStudioAdminForExport(ctx, studioId, runtime);
+	const privacyOpts = { redactTerms: !isRootAdmin };
 	// Auto-learn child/robot names across all labs visible to this parent/editor (blocks sibling names in shared exports too!).
 	const visibleRobots = [];
 	for (const candidate of allRobots) {
@@ -615,8 +584,8 @@ async function runExportGamePage(
 	const preLeaks = studioSettings.strictPrivacyFilter
 		? [
 				...new Set([
-					...scanPrivacyLeaks(outHtml, exportBlocklist),
-					...scanPrivacyLeaks(`${effectiveTitle} ${filename}`, exportBlocklist),
+					...scanPrivacyLeaks(outHtml, exportBlocklist, privacyOpts),
+					...scanPrivacyLeaks(`${effectiveTitle} ${filename}`, exportBlocklist, privacyOpts),
 				]),
 			]
 		: [];
@@ -844,7 +813,7 @@ async function runExportGamePage(
 	// so random 3-letter sequences inside base64 neural weights never trigger false-positive child-name blocks).
 	if (studioSettings.strictPrivacyFilter) {
 		const scanTarget = forgeInlineScript ? outHtml.replaceAll(forgeInlineScript, "") : outHtml;
-		const finalLeaks = scanPrivacyLeaks(scanTarget, exportBlocklist);
+		const finalLeaks = scanPrivacyLeaks(scanTarget, exportBlocklist, privacyOpts);
 		if (finalLeaks.length > 0) {
 			return { kind: "json", status: 422, value: { ok: false, findings: [...finalLeaks] } };
 		}
@@ -893,7 +862,7 @@ async function forgedAssetRoute(request: HttpRequest, ctx: Ctx): Promise<HttpRes
 }
 
 /** Serves a dynamic PWA web manifest tailored to any lab's live child name, robot name, and theme preset. */
-async function dynamicManifestRoute(request: HttpRequest, ctx: Ctx): Promise<HttpResponse> {
+export async function dynamicManifestRoute(request: HttpRequest, ctx: Ctx): Promise<HttpResponse> {
 	const auth = await authorizeRobotRoute(request, ctx, "play");
 	if (!auth.ok) return { kind: "error", status: auth.status };
 	const store = await ctx.get(ArcadeStore, {});
@@ -914,7 +883,11 @@ async function dynamicManifestRoute(request: HttpRequest, ctx: Ctx): Promise<Htt
 	if (rawStart.startsWith("/") && !rawStart.startsWith("//") && !/[\\\r\n\0]/.test(rawStart)) {
 		try {
 			const parsed = new URL(rawStart, "https://origin.invalid");
-			if (parsed.origin === "https://origin.invalid") {
+			if (
+				parsed.origin === "https://origin.invalid" &&
+				parsed.pathname.startsWith("/") &&
+				!parsed.pathname.startsWith("//")
+			) {
 				// Whitelist ONLY pathname + `app` query param (never bake invite/session/token query params into start_url!)
 				const appParam = parsed.searchParams.get("app");
 				const cleanQuery = appParam ? `?app=${encodeURIComponent(appParam)}` : "";

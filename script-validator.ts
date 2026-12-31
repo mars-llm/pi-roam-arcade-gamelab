@@ -11,6 +11,16 @@
 //    - ASI newline boundary checks for deferred expression-body arrows
 // 3. Detects known broken sprite-sheet slicing anti-patterns (e.g. Ninja Adventure 64x112 16x16 sliced as 16x28).
 
+import {
+	findTagEnd,
+	isExecutableScriptType,
+	isTagNameBoundary,
+	parseScriptType,
+	readTagAttr,
+	skipHtmlComment,
+	skipRawHtmlElement,
+} from "./audit.ts";
+
 export type ScriptDefect = {
 	readonly kind: "syntax" | "tdz" | "sprite-slicing" | "structure";
 	readonly line: number;
@@ -150,25 +160,6 @@ const OBJ_OPEN_PREV_PUNCT = new Set([
 	"+",
 ]);
 
-/** Quote-aware O(N) scan for the closing `>` of an HTML opening tag starting at `start`. */
-function findHtmlTagEnd(html: string, start: number): number {
-	const n = html.length;
-	let quote = 0;
-	for (let i = start; i < n; i++) {
-		const c = html.charCodeAt(i);
-		if (quote !== 0) {
-			if (c === quote) quote = 0;
-			continue;
-		}
-		if (c === 34 || c === 39) {
-			quote = c;
-			continue;
-		}
-		if (c === 62) return i;
-	}
-	return -1;
-}
-
 type InlineScriptBlock = {
 	readonly code: string;
 	readonly startLine: number;
@@ -176,8 +167,9 @@ type InlineScriptBlock = {
 };
 
 /**
- * Single-pass O(N) HTML `<script>` scanner: skips HTML comments ONLY outside `<script>`/`<style>` bodies
- * (preventing both quadratic `<script ` ReDoS and false positives on `"<!--"` inside JS strings).
+ * Single-pass O(N) HTML `<script>` scanner sharing canonical quote-aware HTML5 helpers from `audit.ts`:
+ * skips HTML comments (incl. `<!-->`, `<!--->`, `--!>`) and non-script raw blocks (`<style>`, `<textarea>`,
+ * `<title>`, `<xmp>`) ONLY outside `<script>` bodies (preventing quadratic `<script ` ReDoS and bypasses).
  */
 function scanHtmlScripts(html: string): {
 	readonly blocks: readonly InlineScriptBlock[];
@@ -201,87 +193,72 @@ function scanHtmlScripts(html: string): {
 		if (lt < 0) break;
 		advanceTo(lt);
 
-		// Skip HTML comments outside script/style bodies
+		// Skip HTML comments (incl. HTML5 abrupt-closing `<!-->` / `<!--->`) outside script/raw bodies
 		if (lower.startsWith("<!--", pos)) {
-			const endStd = lower.indexOf("-->", pos + 4);
-			const endBang = lower.indexOf("--!>", pos + 4);
-			let end = -1;
-			let len = 0;
-			if (endStd >= 0 && (endBang < 0 || endStd <= endBang)) {
-				end = endStd;
-				len = 3;
-			} else if (endBang >= 0) {
-				end = endBang;
-				len = 4;
-			}
-			if (end < 0) break;
-			advanceTo(end + len);
+			const commentEnd = skipHtmlComment(html, pos);
+			if (commentEnd < 0) break;
+			advanceTo(commentEnd);
 			continue;
 		}
 
-		// Skip `<style>...</style>` raw text cleanly
-		if (lower.startsWith("<style", pos)) {
-			const after = lower.charCodeAt(pos + 6);
-			if (Number.isNaN(after) || after <= 32 || after === 62 || after === 47) {
-				const openEnd = findHtmlTagEnd(html, pos + 6);
-				if (openEnd < 0) break;
-				const closeIdx = lower.indexOf("</style", openEnd + 1);
-				if (closeIdx < 0) break;
-				const closeEnd = html.indexOf(">", closeIdx + 7);
-				if (closeEnd < 0) break;
-				advanceTo(closeEnd + 1);
-				continue;
-			}
+		// Skip non-script raw/RCDATA elements (`<style>`, `<textarea>`, `<title>`, `<xmp>`) cleanly
+		const rawEnd = skipRawHtmlElement(html, lower, pos, "script");
+		if (rawEnd >= 0) {
+			advanceTo(rawEnd);
+			continue;
 		}
 
-		if (lower.startsWith("<script", pos)) {
-			const after = lower.charCodeAt(pos + 7);
-			if (after <= 32 || after === 62 || after === 47) {
-				const startLine = line;
-				const openEnd = findHtmlTagEnd(html, pos + 7);
-				if (openEnd < 0) return { blocks, unclosedLine: startLine };
-				const attrs = html.slice(pos + 7, openEnd);
-				// Find matching `</script` followed by whitespace or `>`
-				let searchFrom = openEnd + 1;
-				let closeStart = -1;
-				let closeEnd = -1;
-				while (searchFrom < n) {
-					const cand = lower.indexOf("</script", searchFrom);
-					if (cand < 0) break;
-					let p = cand + 8;
-					while (p < n && lower.charCodeAt(p) <= 32) p++;
-					if (p < n && lower.charCodeAt(p) === 62) {
+		if (lower.startsWith("<script", pos) && isTagNameBoundary(lower.charCodeAt(pos + 7))) {
+			const startLine = line;
+			const openEnd = findTagEnd(html, pos);
+			if (openEnd < 0) return { blocks, unclosedLine: startLine };
+			const openTag = html.slice(pos, openEnd + 1);
+			// Find matching `</script` followed by HTML5 tag boundary (`>`, whitespace, or `/`)
+			let searchFrom = openEnd + 1;
+			let closeStart = -1;
+			let closeEnd = -1;
+			while (searchFrom < n) {
+				const cand = lower.indexOf("</script", searchFrom);
+				if (cand < 0) break;
+				if (isTagNameBoundary(lower.charCodeAt(cand + 8))) {
+					const closeGt = html.indexOf(">", cand + 8);
+					if (closeGt >= 0) {
 						closeStart = cand;
-						closeEnd = p + 1;
-						break;
+						closeEnd = closeGt + 1;
 					}
-					searchFrom = cand + 8;
+					break;
 				}
-				if (closeStart < 0) return { blocks, unclosedLine: startLine };
-
-				const code = html.slice(openEnd + 1, closeStart);
-				if (!/(?:^|\s)src\s*=/i.test(attrs)) {
-					const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
-					const rawType =
-						(typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-					let isModule = false;
-					let keep = true;
-					if (rawType !== "") {
-						if (rawType === "module") isModule = true;
-						else if (rawType !== "text/javascript" && rawType !== "application/javascript") keep = false;
-					}
-					if (keep && code.trim()) {
-						// Compute exact start line of `code`
-						let codeLine = startLine;
-						for (let i = pos; i <= openEnd; i++) {
-							if (html.charCodeAt(i) === 10) codeLine++;
-						}
-						blocks.push({ code, startLine: codeLine, isModule });
-					}
-				}
-				advanceTo(closeEnd);
-				continue;
+				searchFrom = cand + 8;
 			}
+			if (closeStart < 0) return { blocks, unclosedLine: startLine };
+
+			const code = html.slice(openEnd + 1, closeStart);
+			const srcAttr = readTagAttr(openTag, "src");
+			const hasExternalSrc = srcAttr !== null && srcAttr.trim() !== "";
+			if (!hasExternalSrc) {
+				const rawType = parseScriptType(readTagAttr(openTag, "type"));
+				const isModule = rawType === "module";
+				const keep = isModule || isExecutableScriptType(rawType);
+				if (keep && code.trim()) {
+					// Compute exact start line of `code`
+					let codeLine = startLine;
+					for (let i = pos; i <= openEnd; i++) {
+						if (html.charCodeAt(i) === 10) codeLine++;
+					}
+					blocks.push({ code, startLine: codeLine, isModule });
+				}
+			}
+			advanceTo(closeEnd);
+			continue;
+		}
+
+		// Skip non-script opening tags quote-aware so `<div title="<script>...">` never false-positives
+		const nextCode = html.charCodeAt(pos + 1);
+		if ((nextCode >= 65 && nextCode <= 90) || (nextCode >= 97 && nextCode <= 122)) {
+			const tagEnd = findTagEnd(html, pos);
+			if (tagEnd < 0) break;
+			advanceTo(tagEnd + 1);
+			continue;
 		}
 
 		advanceTo(pos + 1);

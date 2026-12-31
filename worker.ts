@@ -756,7 +756,7 @@ export function studioPromptSection(things: readonly HeldThing<typeof StudioKind
 					? "unlimited new games per day (unless overridden per lab)"
 					: `${s.defaultDailyNewGamesLimit} new games per day by default (per-lab overrides in the lab section take precedence; playing & upgrading existing games is always free)`;
 			const assetBase = s.sidecars.assetBaseUrl.trim().replace(/\/+$/, "");
-			const extCatalogActive = Boolean(s.sidecars.assetApiUrl.trim() && assetBase);
+			const extCatalogActive = Boolean(assetBase);
 			const extAssets = extCatalogActive
 				? `- External CC0 asset catalog IS ACTIVE at \`${assetBase}\`:
   * **Turn 1 (MANDATORY FOR NEW GAMES):** Call \`${packsTool}\` and \`${assetsTool}\` (images + \`kind: "audio"\`) FIRST in parallel! Use ONLY the exact URLs returned by \`${assetsTool}\` (rooted under \`${assetBase}/packs/...\`; NEVER invent URLs). Only fall back to \`${forgeTool}\` if \`${assetsTool}\` returns \`count === 0\` or for tiny bespoke accents.
