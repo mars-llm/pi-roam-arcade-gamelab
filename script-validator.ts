@@ -88,6 +88,18 @@ const REGEX_PREV_PUNCT = new Set([
 	";",
 	":",
 	"=",
+	"==",
+	"===",
+	"!=",
+	"!==",
+	"+=",
+	"-=",
+	"*=",
+	"/=",
+	"%=",
+	"&&=",
+	"||=",
+	"??=",
 	"!",
 	"?",
 	"&",
@@ -100,15 +112,62 @@ const REGEX_PREV_PUNCT = new Set([
 	"+",
 	"-",
 	"*",
+	"**",
 	"/",
 	"%",
 	"<",
+	"<=",
 	">",
+	">=",
+	"<<",
+	">>",
+	">>>",
 	"=>",
 ]);
 
 const REGEX_PREV_KW = new Set(["return", "throw", "case", "in", "of", "typeof", "void", "delete", "new", "else"]);
-const OBJ_OPEN_PREV_PUNCT = new Set(["=", "(", "[", ",", "?", "&&", "||", "??", "+"]);
+const OBJ_OPEN_PREV_PUNCT = new Set([
+	"=",
+	"==",
+	"===",
+	"!=",
+	"!==",
+	"+=",
+	"-=",
+	"*=",
+	"/=",
+	"%=",
+	"&&=",
+	"||=",
+	"??=",
+	"(",
+	"[",
+	",",
+	"?",
+	"&&",
+	"||",
+	"??",
+	"+",
+]);
+
+/** Quote-aware O(N) scan for the closing `>` of an HTML opening tag starting at `start`. */
+function findHtmlTagEnd(html: string, start: number): number {
+	const n = html.length;
+	let quote = 0;
+	for (let i = start; i < n; i++) {
+		const c = html.charCodeAt(i);
+		if (quote !== 0) {
+			if (c === quote) quote = 0;
+			continue;
+		}
+		if (c === 34 || c === 39) {
+			quote = c;
+			continue;
+		}
+		if (c === 62) return i;
+	}
+	return -1;
+}
 
 type InlineScriptBlock = {
 	readonly code: string;
@@ -164,7 +223,7 @@ function scanHtmlScripts(html: string): {
 		if (lower.startsWith("<style", pos)) {
 			const after = lower.charCodeAt(pos + 6);
 			if (Number.isNaN(after) || after <= 32 || after === 62 || after === 47) {
-				const openEnd = html.indexOf(">", pos + 6);
+				const openEnd = findHtmlTagEnd(html, pos + 6);
 				if (openEnd < 0) break;
 				const closeIdx = lower.indexOf("</style", openEnd + 1);
 				if (closeIdx < 0) break;
@@ -179,7 +238,7 @@ function scanHtmlScripts(html: string): {
 			const after = lower.charCodeAt(pos + 7);
 			if (after <= 32 || after === 62 || after === 47) {
 				const startLine = line;
-				const openEnd = html.indexOf(">", pos + 7);
+				const openEnd = findHtmlTagEnd(html, pos + 7);
 				if (openEnd < 0) return { blocks, unclosedLine: startLine };
 				const attrs = html.slice(pos + 7, openEnd);
 				// Find matching `</script` followed by whitespace or `>`
@@ -201,7 +260,7 @@ function scanHtmlScripts(html: string): {
 				if (closeStart < 0) return { blocks, unclosedLine: startLine };
 
 				const code = html.slice(openEnd + 1, closeStart);
-				if (!/\bsrc\s*=/i.test(attrs)) {
+				if (!/(?:^|\s)src\s*=/i.test(attrs)) {
 					const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
 					const rawType =
 						(typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
@@ -389,7 +448,21 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 			pushTok("num", code.slice(start, i), line);
 			continue;
 		}
-		// Multi-char punctuators (including ++, --, &&, ||, ??, =>, ?., ...)
+		// Multi-char punctuators (3-char first so `!==`, `===`, `>>>`, `&&=`, `||=`, `??=`, `...` stay intact)
+		const three = code.slice(i, i + 3);
+		if (
+			three === "===" ||
+			three === "!==" ||
+			three === ">>>" ||
+			three === "&&=" ||
+			three === "||=" ||
+			three === "??=" ||
+			three === "..."
+		) {
+			pushTok("punct", three, line);
+			i += 3;
+			continue;
+		}
 		const two = code.slice(i, i + 2);
 		if (
 			two === "=>" ||
@@ -398,15 +471,22 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 			two === "||" ||
 			two === "??" ||
 			two === "++" ||
-			two === "--"
+			two === "--" ||
+			two === "==" ||
+			two === "!=" ||
+			two === "<=" ||
+			two === ">=" ||
+			two === "**" ||
+			two === "<<" ||
+			two === ">>" ||
+			two === "+=" ||
+			two === "-=" ||
+			two === "*=" ||
+			two === "/=" ||
+			two === "%="
 		) {
 			pushTok("punct", two, line);
 			i += 2;
-			continue;
-		}
-		if (ch === "." && code[i + 1] === "." && code[i + 2] === ".") {
-			pushTok("punct", "...", line);
-			i += 3;
 			continue;
 		}
 		if (ch === "}" && templateBraceStack.length > 0 && braceDepth - 1 === templateBraceStack.at(-1)) {
@@ -473,6 +553,7 @@ function skipDefaultInitializer(tokens: readonly Token[], startIdx: number, endI
 type Scope = {
 	readonly parent: Scope | null;
 	readonly deferred: boolean;
+	readonly isFunction: boolean;
 	readonly decls: Map<
 		string,
 		{
@@ -480,16 +561,17 @@ type Scope = {
 			readonly declLine: number;
 			readonly initStartIdx: number;
 			readonly initEndIdx: number;
+			readonly kind: "var" | "class";
 		}
 	>;
 	readonly refs: { readonly name: string; readonly tokenIdx: number; readonly line: number }[];
 };
 
-function makeScope(parent: Scope | null, deferred: boolean): Scope {
-	return { parent, deferred, decls: new Map(), refs: [] };
+function makeScope(parent: Scope | null, deferred: boolean, isFunction = false): Scope {
+	return { parent, deferred, isFunction, decls: new Map(), refs: [] };
 }
 
-/** Collects bound identifier names from a `const`/`let`/param/catch pattern using O(1) bracket lookups. */
+/** Collects bound identifier names from a `const`/`let`/`var`/param/catch pattern using O(1) bracket lookups. */
 function parseBindingPattern(
 	tokens: readonly Token[],
 	matchClose: Int32Array,
@@ -512,16 +594,28 @@ function parseBindingPattern(
 				k++;
 				continue;
 			}
-			if (cur.kind === "id" && !JS_KEYWORDS.has(cur.text)) {
-				const next = tokens[k + 1];
-				if (next?.kind === "punct" && next.text === ":") {
-					k = parseBindingPattern(tokens, matchClose, k + 2, names);
-				} else {
-					names.push({ name: cur.text, line: cur.line, idx: k });
-					k++;
+			// Computed property key: `{ [KEY]: hp = 1 }` — `KEY` is a value expression, NOT a bound decl!
+			if (cur.kind === "punct" && cur.text === "[" && matchClose[k]! >= 0 && matchClose[k]! < end) {
+				k = matchClose[k]! + 1;
+				if (tokens[k]?.kind === "punct" && tokens[k]?.text === ":") {
+					k = parseBindingPattern(tokens, matchClose, k + 1, names);
 				}
 				k = skipDefaultInitializer(tokens, k, end);
 				continue;
+			}
+			// Named, keyword (`default: val`, `class: cls`), string (`"a-b": val`), or numeric (`0: val`) property key
+			if (cur.kind === "id" || cur.kind === "str" || cur.kind === "num") {
+				const next = tokens[k + 1];
+				if (next?.kind === "punct" && next.text === ":") {
+					k = parseBindingPattern(tokens, matchClose, k + 2, names);
+					k = skipDefaultInitializer(tokens, k, end);
+					continue;
+				}
+				if (cur.kind === "id" && !JS_KEYWORDS.has(cur.text)) {
+					names.push({ name: cur.text, line: cur.line, idx: k });
+					k = skipDefaultInitializer(tokens, k + 1, end);
+					continue;
+				}
 			}
 			k++;
 		}
@@ -570,21 +664,13 @@ function extractParamNames(
 	return params;
 }
 
-/** Finds end of a single expression (with ASI newline boundary support) starting at `startIdx`. */
-function scanExpressionEnd(tokens: readonly Token[], startIdx: number): number {
+/** Finds end of a single expression (with ASI newline boundary support including unary/template/block starters). */
+function scanExpressionEnd(tokens: readonly Token[], startIdx: number, stopAtComma = true): number {
 	let d = 0;
 	let j = startIdx;
 	while (j < tokens.length) {
 		const pt = tokens[j]!;
-		if (pt.kind === "punct") {
-			if (pt.text === "(" || pt.text === "[" || pt.text === "{") d++;
-			else if (pt.text === ")" || pt.text === "]" || pt.text === "}") {
-				if (d === 0) break;
-				d--;
-			} else if ((pt.text === "," || pt.text === ";") && d === 0) {
-				break;
-			}
-		} else if (d === 0 && j > startIdx && pt.line > tokens[j - 1]!.line) {
+		if (d === 0 && j > startIdx && pt.line > tokens[j - 1]!.line) {
 			const prevTok = tokens[j - 1]!;
 			const prevEndsExpr =
 				prevTok.kind === "id" ||
@@ -595,56 +681,146 @@ function scanExpressionEnd(tokens: readonly Token[], startIdx: number): number {
 				prevTok.text === "}" ||
 				prevTok.text === "++" ||
 				prevTok.text === "--";
-			if (prevEndsExpr && (pt.kind === "id" || pt.text === "}")) break;
+			if (prevEndsExpr) {
+				const startsNewStmt =
+					(pt.kind === "id" && pt.text !== "instanceof" && pt.text !== "in") ||
+					pt.kind === "num" ||
+					(pt.kind === "str" &&
+						(pt.text !== "`...`" ||
+							prevTok.kind === "num" ||
+							prevTok.kind === "str" ||
+							prevTok.text === "}" ||
+							prevTok.text === "++" ||
+							prevTok.text === "--")) ||
+					(pt.kind === "punct" &&
+						(pt.text === "++" || pt.text === "--" || pt.text === "!" || pt.text === "~" || pt.text === "{"));
+				if (startsNewStmt) break;
+			}
+		}
+		if (pt.kind === "punct") {
+			if (pt.text === "(" || pt.text === "[" || pt.text === "{") d++;
+			else if (pt.text === ")" || pt.text === "]" || pt.text === "}") {
+				if (d === 0) break;
+				d--;
+			} else if (d === 0 && (pt.text === ";" || (stopAtComma && pt.text === ","))) {
+				break;
+			}
 		}
 		j++;
 	}
 	return j;
 }
 
-/** O(N) Temporal Dead Zone detector across blocks, sync `.forEach`/`.map` callbacks, arrows, and class methods. */
+/** O(N) Temporal Dead Zone detector across blocks, sync `.forEach`/`.map` callbacks, IIFEs, arrows, and classes. */
 export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDefect[] {
 	const tokens = tokenizeJs(code, baseLine);
 	const matchClose = buildMatchCloseTable(tokens);
 	const allScopes: Scope[] = [];
-	const root = makeScope(null, false);
+	const root = makeScope(null, false, true);
 	allScopes.push(root);
 
-	// O(N) single-pass marking of synchronous HOF calls `.forEach(`, `.map(`, etc.
+	// O(N) single-pass marking of synchronous HOF calls `.forEach(`, `.map(`, etc. and synchronous IIFEs `(() => ...)()`
 	const syncCallParens = new Set<number>();
-	for (let k = 0; k < tokens.length - 2; k++) {
-		const prev = tokens[k]!;
-		const id = tokens[k + 1]!;
-		const paren = tokens[k + 2]!;
+	for (let k = 0; k < tokens.length; k++) {
+		const t = tokens[k]!;
 		if (
-			prev.kind === "punct" &&
-			(prev.text === "." || prev.text === "?.") &&
-			id.kind === "id" &&
-			SYNC_HOF_NAMES.has(id.text) &&
-			paren.kind === "punct" &&
-			paren.text === "(" &&
+			k + 2 < tokens.length &&
+			t.kind === "punct" &&
+			(t.text === "." || t.text === "?.") &&
+			tokens[k + 1]!.kind === "id" &&
+			SYNC_HOF_NAMES.has(tokens[k + 1]!.text) &&
+			tokens[k + 2]!.kind === "punct" &&
+			tokens[k + 2]!.text === "(" &&
 			matchClose[k + 2]! >= 0
 		) {
 			syncCallParens.add(k + 2);
 		}
+		// Synchronous IIFE wrapper: `((...) => ...)(...)`, `(x => ...)(...)`, `(function(...) { ... })(...)`
+		if (t.kind === "punct" && t.text === "(" && matchClose[k]! >= 0) {
+			const closeOuter = matchClose[k]!;
+			if (tokens[closeOuter + 1]?.text === "(" && tokens[k + 1]?.text !== "async") {
+				const inner = tokens[k + 1];
+				const isSyncFn =
+					inner?.text === "function" ||
+					(inner?.text === "(" && matchClose[k + 1]! >= 0 && tokens[matchClose[k + 1]! + 1]?.text === "=>") ||
+					(inner?.kind === "id" && !JS_KEYWORDS.has(inner.text) && tokens[k + 2]?.text === "=>");
+				if (isSyncFn) syncCallParens.add(k);
+			}
+		}
 	}
 
-	const parenStack: { readonly openIdx: number; readonly syncHof: boolean; readonly braceDepth: number }[] = [];
-	const braceStack: { readonly isBlock: boolean; readonly prevScope: Scope }[] = [];
+	const parenStack: {
+		readonly openIdx: number;
+		readonly syncHof: boolean;
+		readonly braceDepth: number;
+		readonly exprScopeDepth: number;
+	}[] = [];
+	const braceStack: { readonly isBlock: boolean; readonly isClassBody: boolean; readonly prevScope: Scope }[] = [];
 	let current = root;
-	let pendingFnBlock: { readonly deferred: boolean; readonly params: Set<string> } | null = null;
-	// Pending expression-body synchronous arrow or braceless `for` scope to pop at `endIdx`
+	let pendingFnBlock: {
+		readonly deferred: boolean;
+		readonly params: Set<string>;
+		readonly isFunction: boolean;
+	} | null = null;
+	const classBodies = new Map<number, { readonly className: string | null }>();
+	// Pending expression-body synchronous arrow or `for` scope to pop at `endIdx`
 	const exprScopePops: { readonly endIdx: number; readonly prevScope: Scope }[] = [];
 	const paramShadows = new WeakMap<Scope, Set<string>>();
 	let skipForBindingUntil = -1;
-	let pendingForShadows: Set<string> | null = null;
 	const skippedForHeaders = new Set<number>();
 
-	// Only treat a function/arrow as synchronous when it is a DIRECT callback arg of a sync HOF
-	// (same brace depth as when the sync HOF `(` opened — NOT nested inside a body or outer arrow!).
+	const addShadow = (scope: Scope, name: string) => {
+		let set = paramShadows.get(scope);
+		if (set === undefined) {
+			set = new Set();
+			paramShadows.set(scope, set);
+		}
+		set.add(name);
+	};
+
+	const nearestFunctionScope = (scope: Scope): Scope => {
+		let s: Scope = scope;
+		while (!s.isFunction && s.parent !== null) s = s.parent;
+		return s;
+	};
+
+	const isExpressionPrefix = (idx: number): boolean => {
+		let prevIdx = idx - 1;
+		if (tokens[prevIdx]?.kind === "id" && tokens[prevIdx]?.text === "async") prevIdx--;
+		const prev = tokens[prevIdx];
+		if (!prev) return false;
+		if (prev.kind === "punct") {
+			return (
+				OBJ_OPEN_PREV_PUNCT.has(prev.text) ||
+				prev.text === ":" ||
+				prev.text === "!" ||
+				prev.text === "~" ||
+				prev.text === "=>"
+			);
+		}
+		if (prev.kind === "id") {
+			return (
+				prev.text === "return" ||
+				prev.text === "throw" ||
+				prev.text === "yield" ||
+				prev.text === "void" ||
+				prev.text === "typeof" ||
+				prev.text === "delete" ||
+				prev.text === "await" ||
+				prev.text === "export" ||
+				prev.text === "default"
+			);
+		}
+		return false;
+	};
+
+	// Only treat a function/arrow as synchronous when it is a DIRECT callback arg of a sync HOF or sync IIFE
+	// (same brace depth AND same exprScopePops depth as when the sync `(` opened — NOT nested inside an outer arrow!).
 	const isInsideSyncHofCall = (): boolean => {
 		const top = parenStack.at(-1);
-		return top?.syncHof === true && braceStack.length === top.braceDepth;
+		return (
+			top?.syncHof === true && braceStack.length === top.braceDepth && exprScopePops.length === top.exprScopeDepth
+		);
 	};
 
 	const isObjectLiteralOpen = (idx: number): boolean => {
@@ -666,7 +842,7 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 	const handleArrowBody = (arrowIdx: number, params: Set<string>): number => {
 		const deferred = !isInsideSyncHofCall();
 		if (tokens[arrowIdx + 1]?.text === "{") {
-			pendingFnBlock = { deferred, params };
+			pendingFnBlock = { deferred, params, isFunction: true };
 			return arrowIdx;
 		}
 		const exprEnd = scanExpressionEnd(tokens, arrowIdx + 1);
@@ -675,7 +851,7 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 			return Math.max(arrowIdx, exprEnd - 1);
 		}
 		// Synchronous expression-body arrow (e.g. `items.forEach(p => use(p))`): push scoped paramShadows!
-		const next = makeScope(current, false);
+		const next = makeScope(current, false, true);
 		paramShadows.set(next, params);
 		allScopes.push(next);
 		exprScopePops.push({ endIdx: exprEnd, prevScope: current });
@@ -690,51 +866,164 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 
 		const t = tokens[k]!;
 
-		// Handle `for (` header: collect all loop-scoped `let`/`const` bindings, keep RHS/condition/iterable refs active,
-		// and support both braced `{ ... }` AND braceless single-statement `for (...) stmt;` without leaking shadows!
+		// Inside a class body `{ ... }`: handle `static` blocks/fields (synchronous!) vs deferred instance fields
+		if (braceStack.at(-1)?.isClassBody === true && pendingFnBlock === null) {
+			const prev = tokens[k - 1];
+			const atMemberStart =
+				prev?.text === "{" ||
+				prev?.text === "}" ||
+				prev?.text === ";" ||
+				(prev !== undefined && t.line > prev.line);
+			if (atMemberStart) {
+				if (t.kind === "id" && t.text === "static") {
+					if (tokens[k + 1]?.text === "{") {
+						// `static { ... }` runs synchronously during class evaluation
+						pendingFnBlock = { deferred: false, params: new Set(), isFunction: true };
+						continue;
+					}
+					// `static field = expr` (not a method `static foo(` / `static async foo(` / `static get foo(`)
+					const fTok = tokens[k + 1];
+					if (
+						fTok?.kind === "id" &&
+						fTok.text !== "async" &&
+						fTok.text !== "get" &&
+						fTok.text !== "set" &&
+						tokens[k + 2]?.text !== "("
+					) {
+						// Skip recording field name `fTok` as a value ref; let RHS after `=` scan synchronously!
+						k = k + 1;
+						continue;
+					}
+					continue;
+				}
+				// Non-static instance field `hp = expr;` (deferred until `new Class()`) — skip field name & initializer
+				if (
+					t.kind === "id" &&
+					t.text !== "async" &&
+					t.text !== "get" &&
+					t.text !== "set" &&
+					t.text !== "constructor" &&
+					tokens[k + 1]?.text !== "("
+				) {
+					if (tokens[k + 1]?.text === "=") {
+						const end = scanExpressionEnd(tokens, k + 2, false);
+						k = Math.max(k + 1, end - 1);
+					}
+					continue;
+				}
+			}
+		}
+
+		// Handle `for (` header: lexical `let`/`const` bindings use `forScope.decls` so `for (const x of x)`
+		// and `for (let i = i; ...)` catch self-TDZ while properly shadowing outer vars in cond/update/body!
 		if (t.kind === "id" && t.text === "for" && tokens[k + 1]?.text === "(" && matchClose[k + 1]! >= 0) {
 			const closeP = matchClose[k + 1]!;
-			const loopShadows = new Set<string>();
-			for (let j = k + 2; j < closeP; j++) {
-				if (tokens[j]!.kind === "id" && (tokens[j]!.text === "let" || tokens[j]!.text === "const")) {
-					let cur = j + 1;
-					while (cur < closeP) {
+			// Determine end of the `for` statement (braced `{ ... }` or single braceless statement)
+			const bodyStart = closeP + 1;
+			const bodyEnd =
+				tokens[bodyStart]?.text === "{" && matchClose[bodyStart]! >= 0
+					? matchClose[bodyStart]! + 1
+					: scanExpressionEnd(tokens, bodyStart, false) + 1;
+			const firstTok = tokens[k + 2];
+			if (firstTok?.kind === "id" && (firstTok.text === "let" || firstTok.text === "const")) {
+				// Find top-level `of` / `in` inside header
+				let ofOrInIdx = -1;
+				let hdrDepth = 0;
+				for (let j = k + 3; j < closeP; j++) {
+					const ht = tokens[j]!;
+					if (ht.kind === "punct") {
+						if (ht.text === "(" || ht.text === "[" || ht.text === "{") hdrDepth++;
+						else if (ht.text === ")" || ht.text === "]" || ht.text === "}") hdrDepth--;
+						else if (ht.text === ";" && hdrDepth === 0) break;
+					} else if (hdrDepth === 0 && ht.kind === "id" && (ht.text === "of" || ht.text === "in")) {
+						ofOrInIdx = j;
+						break;
+					}
+				}
+				const forScope = makeScope(current, false);
+				if (ofOrInIdx >= 0) {
+					const bound: { name: string; line: number; idx: number }[] = [];
+					parseBindingPattern(tokens, matchClose, k + 3, bound);
+					for (const b of bound) {
+						skippedForHeaders.add(b.idx);
+						if (!forScope.decls.has(b.name)) {
+							forScope.decls.set(b.name, {
+								declTokenIdx: b.idx,
+								declLine: b.line,
+								initStartIdx: ofOrInIdx + 1,
+								initEndIdx: closeP,
+								kind: "var",
+							});
+						}
+					}
+				} else {
+					let cur = k + 3;
+					while (cur < closeP && tokens[cur]?.text !== ";") {
 						const bound: { name: string; line: number; idx: number }[] = [];
 						const afterPat = parseBindingPattern(tokens, matchClose, cur, bound);
 						if (bound.length === 0) break;
-						for (const b of bound) {
-							loopShadows.add(b.name);
-							skippedForHeaders.add(b.idx);
+						let initStart = afterPat;
+						let initEnd = afterPat;
+						if (tokens[afterPat]?.text === "=") {
+							initStart = afterPat + 1;
+							// Scan up to top-level `,` or `;` within `closeP`
+							let d = 0;
+							let j = initStart;
+							while (j < closeP) {
+								const ht = tokens[j]!;
+								if (ht.kind === "punct") {
+									if (ht.text === "(" || ht.text === "[" || ht.text === "{") d++;
+									else if (ht.text === ")" || ht.text === "]" || ht.text === "}") d--;
+									else if (d === 0 && (ht.text === "," || ht.text === ";")) break;
+								}
+								j++;
+							}
+							initEnd = j;
 						}
-						const initEnd = skipDefaultInitializer(tokens, afterPat, closeP);
+						for (const b of bound) {
+							skippedForHeaders.add(b.idx);
+							if (!forScope.decls.has(b.name)) {
+								forScope.decls.set(b.name, {
+									declTokenIdx: b.idx,
+									declLine: b.line,
+									initStartIdx: initStart,
+									initEndIdx: initEnd,
+									kind: "var",
+								});
+							}
+						}
 						if (tokens[initEnd]?.text === ",") {
 							cur = initEnd + 1;
 							continue;
 						}
 						break;
 					}
-					skipForBindingUntil = closeP;
+				}
+				skipForBindingUntil = closeP;
+				if (forScope.decls.size > 0) {
+					allScopes.push(forScope);
+					exprScopePops.push({ endIdx: bodyEnd, prevScope: current });
+					current = forScope;
+				}
+			} else if (firstTok?.kind === "id" && firstTok.text === "var") {
+				const fnScope = nearestFunctionScope(current);
+				let cur = k + 3;
+				while (cur < closeP && tokens[cur]?.text !== ";") {
+					const bound: { name: string; line: number; idx: number }[] = [];
+					const afterPat = parseBindingPattern(tokens, matchClose, cur, bound);
+					if (bound.length === 0) break;
+					for (const b of bound) {
+						skippedForHeaders.add(b.idx);
+						addShadow(fnScope, b.name);
+					}
+					const nextSep = skipDefaultInitializer(tokens, afterPat, closeP);
+					if (tokens[nextSep]?.text === ",") {
+						cur = nextSep + 1;
+						continue;
+					}
 					break;
 				}
-			}
-			if (loopShadows.size > 0) {
-				if (tokens[closeP + 1]?.text === "{") {
-					// Shadow loop variables inside BOTH the `for (...)` header (cond/update) AND the `{ ... }` body!
-					const hdrScope = makeScope(current, false);
-					paramShadows.set(hdrScope, loopShadows);
-					allScopes.push(hdrScope);
-					exprScopePops.push({ endIdx: closeP + 1, prevScope: current });
-					current = hdrScope;
-					pendingForShadows = loopShadows;
-				} else {
-					// Braceless `for (...) stmt;`: scope loopShadows strictly until the end of the single statement
-					const stmtEnd = scanExpressionEnd(tokens, closeP + 1);
-					const next = makeScope(current, false);
-					paramShadows.set(next, loopShadows);
-					allScopes.push(next);
-					exprScopePops.push({ endIdx: stmtEnd + 1, prevScope: current });
-					current = next;
-				}
+				skipForBindingUntil = closeP;
 			}
 			continue;
 		}
@@ -763,8 +1052,23 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 					p++;
 				}
 				if (p < limit && tokens[p]?.text === "{") {
-					pendingFnBlock = { deferred: true, params: new Set() };
-					k = p - 1;
+					const openBraceIdx = p;
+					const hasName = nextTok.kind === "id" && nextTok.text !== "extends" && !JS_KEYWORDS.has(nextTok.text);
+					const className = hasName ? nextTok.text : null;
+					if (className !== null && !isExpressionPrefix(k)) {
+						// Class declaration has lexical TDZ until class evaluation completes (including `extends`!)
+						if (!current.decls.has(className)) {
+							current.decls.set(className, {
+								declTokenIdx: k + 1,
+								declLine: nextTok.line,
+								initStartIdx: k + 2,
+								initEndIdx: openBraceIdx,
+								kind: "class",
+							});
+						}
+					}
+					// Do NOT skip `extends Base` — record `openBraceIdx` so `extends` expressions scan synchronously!
+					classBodies.set(openBraceIdx, { className });
 				}
 			}
 			continue;
@@ -783,7 +1087,7 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 			parseBindingPattern(tokens, matchClose, k + 2, bound);
 			const shadows = new Set(bound.map((b) => b.name));
 			if (tokens[closeP + 1]?.text === "{") {
-				pendingFnBlock = { deferred: false, params: shadows };
+				pendingFnBlock = { deferred: false, params: shadows, isFunction: false };
 			}
 			k = closeP;
 			continue;
@@ -793,11 +1097,27 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 		if (t.kind === "id" && t.text === "function") {
 			let p = k + 1;
 			if (tokens[p]?.text === "*") p++;
-			if (tokens[p]?.kind === "id") p++;
+			const fnNameTok = tokens[p];
+			const fnName = fnNameTok?.kind === "id" && !JS_KEYWORDS.has(fnNameTok.text) ? fnNameTok.text : null;
+			if (fnName !== null) p++;
 			if (tokens[p]?.text === "(" && matchClose[p]! >= 0) {
 				const closeP = matchClose[p]!;
 				const params = extractParamNames(tokens, matchClose, p, closeP);
-				pendingFnBlock = { deferred: !isInsideSyncHofCall(), params };
+				if (fnName !== null) {
+					params.add(fnName);
+					if (!isExpressionPrefix(k)) {
+						addShadow(current, fnName);
+					}
+				}
+				const isAsyncFn = tokens[k - 1]?.kind === "id" && tokens[k - 1]?.text === "async";
+				const bodyOpen = closeP + 1;
+				const bodyClose = tokens[bodyOpen]?.text === "{" ? (matchClose[bodyOpen] ?? -1) : -1;
+				const isDirectIife = !isAsyncFn && bodyClose >= 0 && tokens[bodyClose + 1]?.text === "(";
+				pendingFnBlock = {
+					deferred: !isDirectIife && !isInsideSyncHofCall(),
+					params,
+					isFunction: true,
+				};
 				k = closeP;
 				continue;
 			}
@@ -815,7 +1135,7 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 			const closeP = matchClose[k + 1]!;
 			if (tokens[closeP + 1]?.text === "{") {
 				const params = extractParamNames(tokens, matchClose, k + 1, closeP);
-				pendingFnBlock = { deferred: true, params };
+				pendingFnBlock = { deferred: true, params, isFunction: true };
 				k = closeP;
 				continue;
 			}
@@ -829,7 +1149,12 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 				k = handleArrowBody(closeP + 1, params);
 				continue;
 			}
-			parenStack.push({ openIdx: k, syncHof: syncCallParens.has(k), braceDepth: braceStack.length });
+			parenStack.push({
+				openIdx: k,
+				syncHof: syncCallParens.has(k),
+				braceDepth: braceStack.length,
+				exprScopeDepth: exprScopePops.length,
+			});
 			continue;
 		}
 		if (t.kind === "punct" && t.text === ")") {
@@ -847,23 +1172,28 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 		}
 
 		if (t.kind === "punct" && t.text === "{") {
-			if (pendingFnBlock !== null) {
-				const next = makeScope(current, pendingFnBlock.deferred);
+			const clsMeta = classBodies.get(k);
+			if (clsMeta !== undefined) {
+				// Class body runs `static` fields & blocks synchronously; methods & instance fields stay deferred.
+				const next = makeScope(current, false, false);
+				if (clsMeta.className !== null) addShadow(next, clsMeta.className);
+				allScopes.push(next);
+				braceStack.push({ isBlock: true, isClassBody: true, prevScope: current });
+				current = next;
+				pendingFnBlock = null;
+			} else if (pendingFnBlock !== null) {
+				const next = makeScope(current, pendingFnBlock.deferred, pendingFnBlock.isFunction);
 				paramShadows.set(next, pendingFnBlock.params);
 				allScopes.push(next);
-				braceStack.push({ isBlock: true, prevScope: current });
+				braceStack.push({ isBlock: true, isClassBody: false, prevScope: current });
 				current = next;
 				pendingFnBlock = null;
 			} else if (isObjectLiteralOpen(k)) {
-				braceStack.push({ isBlock: false, prevScope: current });
+				braceStack.push({ isBlock: false, isClassBody: false, prevScope: current });
 			} else {
-				const next = makeScope(current, false);
-				if (pendingForShadows !== null) {
-					paramShadows.set(next, pendingForShadows);
-					pendingForShadows = null;
-				}
+				const next = makeScope(current, false, false);
 				allScopes.push(next);
-				braceStack.push({ isBlock: true, prevScope: current });
+				braceStack.push({ isBlock: true, isClassBody: false, prevScope: current });
 				current = next;
 			}
 			continue;
@@ -871,6 +1201,31 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 		if (t.kind === "punct" && t.text === "}") {
 			const popped = braceStack.pop();
 			if (popped?.isBlock) current = popped.prevScope;
+			continue;
+		}
+
+		// Handle `var` declaration: hoisted to nearest enclosing function scope so it properly shadows outer `const`/`let`
+		if (t.kind === "id" && t.text === "var" && k > skipForBindingUntil) {
+			const fnScope = nearestFunctionScope(current);
+			let cur = k + 1;
+			while (cur < tokens.length) {
+				const bound: { name: string; line: number; idx: number }[] = [];
+				const afterPat = parseBindingPattern(tokens, matchClose, cur, bound);
+				if (bound.length === 0) break;
+				for (const b of bound) {
+					skippedForHeaders.add(b.idx);
+					addShadow(fnScope, b.name);
+				}
+				let initEnd = afterPat;
+				if (tokens[afterPat]?.text === "=") {
+					initEnd = scanExpressionEnd(tokens, afterPat + 1);
+				}
+				if (tokens[initEnd]?.text === ",") {
+					cur = initEnd + 1;
+					continue;
+				}
+				break;
+			}
 			continue;
 		}
 
@@ -894,6 +1249,7 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 							declLine: b.line,
 							initStartIdx: initStart,
 							initEndIdx: initEnd,
+							kind: "var",
 						});
 					}
 				}
@@ -913,14 +1269,15 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 			const next = tokens[k + 1];
 			if (prev?.kind === "punct" && (prev.text === "." || prev.text === "?.")) continue;
 			if (prev?.kind === "id" && (prev.text === "break" || prev.text === "continue")) continue;
+			// Skip ONLY real object property keys (`{ key:` / `, key:`) and block statement labels (`; label:` / `{ label:`),
+			// NEVER ternary branches inside object literals (`{ speed: fast ? FAST : 1 }`)!
 			if (
 				next?.kind === "punct" &&
 				next.text === ":" &&
-				(prev?.text === "{" ||
-					prev?.text === "}" ||
-					prev?.text === ";" ||
-					prev?.text === "," ||
-					braceStack.at(-1)?.isBlock === false)
+				(prev === undefined ||
+					prev.text === "{" ||
+					prev.text === "," ||
+					(braceStack.at(-1)?.isBlock !== false && (prev.text === "}" || prev.text === ";")))
 			) {
 				continue;
 			}
@@ -951,10 +1308,11 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 						const key = `${ref.name}@${ref.line}->${decl.declLine}`;
 						if (!seen.has(key)) {
 							seen.add(key);
+							const declKind = decl.kind === "class" ? "class" : "const/let";
 							defects.push({
 								kind: "tdz",
 								line: ref.line,
-								message: `Temporal Dead Zone bug: "${ref.name}" is used on line ${ref.line} before its const/let declaration on line ${decl.declLine}. Move the declaration above line ${ref.line}.`,
+								message: `Temporal Dead Zone bug: "${ref.name}" is used on line ${ref.line} before its ${declKind} declaration on line ${decl.declLine}. Move the declaration above line ${ref.line}.`,
 							});
 						}
 					}
@@ -968,40 +1326,101 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 	return defects;
 }
 
-/** Detects known sprite-sheet slicing and double-flip bugs (e.g. Ninja Adventure 16x28 or outer ctx.scale(-1,1) around GameKit.drawActor). */
-function detectSpriteSlicingDefects(html: string): readonly ScriptDefect[] {
-	const defects: ScriptDefect[] = [];
-	if (/ninja-adventure\/content\/character\/[^"'`\s]+\/sprite\.png/i.test(html)) {
-		const m = /\b(?:fh|frameH|frameHeight|cellH)\s*=\s*28\b/.exec(html);
-		if (m) {
-			const line = html.slice(0, m.index).split("\n").length;
-			defects.push({
-				kind: "sprite-slicing",
-				line,
-				message: `Broken Ninja Adventure sprite-sheet slicing on line ${line}: sprite.png is 64x112 (4 direction columns x 7 rows of 16x16 frames), NOT 16x28. Use fw = 16, fh = 16 with col = direction (0..3) and row = walkFrame (0..3).`,
-			});
+/** Replaces JS comments and string/template text with spaces while preserving line numbers (`\n`). */
+function stripJsCommentsAndStringsPreserveLines(code: string): string {
+	const out: string[] = [];
+	let i = 0;
+	const n = code.length;
+	while (i < n) {
+		const ch = code[i]!;
+		if (ch === "/" && code[i + 1] === "/") {
+			out.push("  ");
+			i += 2;
+			while (i < n && code[i] !== "\n") {
+				out.push(" ");
+				i++;
+			}
+			continue;
 		}
-	}
-	if (/GameKit\.drawActor\s*\(/.test(html)) {
-		const lines = html.split("\n");
-		for (let i = 0; i < lines.length; i++) {
-			if (!/GameKit\.drawActor\s*\(/.test(lines[i]!)) continue;
-			const start = Math.max(0, i - 12);
-			let closedBlocks = 0;
-			for (let j = i - 1; j >= start; j--) {
-				const ln = lines[j]!;
-				const restores = (ln.match(/\.restore\s*\(\s*\)/g) ?? []).length;
-				const saves = (ln.match(/\.save\s*\(\s*\)/g) ?? []).length;
-				if (restores > 0) closedBlocks += restores;
-				if (closedBlocks === 0 && /\.scale\s*\(\s*-1\s*,\s*1\s*\)/.test(ln)) {
-					defects.push({
-						kind: "sprite-slicing",
-						line: i + 1,
-						message: `Double horizontal flip near line ${i + 1}: GameKit.drawActor() already flips sprites via actor.facing / { facing }. Remove the outer ctx.scale(-1, 1) on line ${j + 1} so left-facing characters do not moonwalk backwards.`,
-					});
-					break;
+		if (ch === "/" && code[i + 1] === "*") {
+			out.push("  ");
+			i += 2;
+			while (i < n && !(code[i] === "*" && code[i + 1] === "/")) {
+				out.push(code[i] === "\n" ? "\n" : " ");
+				i++;
+			}
+			if (i < n) {
+				out.push("  ");
+				i += 2;
+			}
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "`") {
+			const quote = ch;
+			out.push(" ");
+			i++;
+			while (i < n && code[i] !== quote) {
+				if (code[i] === "\\") {
+					out.push(" ");
+					if (i + 1 < n) out.push(code[i + 1] === "\n" ? "\n" : " ");
+					i += 2;
+					continue;
 				}
-				if (saves > 0) closedBlocks = Math.max(0, closedBlocks - saves);
+				out.push(code[i] === "\n" ? "\n" : " ");
+				i++;
+			}
+			if (i < n) {
+				out.push(" ");
+				i++;
+			}
+			continue;
+		}
+		out.push(ch);
+		i++;
+	}
+	return out.join("");
+}
+
+/** Detects known sprite-sheet slicing and double-flip bugs (e.g. Ninja Adventure 16x28 or outer ctx.scale(-1,1) around GameKit.drawActor). */
+function detectSpriteSlicingDefects(html: string, blocks: readonly InlineScriptBlock[]): readonly ScriptDefect[] {
+	const defects: ScriptDefect[] = [];
+	const hasNinjaSprite = /ninja-adventure\/content\/character\/[^"'`\s]+\/sprite\.png/i.test(html);
+	for (const block of blocks) {
+		const cleanCode = stripJsCommentsAndStringsPreserveLines(block.code);
+		if (hasNinjaSprite) {
+			const m = /\b(?:fh|frameH|frameHeight|cellH)\s*=\s*28\b/.exec(cleanCode);
+			if (m) {
+				const line = block.startLine + cleanCode.slice(0, m.index).split("\n").length - 1;
+				defects.push({
+					kind: "sprite-slicing",
+					line,
+					message: `Broken Ninja Adventure sprite-sheet slicing on line ${line}: sprite.png is 64x112 (4 direction columns x 7 rows of 16x16 frames), NOT 16x28. Use fw = 16, fh = 16 with col = direction (0..3) and row = walkFrame (0..3).`,
+				});
+			}
+		}
+		if (/GameKit\.drawActor\s*\(/.test(cleanCode)) {
+			const lines = cleanCode.split("\n");
+			for (let i = 0; i < lines.length; i++) {
+				if (!/GameKit\.drawActor\s*\(/.test(lines[i]!)) continue;
+				const start = Math.max(0, i - 12);
+				let closedBlocks = 0;
+				for (let j = i - 1; j >= start; j--) {
+					const ln = lines[j]!;
+					const restores = (ln.match(/\.restore\s*\(\s*\)/g) ?? []).length;
+					const saves = (ln.match(/\.save\s*\(\s*\)/g) ?? []).length;
+					if (restores > 0) closedBlocks += restores;
+					if (closedBlocks === 0 && /\.scale\s*\(\s*-1\s*,\s*1\s*\)/.test(ln)) {
+						const drawLine = block.startLine + i;
+						const scaleLine = block.startLine + j;
+						defects.push({
+							kind: "sprite-slicing",
+							line: drawLine,
+							message: `Double horizontal flip near line ${drawLine}: GameKit.drawActor() already flips sprites via actor.facing / { facing }. Remove the outer ctx.scale(-1, 1) on line ${scaleLine} so left-facing characters do not moonwalk backwards.`,
+						});
+						break;
+					}
+					if (saves > 0) closedBlocks = Math.max(0, closedBlocks - saves);
+				}
 			}
 		}
 	}
@@ -1011,18 +1430,18 @@ function detectSpriteSlicingDefects(html: string): readonly ScriptDefect[] {
 /** Isomorphic (browser + server) static HTML5 game script defect detector (unclosed scripts, TDZ, sprite-slicing). */
 export function detectHtmlScriptDefects(html: string): readonly ScriptDefect[] {
 	const defects: ScriptDefect[] = [];
-	const unclosedLine = findUnclosedScriptLine(html);
-	if (unclosedLine !== null) {
+	const scanned = scanHtmlScripts(html);
+	if (scanned.unclosedLine !== null) {
 		defects.push({
 			kind: "structure",
-			line: unclosedLine,
-			message: `Unclosed <script> tag starting near line ${unclosedLine}: HTML appears truncated before </script>.`,
+			line: scanned.unclosedLine,
+			message: `Unclosed <script> tag starting near line ${scanned.unclosedLine}: HTML appears truncated before </script>.`,
 		});
 		return defects;
 	}
-	for (const { code, startLine } of extractInlineScripts(html)) {
+	for (const { code, startLine } of scanned.blocks) {
 		defects.push(...detectTdzDefects(code, startLine));
 	}
-	defects.push(...detectSpriteSlicingDefects(html));
+	defects.push(...detectSpriteSlicingDefects(html, scanned.blocks));
 	return defects;
 }

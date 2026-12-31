@@ -16,9 +16,13 @@ export type WarmTarget = {
 	readonly language: string;
 };
 
+const WARM_CONCURRENCY = 3;
+const MIN_CLIP_BYTES = 128;
+
 export class InstantVoiceCache {
 	#signature = "";
 	#warmingSignature = "";
+	#generation = 0;
 	#raw = new Map<string, ArrayBuffer>();
 	#decoded = new Map<string, AudioBuffer>();
 	#decoding = new Map<string, Promise<AudioBuffer | undefined>>();
@@ -42,6 +46,7 @@ export class InstantVoiceCache {
 		this.#warmAbort?.abort();
 		const abort = new AbortController();
 		this.#warmAbort = abort;
+		const gen = ++this.#generation;
 		this.#warmingSignature = sig;
 		this.#raw.clear();
 		this.#decoded.clear();
@@ -56,9 +61,10 @@ export class InstantVoiceCache {
 			const url = `${SAMPLE_PATH}/phrase/${target.workspace}/${target.robot}/${phrase.id}`;
 			const p = fetch(url, { headers, cache: "reload", signal: abort.signal })
 				.then(async (reply) => {
-					if (!reply.ok || abort.signal.aborted) return undefined;
+					if (!reply.ok || abort.signal.aborted || gen !== this.#generation) return undefined;
 					const buf = await reply.arrayBuffer();
-					if (abort.signal.aborted || buf.byteLength <= 1024) return undefined;
+					if (abort.signal.aborted || gen !== this.#generation || buf.byteLength <= MIN_CLIP_BYTES)
+						return undefined;
 					this.#raw.set(phrase.id, buf);
 					return buf;
 				})
@@ -70,18 +76,30 @@ export class InstantVoiceCache {
 			return p;
 		};
 
-		const surprises = this.#phrases.filter((p) => p.category === "surprise");
-		const rest = this.#phrases.filter((p) => p.category !== "surprise");
+		const runPool = async (items: readonly InstantPhrase[], concurrency: number): Promise<number> => {
+			let nextIdx = 0;
+			let okCount = 0;
+			const worker = async () => {
+				while (!abort.signal.aborted && gen === this.#generation) {
+					const idx = nextIdx++;
+					const item = items[idx];
+					if (!item) return;
+					if (await fetchOne(item)) okCount++;
+				}
+			};
+			await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+			return okCount;
+		};
+
+		const priority = this.#phrases.filter((p) => p.category === "surprise" || p.category === "ack");
+		const rest = this.#phrases.filter((p) => p.category !== "surprise" && p.category !== "ack");
 
 		void (async () => {
-			// Warm surprise phrases immediately in parallel so clicking "Surprise me!" right after page load plays instantly!
-			const surpriseResults = await Promise.all(surprises.map(fetchOne));
-			let fetched = surpriseResults.filter(Boolean).length;
-			for (const phrase of rest) {
-				if (abort.signal.aborted) return;
-				if (await fetchOne(phrase)) fetched++;
-			}
-			if (!abort.signal.aborted) {
+			// Warm surprise + ack fallback first with bounded concurrency so immediate clicks play instantly.
+			let fetched = await runPool(priority, WARM_CONCURRENCY);
+			if (abort.signal.aborted || gen !== this.#generation) return;
+			fetched += await runPool(rest, WARM_CONCURRENCY);
+			if (!abort.signal.aborted && gen === this.#generation) {
 				if (fetched > 0) this.#signature = sig;
 				if (this.#warmingSignature === sig) this.#warmingSignature = "";
 			}
@@ -92,18 +110,33 @@ export class InstantVoiceCache {
 		category: InstantCategory,
 		context: AudioContext,
 	): Promise<{ readonly phrase: InstantPhrase; readonly buffer: AudioBuffer } | undefined> {
+		const gen = this.#generation;
 		let pool = this.#phrases.filter((p) => p.category === category && this.#raw.has(p.id));
 		if (pool.length === 0) {
 			// If a phrase of this category is actively warming right now (e.g. clicked right after load), wait briefly!
 			const inflightCat = this.#phrases
 				.filter((p) => p.category === category)
 				.map((p) => this.#inflight.get(p.id))
-				.filter((p): p is Promise<ArrayBuffer | undefined> => p !== undefined);
+				.filter((p): p is Promise<ArrayBuffer | undefined> => p !== undefined)
+				.map((p) =>
+					p.then((buf) => {
+						if (buf === undefined) throw new Error("empty");
+						return buf;
+					}),
+				);
 			if (inflightCat.length > 0) {
-				await Promise.race([
-					Promise.any(inflightCat).catch(() => undefined),
-					new Promise<void>((r) => setTimeout(r, 1800)),
-				]);
+				let waitTimer: ReturnType<typeof setTimeout> | undefined;
+				try {
+					await Promise.race([
+						Promise.any(inflightCat).catch(() => undefined),
+						new Promise<void>((r) => {
+							waitTimer = setTimeout(r, 1800);
+						}),
+					]);
+				} finally {
+					clearTimeout(waitTimer);
+				}
+				if (gen !== this.#generation) return undefined;
 				pool = this.#phrases.filter((p) => p.category === category && this.#raw.has(p.id));
 			}
 		}
@@ -125,6 +158,7 @@ export class InstantVoiceCache {
 			pending = context
 				.decodeAudioData(raw.slice(0))
 				.then((buf) => {
+					if (gen !== this.#generation) return undefined;
 					this.#decoded.set(chosen.id, buf);
 					return buf;
 				})
@@ -135,15 +169,17 @@ export class InstantVoiceCache {
 			this.#decoding.set(chosen.id, pending);
 		}
 		const buffer = await pending;
-		return buffer ? { phrase: chosen, buffer } : undefined;
+		return buffer && gen === this.#generation ? { phrase: chosen, buffer } : undefined;
 	}
 
 	dropDecoded(): void {
+		this.#generation += 1;
 		this.#decoded.clear();
 		this.#decoding.clear();
 	}
 
 	dispose(): void {
+		this.#generation += 1;
 		this.#warmAbort?.abort();
 		this.#warmAbort = undefined;
 		this.#signature = "";

@@ -181,7 +181,6 @@ export function KidGamesDrawer({
 											robot={robot}
 											settings={settings}
 											studio={studio}
-											variant="drawer"
 										/>
 										<button
 											aria-label={`${isHidden ? t("kidShowGame") : t("kidHideGame")}: ${game.title}`}

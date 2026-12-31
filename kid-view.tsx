@@ -10,7 +10,15 @@ import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import { AgentConversation } from "@earendil-works/pi-roam/v1/sessions";
 import { NotAvailable, useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
 import { useMainConversation } from "@earendil-works/pi-roam/v1/web/sessions";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+	type KeyboardEvent as ReactKeyboardEvent,
+	type ReactNode,
+	useCallback,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import type { GameId, GameRow, RobotId, TtsPronunciationRule } from "./contract.ts";
 import { GameFrame } from "./game-frame.tsx";
 import { themeBadgeIcon } from "./kid-avatar.tsx";
@@ -79,12 +87,23 @@ function KidScreen({
 	readonly conversation: ConversationKey | undefined;
 	readonly said?: ReactNode;
 }) {
-	const { settings, voiceProfile, games, speechReady } = held.data;
+	const { settings, voiceProfile, games, showing: serverShowing, speechReady } = held.data;
 	const { t } = useLabMessages(settings.language);
-	const showing = held.data.showing ?? null;
-	const shown = showing === null ? undefined : games.rows.find((row) => row.game === showing);
+	const participate = held.can.participate;
+	const [localShowing, setLocalShowing] = useState<GameId | null>(null);
+	const rawShowing = participate ? (serverShowing ?? null) : localShowing;
+	const shownRow = rawShowing === null ? undefined : games.rows.find((row) => row.game === rawShowing);
+	const seenGameIdsRef = useRef<Set<GameId>>(new Set());
+	for (const row of games.rows) seenGameIdsRef.current.add(row.game);
+	const vanishedShowing =
+		rawShowing !== null &&
+		(shownRow?.hidden === true ||
+			(shownRow === undefined && (!games.moreAfter || seenGameIdsRef.current.has(rawShowing))));
+	const showing = vanishedShowing ? null : rawShowing;
+	const shown = showing === null ? undefined : shownRow;
 	const updated = useUpdated(showing, shown?.updatedAt);
 	const { overlap } = useAction(play);
+	const { overlap: participateOverlap } = useAction(participate);
 
 	const [drawerOpen, setDrawerOpen] = useState(false);
 	const [settingsOpen, setSettingsOpen] = useState(false);
@@ -194,9 +213,11 @@ function KidScreen({
 	const settingsCloseRef = useRef<HTMLButtonElement | null>(null);
 	const drawerCloseRef = useRef<HTMLButtonElement | null>(null);
 	const drawerOpenerRef = useRef<HTMLElement | null>(null);
+	const playerDialogRef = useRef<HTMLDivElement | null>(null);
+	const playerOpenerRef = useRef<HTMLElement | null>(null);
 	const voiceActionsRef = useRef<VoiceActionsHandle>({ surprise: () => {}, unlock: () => {} });
-	const guardPushedRef = useRef(false);
-	const ignoringPopRef = useRef(false);
+	const guardSeqRef = useRef(0);
+	const activeGuardRef = useRef<number | null>(null);
 
 	const openDrawer = useCallback((explicitOpener?: HTMLElement | null) => {
 		drawerOpenerRef.current =
@@ -217,30 +238,56 @@ function KidScreen({
 
 	const show = useCallback(
 		(game: GameId | null) => {
-			if (game === null) {
+			if (game !== null) {
+				playerOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+			} else {
 				setDrawerOpen(false);
 				setSettingsOpen(false);
 			}
-			void overlap((ctx) => play.show({ game }, ctx)).then((res) => {
+			if (!participate) {
+				setLocalShowing(game);
+				return;
+			}
+			void participateOverlap((ctx) => participate.show({ game }, ctx)).then((res) => {
 				if (res.kind === "failed") {
 					reportError("arcade.gamelab: show", res.error);
 					showToast(friendlyKidError(res.error, t) ?? t("kidErrGeneric"));
-					if (game === null && !guardPushedRef.current) {
+					if (game === null && activeGuardRef.current === null) {
 						try {
-							window.history.pushState({ arcadeGuard: true }, "", window.location.href);
-							guardPushedRef.current = true;
+							const seq = ++guardSeqRef.current;
+							window.history.pushState({ arcadeGuard: seq }, "", window.location.href);
+							activeGuardRef.current = seq;
 						} catch {}
 					}
 				}
 			});
 		},
-		[play, overlap, showToast, t],
+		[participate, participateOverlap, showToast, t],
 	);
 
+	// If a parent hides or deletes the actively played game while showing still points to it, clear cleanly.
 	useEffect(() => {
+		if (!vanishedShowing) return;
+		if (participate) {
+			void participateOverlap((ctx) => participate.show({ game: null }, ctx));
+		} else {
+			setLocalShowing(null);
+		}
+	}, [vanishedShowing, participate, participateOverlap]);
+
+	// Restore focus to the game launcher when closing the full-screen player dialog.
+	const prevShowingRef = useRef<GameId | null>(showing);
+	useEffect(() => {
+		const prev = prevShowingRef.current;
+		prevShowingRef.current = showing;
 		if (showing !== null) {
 			setDrawerOpen(false);
 			setSettingsOpen(false);
+			playerDialogRef.current?.querySelector<HTMLElement>("button")?.focus();
+		} else if (prev !== null) {
+			const opener = playerOpenerRef.current;
+			playerOpenerRef.current = null;
+			opener?.focus?.();
 		}
 		setRestartSeq(0);
 	}, [showing]);
@@ -306,15 +353,17 @@ function KidScreen({
 
 	const hasOverlay = showing !== null || drawerOpen || settingsOpen;
 	useEffect(() => {
-		if (hasOverlay && !guardPushedRef.current) {
+		if (hasOverlay && activeGuardRef.current === null) {
 			try {
-				window.history.pushState({ arcadeGuard: true }, "", window.location.href);
-				guardPushedRef.current = true;
+				const seq = ++guardSeqRef.current;
+				window.history.pushState({ arcadeGuard: seq }, "", window.location.href);
+				activeGuardRef.current = seq;
 			} catch {}
-		} else if (!hasOverlay && guardPushedRef.current) {
-			guardPushedRef.current = false;
-			if (window.history.state && (window.history.state as { arcadeGuard?: boolean }).arcadeGuard) {
-				ignoringPopRef.current = true;
+		} else if (!hasOverlay && activeGuardRef.current !== null) {
+			const closingSeq = activeGuardRef.current;
+			activeGuardRef.current = null;
+			const state = window.history.state as { arcadeGuard?: number } | null;
+			if (state?.arcadeGuard === closingSeq) {
 				window.history.back();
 			}
 		}
@@ -323,12 +372,11 @@ function KidScreen({
 	// Clean up any pushed history guard on unmount (e.g. parent switching back out of child preview).
 	useEffect(() => {
 		return () => {
-			if (
-				guardPushedRef.current &&
-				window.history.state &&
-				(window.history.state as { arcadeGuard?: boolean }).arcadeGuard
-			) {
-				guardPushedRef.current = false;
+			const active = activeGuardRef.current;
+			if (active === null) return;
+			activeGuardRef.current = null;
+			const state = window.history.state as { arcadeGuard?: number } | null;
+			if (state?.arcadeGuard === active) {
 				try {
 					window.history.replaceState(null, "", window.location.href);
 				} catch {}
@@ -338,11 +386,14 @@ function KidScreen({
 
 	useEffect(() => {
 		const onPopState = () => {
-			if (ignoringPopRef.current) {
-				ignoringPopRef.current = false;
+			const active = activeGuardRef.current;
+			const state = window.history.state as { arcadeGuard?: number } | null;
+			if (active === null || state?.arcadeGuard === active) return;
+			if (typeof state?.arcadeGuard === "number" && state.arcadeGuard < active) {
+				activeGuardRef.current = state.arcadeGuard;
 				return;
 			}
-			guardPushedRef.current = false;
+			activeGuardRef.current = null;
 			if (settingsOpen) {
 				setSettingsOpen(false);
 				settingsTriggerRef.current?.focus();
@@ -365,6 +416,40 @@ function KidScreen({
 			window.removeEventListener("keydown", onKeyDown);
 		};
 	}, [drawerOpen, closeDrawer, settingsOpen, showing, show]);
+
+	const handleParentReturn = useCallback(() => {
+		if (!onParent) return;
+		const active = activeGuardRef.current;
+		if (active !== null) {
+			activeGuardRef.current = null;
+			const state = window.history.state as { arcadeGuard?: number } | null;
+			if (state?.arcadeGuard === active) {
+				try {
+					window.history.replaceState(null, "", window.location.href);
+				} catch {}
+			}
+		}
+		onParent();
+	}, [onParent]);
+
+	const handleSettingsKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
+		if (e.key !== "Tab") return;
+		const focusables = [
+			...e.currentTarget.querySelectorAll<HTMLElement>(
+				'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+			),
+		];
+		if (focusables.length === 0) return;
+		const first = focusables[0]!;
+		const last = focusables[focusables.length - 1]!;
+		if (e.shiftKey && document.activeElement === first) {
+			e.preventDefault();
+			last.focus();
+		} else if (!e.shiftKey && document.activeElement === last) {
+			e.preventDefault();
+			first.focus();
+		}
+	}, []);
 
 	useEffect(() => {
 		if (!settingsOpen) return;
@@ -498,8 +583,10 @@ function KidScreen({
 						{settingsOpen ? (
 							<div
 								aria-label={t("kidSettingsTitle")}
+								aria-modal="true"
 								className={styles.kidSettingsPanel}
 								data-kid-settings-panel="open"
+								onKeyDown={handleSettingsKeyDown}
 								role="dialog"
 							>
 								<div className={styles.kidSettingsHead}>
@@ -591,7 +678,12 @@ function KidScreen({
 						) : null}
 					</div>
 					{onParent === undefined ? null : (
-						<Button className={styles.parentBackBtn} data-parent-back="" hierarchy="secondary" onClick={onParent}>
+						<Button
+							className={styles.parentBackBtn}
+							data-parent-back=""
+							hierarchy="secondary"
+							onClick={handleParentReturn}
+						>
 							<span className={styles.parentBackFull}>{t("viewAsParent")}</span>
 							<span className={styles.parentBackShort}>{t("parentShort")}</span>
 						</Button>
@@ -679,7 +771,14 @@ function KidScreen({
 			) : null}
 
 			{showing === null ? null : (
-				<div className={styles.player} data-player={showing}>
+				<div
+					aria-label={shown?.title || t("games")}
+					aria-modal="true"
+					className={styles.player}
+					data-player={showing}
+					ref={playerDialogRef}
+					role="dialog"
+				>
 					<div className={styles.gameNavBar} data-game-nav="">
 						<button
 							aria-label={t("kidBack")}
@@ -709,7 +808,7 @@ function KidScreen({
 						game={showing}
 						language={settings.language}
 						onBack={() => show(null)}
-						player={play}
+						player={participate ?? play}
 						revision={`${shown?.updatedAt ?? 0}-${restartSeq}`}
 						title={shown?.title ?? ""}
 					/>

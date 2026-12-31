@@ -5,6 +5,12 @@
 import type { Access, Held } from "@earendil-works/pi-roam/v1/web";
 import type { RobotKind, StudioKind } from "./contract.ts";
 
+export const ROBOT_NO_READ = [] as const;
+export const ROBOT_SETTINGS_READ = ["settings"] as const;
+export const ROBOT_SHELL_READ = ["settings", "session"] as const;
+export const ROBOT_PARENT_READ = ["settings", "session", "games", "showing"] as const;
+export type RobotParentHeld = Held<typeof RobotKind.contract, typeof ROBOT_PARENT_READ>;
+
 export const ROBOT_READ = ["settings", "voiceProfile", "session", "games", "showing", "speechReady"] as const;
 export type RobotHeld = Held<typeof RobotKind.contract, typeof ROBOT_READ>;
 

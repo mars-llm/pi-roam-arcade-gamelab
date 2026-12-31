@@ -27,6 +27,15 @@ import { STUDIO_VIEW_READ, StudioScreen } from "./studio-view.tsx";
 export default defineFacet((_host, self) => {
 	self.contribute(PluginTexts, [
 		{
+			locale: "en",
+			plugins: {
+				[arcadePlugin.name]: {
+					title: CATALOG.en.pluginTitle,
+					description: CATALOG.en.pluginDescription,
+				},
+			},
+		},
+		{
 			locale: "de",
 			plugins: {
 				[arcadePlugin.name]: {

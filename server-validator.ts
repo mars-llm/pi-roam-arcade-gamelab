@@ -25,6 +25,7 @@ export function checkScriptsSyntaxV8(html: string): readonly ScriptDefect[] {
 		});
 		return defects;
 	}
+	const classicBlocks: { readonly code: string; readonly startLine: number }[] = [];
 	for (const { code, startLine, isModule } of extractInlineScripts(html)) {
 		if (isModule) {
 			defects.push({
@@ -34,6 +35,7 @@ export function checkScriptsSyntaxV8(html: string): readonly ScriptDefect[] {
 			});
 			continue;
 		}
+		classicBlocks.push({ code, startLine });
 		try {
 			new vm.Script(code, { filename: "game.html", lineOffset: startLine - 1 });
 		} catch (err) {
@@ -47,12 +49,28 @@ export function checkScriptsSyntaxV8(html: string): readonly ScriptDefect[] {
 			});
 		}
 	}
+	// Combined classic-scripts parse catches cross-script global lexical redeclarations (`const`/`let`/`class`).
+	if (defects.length === 0 && classicBlocks.length > 1) {
+		// Leading `;\n` prevents a `"use strict"` prologue in block 1 from changing strict-mode parsing of block 2.
+		const combined = `;\n${classicBlocks.map((b) => b.code).join("\n;\n")}`;
+		try {
+			new vm.Script(combined, { filename: "game.html" });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			defects.push({
+				kind: "syntax",
+				line: classicBlocks[1]!.startLine,
+				message: `Cross-script JavaScript SyntaxError near line ${classicBlocks[1]!.startLine}: ${msg}`,
+			});
+		}
+	}
 	return defects;
 }
 
 const REAL_RASTER_ASSET_RE =
 	/(?:\/assets\/packs\/|\/x\/arcade\.gamelab\/forge\/|data:image\/(?:png|webp|jpeg)|GameKit\.loadImages)/i;
 const REAL_IMAGE_SPRITE_RE = /(?:new\s+Image\s*\(|createElement\s*\(\s*["']img["']\s*\))/i;
+const REAL_SVG_ASSET_RE = /(?:data:image\/svg\+xml|<svg\b)/i;
 
 /**
  * Checks that full newly built games (`> 4 KB`) use real visual assets rather than primitive
@@ -61,7 +79,7 @@ const REAL_IMAGE_SPRITE_RE = /(?:new\s+Image\s*\(|createElement\s*\(\s*["']img["
 export function hasRealVisualAssets(html: string, requireRasterAssets = false): boolean {
 	if (REAL_RASTER_ASSET_RE.test(html)) return true;
 	if (requireRasterAssets) return false;
-	return REAL_IMAGE_SPRITE_RE.test(html);
+	return REAL_IMAGE_SPRITE_RE.test(html) || REAL_SVG_ASSET_RE.test(html);
 }
 
 /** Full server/worker pre-flight check for a complete HTML5 game page. Returns `null` if clean, or rejection reason. */

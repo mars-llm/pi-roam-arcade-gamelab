@@ -111,6 +111,7 @@ describe("pixel-forge.ts (zero-sidecar WASM)", () => {
 
 		const sandbox: Record<string, unknown> = {
 			Buffer,
+			ArrayBuffer,
 			Uint8Array,
 			Uint8ClampedArray,
 			Float32Array,
@@ -118,6 +119,8 @@ describe("pixel-forge.ts (zero-sidecar WASM)", () => {
 			Math,
 			Array,
 			Object,
+			Number,
+			RegExp,
 			fetch: () => {
 				throw new Error("fetch is forbidden under connect-src 'none'");
 			},
@@ -126,20 +129,40 @@ describe("pixel-forge.ts (zero-sidecar WASM)", () => {
 		vm.runInNewContext(js, sandbox);
 
 		const api = sandbox.GameLabPixelForge as {
+			palettes: Record<string, number[][]>;
+			animatePixelWarp: (idle: Uint8Array, sz: number, act: string, ph: number) => Uint8Array;
 			ready: () => Promise<{
+				palettes: Record<string, number[][]>;
 				autotile: (o?: Record<string, unknown>) => { width: number; height: number; rgba: Uint8ClampedArray };
 				animate: (
-					idle: Uint8Array,
+					idle: unknown,
 					o?: Record<string, unknown>,
-				) => { width: number; height: number; grids: Uint8Array[] };
+				) => { width: number; height: number; grids: Uint8Array[]; rgba: Uint8ClampedArray };
 			}>;
 		};
 		assert.ok(api && typeof api.ready === "function");
+		assert.equal(Object.isFrozen(api.palettes), true, "Mode 3 palettes map must be frozen");
+		assert.equal(Object.isFrozen(api.palettes.hero_orange), true, "Mode 3 palette entries must be frozen");
+		assert.equal(Object.isFrozen(api.palettes.hero_orange?.[3]), true, "Mode 3 RGBA tuples must be frozen");
+
 		const rt = await api.ready();
 		const tiles = rt.autotile({ material: "wood", seed: 12, size: 16 });
 		assert.equal(tiles.width, 144);
 		assert.equal(tiles.height, 16);
 		assert.equal(tiles.rgba.length, 144 * 16 * 4);
+
+		// Prototype keys on palette/material must fall back safely (never invisible/crash)
+		const protoTiles = rt.autotile({ material: "toString", palette: "constructor", seed: 12, size: 16 });
+		assert.ok(protoTiles.rgba.some((v, idx) => idx % 4 === 3 && v > 0));
+
+		// Hex-string custom palettes must parse to visible RGBA colors
+		const hexTiles = rt.autotile({
+			material: "moss",
+			palette: ["#111111", "#aa2200", "#ff5500", "#ffbb44", "#226644", "#44bb77", "#ffff88"],
+			seed: 12,
+			size: 16,
+		});
+		assert.ok(hexTiles.rgba.some((v, idx) => idx % 4 === 0 && v === 0xff));
 
 		const idle = new Uint8Array(256);
 		for (let r = 4; r < 12; r++) for (let c = 5; c < 11; c++) idle[r * 16 + c] = 3;
@@ -148,7 +171,22 @@ describe("pixel-forge.ts (zero-sidecar WASM)", () => {
 		assert.equal(anim.width, 80);
 		assert.equal(anim.height, 16);
 
-		// Invalid idle buffer length must fail loudly with RangeError instead of silently corrupting WASM memory
+		// Out-of-range phase in animatePixelWarp must mask ph & 3 cleanly
+		const warpedHigh = api.animatePixelWarp(idle, 16, "walk", 99);
+		const warpedNeg = api.animatePixelWarp(idle, 16, "walk", -1);
+		assert.ok(warpedHigh.some((v) => v > 0));
+		assert.ok(warpedNeg.some((v) => v > 0));
+
+		// Actions list must be capped at <= 16 and strip prototype/unknown keys
+		const manyActs = Array.from({ length: 30 }, () => "walk");
+		const capped = rt.animate(idle, { actions: ["toString", ...manyActs], palette: "toString" });
+		assert.equal(capped.grids.length, 1 + 16 * 4);
+
+		// String of length 256 or invalid idle buffer must throw RangeError
+		assert.throws(
+			() => rt.animate("x".repeat(256)),
+			(err: unknown) => typeof err === "object" && err !== null && (err as { name?: string }).name === "RangeError",
+		);
 		assert.throws(
 			() => rt.animate(new Uint8Array(10)),
 			(err: unknown) => typeof err === "object" && err !== null && (err as { name?: string }).name === "RangeError",
@@ -182,7 +220,82 @@ describe("pixel-forge.ts (zero-sidecar WASM)", () => {
 		noPlte[25] = 3;
 		assert.throws(() => decodePngRgba(noPlte), /PLTE/i);
 
+		// encodeRgbaPng must enforce integer & upper-dimension bounds
+		assert.throws(() => encodeRgbaPng(1.5, 4, new Uint8Array(64)), RangeError);
+		assert.throws(() => encodeRgbaPng(2048, 4, new Uint8Array(2048 * 4 * 4)), RangeError);
+
 		assert.ok(Object.keys(PIXEL_FORGE_PALETTES).length >= 5);
+	});
+
+	it("compares raw 16-bit tRNS color keys without low-byte masking in decodePngRgba", async () => {
+		const { deflateSync } = await import("node:zlib");
+		const crcTable = new Uint32Array(256);
+		for (let n = 0; n < 256; n++) {
+			let c = n;
+			for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+			crcTable[n] = c >>> 0;
+		}
+		const chunk = (type: string, data: Buffer) => {
+			const out = Buffer.alloc(12 + data.length);
+			out.writeUInt32BE(data.length, 0);
+			out.write(type, 4, 4, "ascii");
+			data.copy(out, 8);
+			let c = 0xffffffff;
+			for (let i = 4; i < 8 + data.length; i++) c = (crcTable[(c ^ out[i]!) & 0xff] ?? 0) ^ (c >>> 8);
+			out.writeUInt32BE((c ^ 0xffffffff) >>> 0, 8 + data.length);
+			return out;
+		};
+		const makeRgbPngWithTrns = (trnsVals: [number, number, number]) => {
+			const ihdr = Buffer.alloc(13);
+			ihdr.writeUInt32BE(1, 0);
+			ihdr.writeUInt32BE(1, 4);
+			ihdr[8] = 8;
+			ihdr[9] = 2; // RGB
+			const trns = Buffer.alloc(6);
+			trns.writeUInt16BE(trnsVals[0], 0);
+			trns.writeUInt16BE(trnsVals[1], 2);
+			trns.writeUInt16BE(trnsVals[2], 4);
+			const idat = deflateSync(Buffer.from([0, 5, 6, 7]));
+			return Buffer.concat([
+				Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+				chunk("IHDR", ihdr),
+				chunk("tRNS", trns),
+				chunk("IDAT", idat),
+				chunk("IEND", Buffer.alloc(0)),
+			]);
+		};
+		// High byte non-zero (0x0105) must NOT match 8-bit sample 5
+		const opaque = decodePngRgba(makeRgbPngWithTrns([0x0105, 0x0006, 0x0007]));
+		assert.equal(opaque.rgba[3], 255);
+		// Exact 16-bit match (0x0005, 0x0006, 0x0007) marks pixel transparent
+		const transparent = decodePngRgba(makeRgbPngWithTrns([5, 6, 7]));
+		assert.equal(transparent.rgba[3], 0);
+	});
+
+	it("accepts /assets/packs/... sourcePath in Mode 2 and rejects traversal or missing slash", async () => {
+		const cache = memoryCache();
+		const rgba = new Uint8Array(16 * 16 * 4);
+		for (let i = 0; i < rgba.length; i += 4) {
+			rgba[i] = 80;
+			rgba[i + 1] = 200;
+			rgba[i + 2] = 120;
+			rgba[i + 3] = 255;
+		}
+		const srcPng = encodeRgbaPng(16, 16, rgba);
+		const res = await forgePixelAsset(
+			{ kind: "quantize", size: 16, sourcePath: "/assets/packs/hero/idle.png", actions: ["walk"] },
+			{ cache, readSourcePng: async (p) => (p === "assets/packs/hero/idle.png" ? srcPng : null) },
+		);
+		assert.equal(res.frameCount, 5);
+
+		await assert.rejects(
+			() =>
+				forgePixelAsset(
+					{ kind: "quantize", size: 16, sourcePath: "packs_evil.png", actions: ["walk"] },
+					{ cache, readSourcePng: async () => srcPng },
+				),
+			/valid local PNG path/i,
+		);
 	});
 
 	it("quantizes an external RGBA PNG into an animated 16x16 strip (Mode 2) without cache-key collisions", async () => {

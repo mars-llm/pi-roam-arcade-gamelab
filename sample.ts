@@ -5,14 +5,16 @@
 // `instantPhrase` (prevents query-param cache-busting DoS), and sends `Vary: Authorization`.
 
 import {
+	BACKGROUND_CONTEXT,
 	type Ctx,
 	checkValue,
 	contribute,
+	type FacetHost,
 	type PiRoamPrincipal,
 	WorkspaceId,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
-import { Http, type HttpRequest, type HttpResponse } from "@earendil-works/pi-roam/v1/server";
+import { Http, type HttpRequest, type HttpResponse, ServerRuntime } from "@earendil-works/pi-roam/v1/server";
 import { RobotId, RobotKind, SAMPLE_PATH, SpeechId, SpeechKind } from "./contract.ts";
 import { arcadePlugin } from "./plugin.ts";
 import { activeStudioSettings } from "./server/external-assets.ts";
@@ -52,17 +54,23 @@ function audioResponse(bytes: Uint8Array, mime: string, cacheControl = "private,
 	};
 }
 
-export function serveSamples(host: Parameters<typeof contribute>[0]): void {
-	const previewCache = new Map<string, { readonly bytes: Uint8Array; readonly mime: string }>();
-	const phraseCache = new Map<string, { readonly bytes: Uint8Array; readonly mime: string }>();
+type CacheEntry = { readonly bytes: Uint8Array; readonly mime: string };
+type InflightMap = Map<string, Promise<CacheEntry | number>>;
+type RuntimeHandle = { readonly value: ServerRuntime };
+
+export function serveSamples(host: FacetHost<PiRoamPrincipal>): void {
+	const previewCache = new Map<string, CacheEntry>();
+	const phraseCache = new Map<string, CacheEntry>();
+	const inflightSyntheses: InflightMap = new Map();
 	contribute(host, arcadePlugin.id("sample"), (self) => {
+		const runtime = self.registry(ServerRuntime);
 		self.contribute(Http, {
 			routes: {
 				[`GET ${SAMPLE_PATH}/:workspace/:kind/:thing`]: {
-					handler: (request, ctx) => sample(request, ctx, previewCache),
+					handler: (request, ctx) => sample(request, ctx, previewCache, inflightSyntheses, runtime),
 				},
 				[`GET ${SAMPLE_PATH}/phrase/:workspace/:thing/:phraseId`]: {
-					handler: (request, ctx) => instantPhrase(request, ctx, phraseCache),
+					handler: (request, ctx) => instantPhrase(request, ctx, phraseCache, inflightSyntheses, runtime),
 				},
 			},
 		});
@@ -72,7 +80,9 @@ export function serveSamples(host: Parameters<typeof contribute>[0]): void {
 async function sample(
 	request: HttpRequest,
 	ctx: Ctx,
-	cache: Map<string, { readonly bytes: Uint8Array; readonly mime: string }>,
+	cache: Map<string, CacheEntry>,
+	inflightSyntheses: InflightMap,
+	runtime: RuntimeHandle,
 ): Promise<HttpResponse> {
 	const { workspace, kind, thing } = request.params;
 	if (checkValue(WorkspaceId, workspace) !== undefined || (kind !== "robot" && kind !== "speech")) {
@@ -99,16 +109,35 @@ async function sample(
 	}
 	if (!(await allowed(workspace as WorkspaceId, kind, thing!, ctx))) return { kind: "error", status: 403 };
 
-	const speech = await speechAt(workspace as WorkspaceId, ctx);
+	let speech: SpeechRow | undefined;
+	if (kind === "speech") {
+		try {
+			const store = await ctx.get(ArcadeStore, {});
+			const row = (await store.speeches.one.page({ speech: thing as SpeechId }, 1, ctx)).items[0];
+			if (row !== undefined && row.url !== "" && row.token !== "") speech = row;
+		} catch {
+			return { kind: "error", status: 503 };
+		}
+	} else {
+		speech = await speechAt(workspace as WorkspaceId, ctx);
+	}
 	if (speech === undefined) return { kind: "error", status: 503 };
 	const text = SAMPLES[language.toLowerCase().slice(0, 2)] ?? SAMPLES.en!;
-	return synthesizeCached(speech, { engine, voice, speed: Math.round(speed * 20) / 20, language, text }, ctx, cache);
+	return synthesizeCached(
+		speech,
+		{ engine, voice, speed: Math.round(speed * 20) / 20, language, text },
+		cache,
+		inflightSyntheses,
+		runtime,
+	);
 }
 
 async function instantPhrase(
 	request: HttpRequest,
 	ctx: Ctx,
-	cache: Map<string, { readonly bytes: Uint8Array; readonly mime: string }>,
+	cache: Map<string, CacheEntry>,
+	inflightSyntheses: InflightMap,
+	runtime: RuntimeHandle,
 ): Promise<HttpResponse> {
 	const { workspace, thing, phraseId } = request.params;
 	if (checkValue(WorkspaceId, workspace) !== undefined || checkValue(RobotId, thing) !== undefined || !phraseId) {
@@ -155,13 +184,12 @@ async function instantPhrase(
 			language,
 			text: spokenText,
 		},
-		ctx,
 		cache,
+		inflightSyntheses,
+		runtime,
 		"private, no-cache",
 	);
 }
-
-const inflightSyntheses = new Map<string, Promise<{ readonly bytes: Uint8Array; readonly mime: string } | number>>();
 
 async function synthesizeCached(
 	speech: SpeechRow,
@@ -172,8 +200,9 @@ async function synthesizeCached(
 		readonly language: string;
 		readonly text: string;
 	},
-	ctx: Ctx,
-	cache: Map<string, { readonly bytes: Uint8Array; readonly mime: string }>,
+	cache: Map<string, CacheEntry>,
+	inflightSyntheses: InflightMap,
+	runtime: RuntimeHandle,
 	cacheControl = "private, max-age=86400",
 ): Promise<HttpResponse> {
 	const key = `${speech.url}\0${params.engine}\0${params.voice}\0${params.speed}\0${params.language}\0${params.text}`;
@@ -192,14 +221,20 @@ async function synthesizeCached(
 			if (params.voice !== "") body.voice = params.voice;
 			let reply: Awaited<ReturnType<typeof safeOutboundRequest>>;
 			try {
-				reply = await withToken(speech, ctx, (token) =>
-					safeOutboundRequest(`${speech.url}/speak`, {
-						method: "POST",
-						headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-						body: JSON.stringify(body),
-						timeoutMs: 20_000,
-						maxBytes: MAX_SAMPLE_BYTES,
-					}),
+				// Run shared outbound synthesis on an independent background root context so one caller aborting
+				// mid-flight never cancels the shared synthesis for coalesced callers.
+				reply = await runtime.value.host.root(
+					(root) =>
+						withToken(speech, root, (token) =>
+							safeOutboundRequest(`${speech.url}/speak`, {
+								method: "POST",
+								headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+								body: JSON.stringify(body),
+								timeoutMs: 20_000,
+								maxBytes: MAX_SAMPLE_BYTES,
+							}),
+						),
+					BACKGROUND_CONTEXT,
 				);
 			} catch {
 				return 503;
@@ -222,7 +257,7 @@ async function synthesizeCached(
 			cache.set(key, entry);
 			return entry;
 		})().finally(() => {
-			inflightSyntheses.delete(key);
+			if (inflightSyntheses.get(key) === pending) inflightSyntheses.delete(key);
 		});
 		inflightSyntheses.set(key, pending);
 	}

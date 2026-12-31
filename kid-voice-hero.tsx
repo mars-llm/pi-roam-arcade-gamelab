@@ -120,6 +120,13 @@ export function VoiceHero({
 
 	useEffect(() => {
 		if (buildStartedAt === null) return;
+		if (
+			!magic.isBuildingSurprise &&
+			(effectivePhase === "speaking" || effectivePhase === "listening" || effectivePhase === "hearing")
+		) {
+			setBuildStartedAt(null);
+			return;
+		}
 		if (effectivePhase === "off" && !magic.isBuildingSurprise) {
 			const id = window.setTimeout(() => setBuildStartedAt(null), 4000);
 			return () => window.clearTimeout(id);
@@ -530,8 +537,10 @@ function useVoice(
 				engine.interrupt();
 				engine.setMuted(true);
 			} else if (!engine.running || !engine.micReady) {
-				engine.playListenChime();
-				void engine.start();
+				engine.unlockAudio();
+				void engine.start().then(() => {
+					if (engine.running && engine.micReady && !engine.muted) engine.unmuteWithChime();
+				});
 			} else if (engine.audioBlocked) {
 				engine.unblock();
 				engine.unmuteWithChime();

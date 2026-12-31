@@ -10,12 +10,30 @@ import type { ConversationView } from "@earendil-works/pi-roam/v1/web";
 import { DEFAULT_VOICE_PROFILE, type GameId } from "../contract.ts";
 import { LAB_SETTINGS, LAB_STUDIO, labRoute, MAIN } from "../lab-route.ts";
 import { responses } from "../voice/answers.ts";
+import { BargeInDetector, Pcm16kResampler } from "../voice/barge-in.ts";
 import { ttsStepsForQuality, VoiceEngine } from "../voice/engine.ts";
-import { CANDIDATE_START_MS, Interruption, isEcho, meaningful } from "../voice/interruption.ts";
+import { InstantVoiceCache } from "../voice/instant-cache.ts";
+import { CANDIDATE_START_MS, ENDED_TURN_TIMEOUT_MS, Interruption, isEcho, meaningful } from "../voice/interruption.ts";
+import { SpeechPlayback } from "../voice/playback.ts";
 import { bargeInPhase, echoCancellationFor } from "../voice/policy.ts";
 import { AGENT_AUDIO, HUMAN_AUDIO, parseRoomFrame } from "../voice/protocol.ts";
-import { SpeechChunker } from "../voice/speech-text.ts";
+import { normalizeForTts, SpeechChunker } from "../voice/speech-text.ts";
 import { isTransient, PendingTranscripts, voiceMessage } from "../voice/transcripts.ts";
+import { createSafeWsDispatcher, truncateCloseReason } from "../voice.ts";
+
+function deferred<T = void>(): {
+	readonly promise: Promise<T>;
+	readonly resolve: (value: T | PromiseLike<T>) => void;
+	readonly reject: (reason?: unknown) => void;
+} {
+	let resolve!: (value: T | PromiseLike<T>) => void;
+	let reject!: (reason?: unknown) => void;
+	const promise = new Promise<T>((res, rej) => {
+		resolve = res;
+		reject = rej;
+	});
+	return { promise, resolve, reject };
+}
 
 describe("voice/protocol.ts", () => {
 	it("decodes even- and odd-length ID binary audio frames with proper PCM alignment", () => {
@@ -26,6 +44,7 @@ describe("voice/protocol.ts", () => {
 		assert.equal(decEven.kind, AGENT_AUDIO);
 		assert.equal(decEven.id, "ab");
 		assert.deepEqual([...decEven.pcm], [0x10, 0x20, 0x30, 0x40]);
+		assert.equal(decEven.pcm.buffer, even.buffer, "parseRoomFrame must return a zero-copy subarray");
 
 		// Odd ID length ("abc" -> headerEnd=5, 1 padding byte -> pcmOffset=6)
 		const odd = new Uint8Array([HUMAN_AUDIO, 3, 97, 98, 99, 0x00, 0xaa, 0xbb]);
@@ -34,6 +53,7 @@ describe("voice/protocol.ts", () => {
 		assert.equal(decOdd.kind, HUMAN_AUDIO);
 		assert.equal(decOdd.id, "abc");
 		assert.deepEqual([...decOdd.pcm], [0xaa, 0xbb]);
+		assert.equal(decOdd.pcm.buffer, odd.buffer, "parseRoomFrame must return a zero-copy subarray");
 	});
 
 	it("rejects truncated frames safely", () => {
@@ -90,12 +110,58 @@ describe("voice/policy.ts & voice/answers.ts", () => {
 });
 
 describe("voice/interruption.ts", () => {
-	it("filters fillers and detects 3+ word speaker echoes", () => {
+	it("filters fillers and detects 3+ word and CJK speaker echoes without blocking short replies", () => {
 		assert.equal(meaningful("uhm... hmm"), false);
 		assert.equal(meaningful("build a space game"), true);
 		assert.equal(meaningful("猫"), true);
 		assert.equal(isEcho("let us build a space game", ["Let us build a space game together!"]), true);
 		assert.equal(isEcho("stop now", ["Stop now please"]), false);
+
+		// Japanese echo detection (exact substring + slight ASR variation) vs genuine short/new requests
+		const jaRobot = ["新しい宇宙ゲームを作ろう！星を集めてね。"];
+		assert.equal(isEcho("宇宙ゲームを作ろう", jaRobot), true);
+		assert.equal(isEcho("新しい宇宙ゲームをつくろう", jaRobot), true);
+		assert.equal(isEcho("止めて", jaRobot), false);
+		assert.equal(isEcho("ストップ", jaRobot), false);
+		assert.equal(isEcho("宇宙ゲームをもっと速くして", jaRobot), false);
+	});
+
+	it("recovers cleanly from a missed final after speech_end and on STT error", () => {
+		let clock = 5000;
+		const intr = new Interruption({
+			state: () => ({ busy: false, speaking: false, chatMode: false, agentName: "Byte", said: () => [] }),
+			cutSpeech: () => {},
+			stopRun: () => {},
+			dropStream: () => {},
+			log: () => {},
+			now: () => clock,
+		});
+
+		// Turn 1: cough/noise gets speech_start -> speech_end with NO final
+		intr.speechStart();
+		intr.speechEnd();
+		assert.equal(intr.hasOpenTurns, true);
+
+		// Turn 2: real speech arrives and produces final (temporarily buffered while turn 1 is open)
+		clock += 500;
+		intr.speechStart();
+		intr.speechEnd();
+		assert.deepEqual(intr.final("build a racing game"), { text: undefined, stopped: false });
+		assert.equal(intr.hasOpenTurns, true);
+
+		// After ENDED_TURN_TIMEOUT_MS, tick() expires the stale ended turn and flushes buffered text
+		clock += ENDED_TURN_TIMEOUT_MS - 1;
+		assert.deepEqual(intr.tick(), { text: undefined, stopped: false });
+		clock += 1;
+		assert.deepEqual(intr.tick(), { text: "build a racing game", stopped: false });
+		assert.equal(intr.hasOpenTurns, false);
+
+		// STT error drops an unfinalized open turn so subsequent transcripts deliver immediately
+		intr.speechStart();
+		assert.deepEqual(intr.error(), { text: undefined, stopped: false });
+		assert.equal(intr.hasOpenTurns, false);
+		intr.speechStart();
+		assert.deepEqual(intr.final("add turbo boost"), { text: "add turbo boost", stopped: false });
 	});
 
 	it("drops silent barge-in candidates after CANDIDATE_START_MS and joins overlapping finals", () => {
@@ -154,10 +220,12 @@ describe("voice/interruption.ts", () => {
 });
 
 describe("voice/transcripts.ts", () => {
-	it("delivers transcripts sequentially with stable requestId across transient retries", async () => {
+	it("delivers transcripts sequentially with stable requestId across transient retries without aborting active builds", async () => {
 		const seen: Array<{ text: string; requestId: string }> = [];
 		let failOnce = true;
+		let stopCalls = 0;
 		const errors: string[] = [];
+		const delivered = deferred<void>();
 		const queue = new PendingTranscripts({
 			target: () => ({
 				async send(text, requestId) {
@@ -166,29 +234,62 @@ describe("voice/transcripts.ts", () => {
 						failOnce = false;
 						throw new Error("temporary network hiccup");
 					}
+					delivered.resolve();
 				},
 				async stop() {
+					stopCalls += 1;
 					return { restored: ["earlier idea"] };
 				},
 			}),
-			busy: () => false,
+			busy: () => true,
 			log: () => {},
 			onError: (msg) => errors.push(msg),
 			onChange: () => {},
-			retryMs: 10,
+			retryMs: 5,
 		});
 
 		assert.equal(isTransient(new Error("timeout")), true);
 		assert.equal(isTransient({ nonTransient: true }), false);
-		assert.deepEqual(voiceMessage("hi", false), { text: "hi", interrupts: true });
+		assert.deepEqual(voiceMessage("hi", false), { text: "hi", interrupts: false });
 
-		queue.push("make a dragon game");
-		await new Promise((r) => setTimeout(r, 45));
+		const msg = voiceMessage("make a dragon game", false);
+		queue.push(msg.text, msg.interrupts);
+		await delivered.promise;
+		await queue.flush();
 		assert.equal(errors.length, 0);
+		assert.equal(stopCalls, 0, "normal spoken utterance must steer instead of calling stop()");
 		assert.equal(queue.size, 0);
 		assert.equal(seen.length, 2);
 		assert.equal(seen[0]!.requestId, seen[1]!.requestId);
 		assert.equal(seen[1]!.text, "make a dragon game");
+	});
+
+	it("cancels in-flight stopping() and pending drain items cleanly on clear()", async () => {
+		const stopGate = deferred<{ readonly restored: readonly string[] }>();
+		const sent: string[] = [];
+		const queue = new PendingTranscripts({
+			target: () => ({
+				async send(text) {
+					sent.push(text);
+				},
+				async stop() {
+					return { restored: [] };
+				},
+			}),
+			busy: () => false,
+			log: () => {},
+			onError: () => {},
+			onChange: () => {},
+			carryMs: 10,
+		});
+
+		queue.stopping(stopGate.promise);
+		queue.push("stale utterance", false);
+		queue.clear();
+		stopGate.resolve({ restored: ["stale restored"] });
+		await queue.flush();
+		assert.deepEqual(sent, [], "cleared transcripts and stale stopping() restores must not be delivered");
+		assert.equal(queue.size, 0);
 	});
 });
 
@@ -232,18 +333,75 @@ describe("voice/speech-text.ts responseSpeed & ttsStepsForQuality", () => {
 		assert.deepEqual(defaultChunker.flush("Alles klar, ich baue dir sofort ein Spiel!"), [
 			"Alles klar, ich baue dir sofort ein Spiel!",
 		]);
+
+		// FIRST_CLAUSE_END must stay strictly before the first SENTENCE_END (no multi-sentence TTFA inversion)
+		const fastMulti = new SpeechChunker("en", "fast");
+		assert.deepEqual(fastMulti.feed("I built your game! Use arrows! Collect stars, and dodge meteors!"), [
+			"I built your game!",
+			"Use arrows!",
+		]);
+		assert.deepEqual(fastMulti.flush("I built your game! Use arrows! Collect stars, and dodge meteors!"), [
+			"Collect stars, and dodge meteors!",
+		]);
+		const jaFastMulti = new SpeechChunker("ja", "fast");
+		assert.deepEqual(jaFastMulti.feed("やったね！宇宙ゲームを作ったよ！星を集めて、クリアしよう！"), [
+			"やったね！",
+			"宇宙ゲームを作ったよ！",
+		]);
+
+		// Streaming repeated exclamation / closing Japanese quotes must not emit orphan punctuation
+		const excl = new SpeechChunker("en", "sentence");
+		assert.deepEqual(excl.feed("Awesome!"), []);
+		assert.deepEqual(excl.feed("Awesome!!"), []);
+		assert.deepEqual(excl.flush("Awesome!!"), ["Awesome!!"]);
+		const jaQuote = new SpeechChunker("ja", "sentence");
+		assert.deepEqual(jaQuote.feed("「すごい！"), []);
+		assert.deepEqual(jaQuote.feed("「すごい！」"), []);
+		assert.deepEqual(jaQuote.flush("「すごい！」"), ["「すごい！」"]);
+
+		// Spaced German abbreviations ("z. B.", "d. h.", "u. a."), German ordinals ("1."), and Spanish abbreviations
+		const deAbbrev = new SpeechChunker("de", "sentence");
+		const deSample = "Wir können z. B. im 1. Level d. h. u. a. Sterne sammeln! Los gehts!";
+		const deOut = deAbbrev.feed(deSample);
+		assert.deepEqual(deOut, ["Wir können z. B. im 1. Level d. h. u. a. Sterne sammeln!"]);
+		assert.ok(normalizeForTts(deOut[0]!, { language: "de" }).includes("zum Beispiel"));
+		assert.ok(normalizeForTts(deOut[0]!, { language: "de" }).includes("das heißt"));
+
+		const esAbbrev = new SpeechChunker("es", "sentence");
+		assert.deepEqual(esAbbrev.feed("Hola Sr. Robot y Sra. Luna, p. ej. Ud. puede saltar! Vamos!"), [
+			"Hola Sr. Robot y Sra. Luna, p. ej. Ud. puede saltar!",
+		]);
+
+		// User spokenRobotName & ttsDictionary overrides must never be clobbered by DE_GAMING_GLOSSARY
+		const customDe = normalizeForTts("Hey Robo, neues Power-Up im Space!", {
+			language: "de",
+			robotName: "Robo",
+			spokenRobotName: "Space Bot",
+			dictionary: [{ locale: "de", pattern: "Power-Up", replacement: "Super-Bonus" }],
+		});
+		assert.equal(customDe, "Hey Space Bot, neues Super-Bonus im Späis!");
 	});
 });
 
-describe("voice/engine.ts room config race protection", () => {
-	it("sends language and voice config on welcome for owners even before conversation producer loads, and never for guests", async () => {
+describe("voice/engine.ts room config, multi-tab leader election & lifecycle", () => {
+	it("handles config resets, multi-tab token stripping, closed answers, CONNECTING buffering, permanent close, and rebind", async () => {
+		let nextWsWaiter: ((ws: FakeWebSocket) => void) | undefined;
+		const waitForSocket = () =>
+			new Promise<FakeWebSocket>((resolve) => {
+				nextWsWaiter = resolve;
+			});
+
 		class FakeWebSocket {
+			static readonly CONNECTING = 0;
 			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
 			static instances: FakeWebSocket[] = [];
 			readonly OPEN = 1;
 			readyState = 1;
 			binaryType = "arraybuffer";
 			sent: string[] = [];
+			closed = false;
 			onopen: (() => void) | null = null;
 			onmessage: ((ev: { data: string | ArrayBuffer }) => void) | null = null;
 			onerror: (() => void) | null = null;
@@ -252,15 +410,23 @@ describe("voice/engine.ts room config race protection", () => {
 			constructor(url: string) {
 				this.url = url;
 				FakeWebSocket.instances.push(this);
+				const cb = nextWsWaiter;
+				nextWsWaiter = undefined;
+				cb?.(this);
 			}
 			send(data: string) {
 				this.sent.push(data);
 			}
 			close() {
+				this.closed = true;
 				this.readyState = 3;
 			}
 			emit(msg: unknown) {
 				this.onmessage?.({ data: JSON.stringify(msg) });
+			}
+			emitClose(code: number, reason = "") {
+				this.readyState = 3;
+				this.onclose?.({ code, reason });
 			}
 		}
 
@@ -269,26 +435,30 @@ describe("voice/engine.ts room config race protection", () => {
 		(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
 		(globalThis as { location: unknown }).location = { origin: "https://example.test" };
 		try {
-			// Case 1: Owner connects before conversation producer is ready (`producer() === false`).
+			// Case 1: Owner connects before producer is ready; config sends explicit resets when clearing overrides.
 			let producerReady = false;
-			let lang = "de";
+			let cfgState: {
+				engine: string;
+				voice: string;
+				speed: number;
+				language: string;
+				sttEngine?: "auto" | "parakeet" | "tinyasr";
+			} = {
+				engine: "supertonic",
+				voice: "supertonic-F2",
+				speed: 1,
+				language: "de",
+			};
+			const ws1Ready = waitForSocket();
 			const engine = new VoiceEngine(
 				{ address: async () => "/x/arcade.gamelab/voice/room/ws/r1" },
 				() => undefined,
-				() => ({
-					engine: "supertonic",
-					voice: "supertonic-F2",
-					speed: 1,
-					language: lang,
-					ttsQuality: "high",
-				}),
+				() => ({ ...cfgState, ttsQuality: "high" }),
 				() => {},
 				() => producerReady,
 			);
 			engine.startSpeakerOnly();
-			await new Promise((r) => setTimeout(r, 10));
-			const ws = FakeWebSocket.instances.at(-1)!;
-			assert.ok(ws);
+			const ws = await ws1Ready;
 			ws.emit({
 				type: "welcome",
 				room: "p2-arcade-r1",
@@ -310,18 +480,28 @@ describe("voice/engine.ts room config race protection", () => {
 				ttsSteps: 5,
 			});
 
-			// Rebinding when producer becomes ready does not spam identical config, but language changes do send.
+			// Rebinding does not spam identical config; clearing prior overrides sends explicit empty/auto resets.
 			producerReady = true;
 			engine.rebind();
 			assert.equal(ws.sent.length, 1);
-			lang = "es";
+			cfgState = { engine: "", voice: "", speed: 1, language: "es", sttEngine: "tinyasr" };
+			engine.voiceChanged();
+			cfgState = { engine: "", voice: "", speed: 1, language: "es", sttEngine: "auto" };
 			engine.voiceChanged();
 			const configs2 = ws.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "config");
-			assert.equal(configs2.length, 2);
-			assert.equal(configs2[1].language, "es");
+			assert.equal(configs2.length, 3);
+			assert.equal(configs2[1].engine, "");
+			assert.equal(configs2[1].voice, "");
+			assert.equal(configs2[1].sttEngine, "tinyasr");
+			assert.equal(configs2[2].sttEngine, "auto");
+
+			// Muting speaker in speaker-only mode closes the idle socket cleanly.
+			engine.setSpeechOutputEnabled(false);
+			assert.equal(ws.closed, true);
 			engine.stop();
 
 			// Case 2: Read-only guest must never send config.
+			const guestWsReady = waitForSocket();
 			const guestEngine = new VoiceEngine(
 				{ address: async () => "/x/arcade.gamelab/voice/room/ws/r1" },
 				() => undefined,
@@ -330,8 +510,7 @@ describe("voice/engine.ts room config race protection", () => {
 				() => false,
 			);
 			guestEngine.startSpeakerOnly();
-			await new Promise((r) => setTimeout(r, 10));
-			const guestWs = FakeWebSocket.instances.at(-1)!;
+			const guestWs = await guestWsReady;
 			guestWs.emit({
 				type: "welcome",
 				room: "p2-arcade-r1",
@@ -344,28 +523,61 @@ describe("voice/engine.ts room config race protection", () => {
 			assert.equal(guestWs.sent.length, 0);
 			guestEngine.stop();
 
-			// Case 3: Streaming answer that later commits with a different timestamp must NEVER be spoken twice!
-			let onView: ((v: ConversationView | null) => void) | undefined;
-			const fakeView = {
+			// Case 3: Streaming answer that commits with drifted timestamp speaks once; closed tool turn flushes & clears;
+			// sentences queued while CONNECTING flush on welcome; rebind resets baseline and stops prior watcher.
+			let onViewA: ((v: ConversationView | null) => void) | undefined;
+			let onViewB: ((v: ConversationView | null) => void) | undefined;
+			let viewAStopped = 0;
+			const viewAWatched = deferred<void>();
+			const viewBWatched = deferred<void>();
+			const makeWatchable = (
+				setCb: (fn: (v: ConversationView | null) => void) => void,
+				onReady: () => void,
+				onStop?: () => void,
+			) => ({
 				value: { entries: [], docs: {} } as unknown as ConversationView,
 				watch: async () => ({
 					value: { entries: [], docs: {} } as unknown as ConversationView,
 					start: (cb: (msg: { kind: "value"; value: ConversationView | null }) => Promise<void>) => {
-						onView = (v) => void cb({ kind: "value", value: v });
+						setCb((v) => void cb({ kind: "value", value: v }));
+						onReady();
+					},
+					stop: () => {
+						onStop?.();
 					},
 				}),
-			};
+			});
+			const viewA = makeWatchable(
+				(fn) => {
+					onViewA = fn;
+				},
+				() => viewAWatched.resolve(),
+				() => {
+					viewAStopped += 1;
+				},
+			);
+			const viewB = makeWatchable(
+				(fn) => {
+					onViewB = fn;
+				},
+				() => viewBWatched.resolve(),
+			);
+			let activeView = viewA;
+			const sentToChat: string[] = [];
+			const dedupWsReady = waitForSocket();
 			const dedupEngine = new VoiceEngine(
 				{ address: async () => "/x/arcade.gamelab/voice/room/ws/r1" },
 				() => ({
-					view: fakeView as unknown as import("../voice/engine.ts").VoiceChat["view"],
+					view: activeView as unknown as import("../voice/engine.ts").VoiceChat["view"],
 					chatMode: false,
 					agentName: "Byte",
 					run: (async (fn: (ctx: typeof BACKGROUND_CONTEXT) => Promise<unknown>) => ({
 						kind: "ok",
 						value: await fn(BACKGROUND_CONTEXT),
 					})) as unknown as import("../voice/engine.ts").VoiceChat["run"],
-					send: async () => {},
+					send: async (text) => {
+						sentToChat.push(text);
+					},
 					stop: async () => ({ restored: [] }),
 				}),
 				() => ({ engine: "supertonic", voice: "supertonic-F2", speed: 1, language: "de" }),
@@ -373,19 +585,11 @@ describe("voice/engine.ts room config race protection", () => {
 				() => true,
 			);
 			dedupEngine.startSpeakerOnly();
-			await new Promise((r) => setTimeout(r, 15));
-			const dedupWs = FakeWebSocket.instances.at(-1)!;
-			dedupWs.emit({
-				type: "welcome",
-				room: "p2-arcade-r1",
-				you: { id: "p1", name: "Kid", role: "owner", connections: 1, connectionId: "c3" },
-				members: [{ id: "p1", name: "Kid", role: "owner", connections: 1 }],
-				tts: { engine: "supertonic", voice: "supertonic-F1", speed: null, language: "en" },
-				current: null,
-				micSampleRate: 16000,
-			});
-			// Streaming reply arrives with timestamp 1001
-			onView?.({
+			const dedupWs = await dedupWsReady;
+			await viewAWatched.promise;
+			// Simulate sentence arriving while socket is still CONNECTING -> must buffer and flush on welcome!
+			dedupWs.readyState = FakeWebSocket.CONNECTING;
+			onViewA?.({
 				entries: [],
 				docs: {
 					"pi.live": {
@@ -400,11 +604,22 @@ describe("voice/engine.ts room config race protection", () => {
 					},
 				},
 			} as unknown as ConversationView);
-			// Committed entry arrives with a drifted timestamp 1002 and identical text
-			onView?.({
+			assert.equal(dedupWs.sent.length, 0, "must buffer speak while CONNECTING");
+			dedupWs.readyState = FakeWebSocket.OPEN;
+			dedupWs.emit({
+				type: "welcome",
+				room: "p2-arcade-r1",
+				you: { id: "p1", name: "Kid", role: "owner", connections: 1, connectionId: "c3" },
+				members: [{ id: "p1", name: "Kid", role: "owner", connections: 1 }],
+				tts: { engine: "supertonic", voice: "supertonic-F1", speed: null, language: "en" },
+				current: null,
+				micSampleRate: 16000,
+			});
+			// Committed entry arrives with drifted timestamp 1002 and identical text
+			onViewA?.({
 				entries: [
 					{
-						id: 1,
+						id: 5,
 						model: [
 							{
 								role: "assistant",
@@ -418,9 +633,69 @@ describe("voice/engine.ts room config race protection", () => {
 			} as unknown as ConversationView);
 			const speaks = dedupWs.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "speak");
 			assert.equal(speaks.length, 2, "Should speak the two short sentences exactly once (not four times)");
+
+			// Rebind to brand-new conversation (entry id restarts at 0): must reset baseline and stop old watcher!
+			activeView = viewB;
+			dedupEngine.rebind();
+			await viewBWatched.promise;
+			assert.equal(viewAStopped, 1, "rebind must stop the previous conversation watcher");
+			onViewB?.({
+				entries: [
+					{
+						id: 0,
+						model: [{ role: "assistant", timestamp: 2000, content: [{ type: "text", text: "Neuer Tag!" }] }],
+					},
+				],
+				docs: {},
+			} as unknown as ConversationView);
+			const speaksAfterRebind = dedupWs.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "speak");
+			assert.equal(
+				speaksAfterRebind.length,
+				3,
+				"entry id 0 in new conversation must not be skipped by old baseline",
+			);
+
+			// Closed tool-call reply deletes chunker immediately (never deadlocks speaking during long tool JSON)
+			onViewB?.({
+				entries: [],
+				docs: {
+					"pi.live": {
+						run: {},
+						generation: {
+							message: {
+								role: "assistant",
+								timestamp: 2050,
+								content: [
+									{ type: "text", text: "Speichere jetzt!" },
+									{ type: "toolCall", id: "t1", name: "save_game", arguments: {} },
+								],
+							},
+						},
+					},
+				},
+			} as unknown as ConversationView);
+			const speaksOnClosed = dedupWs.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "speak");
+			assert.equal(speaksOnClosed.length, 4);
+			assert.equal(speaksOnClosed[3].text, "Speichere jetzt!");
+			dedupWs.emit({ type: "tts_done", id: speaksOnClosed[3].id, cancelled: false });
+
+			// setPlaying(true) blocks unmuting while a game is open
+			dedupEngine.setPlaying(true);
+			dedupEngine.setMuted(false);
+			assert.equal(dedupEngine.muted, true, "must stay muted while playing");
+			dedupEngine.setPlaying(false);
+
+			// Permanent WS close (4403) enters error phase AND delivers held finalized transcripts from interruption.reset()
+			dedupWs.emit({ type: "speech_start" });
+			dedupWs.emit({ type: "speech_start" });
+			dedupWs.emit({ type: "final", text: "held before disconnect", ms: 10 });
+			dedupWs.emitClose(4403, "Forbidden");
+			assert.equal(dedupEngine.phase, "error");
+			await Promise.resolve();
+			assert.deepEqual(sentToChat, ["held before disconnect"]);
 			dedupEngine.stop();
 
-			// Case 4: Multi-tab BroadcastChannel leader election silences background tab when newer tab activates
+			// Case 4: Multi-tab BroadcastChannel strips per-call ?token=... query so tabs share leader election
 			const prevBc = (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel;
 			const channels: FakeChannel[] = [];
 			class FakeChannel {
@@ -443,6 +718,7 @@ describe("voice/engine.ts room config race protection", () => {
 			(globalThis as { BroadcastChannel: unknown }).BroadcastChannel = FakeChannel;
 			try {
 				let onViewTab1: ((v: ConversationView | null) => void) | undefined;
+				const tab1Watched = deferred<void>();
 				const mkChat = (setCb: (fn: (v: ConversationView | null) => void) => void) => ({
 					view: {
 						value: { entries: [], docs: {} } as unknown as ConversationView,
@@ -450,7 +726,9 @@ describe("voice/engine.ts room config race protection", () => {
 							value: { entries: [], docs: {} } as unknown as ConversationView,
 							start: (cb: (msg: { kind: "value"; value: ConversationView | null }) => Promise<void>) => {
 								setCb((v) => void cb({ kind: "value", value: v }));
+								tab1Watched.resolve();
 							},
+							stop: () => {},
 						}),
 					} as unknown as import("../voice/engine.ts").VoiceChat["view"],
 					chatMode: false,
@@ -462,8 +740,9 @@ describe("voice/engine.ts room config race protection", () => {
 					send: async () => {},
 					stop: async () => ({ restored: [] }),
 				});
+				const wsTab1Ready = waitForSocket();
 				const tab1 = new VoiceEngine(
-					{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-multi" },
+					{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-multi?token=secret-tab-1#frag" },
 					() =>
 						mkChat((fn) => {
 							onViewTab1 = fn;
@@ -472,19 +751,30 @@ describe("voice/engine.ts room config race protection", () => {
 					() => {},
 					() => true,
 				);
+				tab1.startSpeakerOnly();
+				const ws1 = await wsTab1Ready;
+				await tab1Watched.promise;
+
+				const wsTab2Ready = waitForSocket();
 				const tab2 = new VoiceEngine(
-					{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-multi" },
+					{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-multi?token=secret-tab-2" },
 					() => undefined,
 					() => ({ engine: "supertonic", voice: "supertonic-F2", speed: 1, language: "de" }),
 					() => {},
 					() => true,
 				);
-				tab1.startSpeakerOnly();
-				await new Promise((r) => setTimeout(r, 10));
-				const ws1 = FakeWebSocket.instances.at(-1)!;
-				// Opening tab2 claims leadership and silences tab1
 				tab2.startSpeakerOnly();
-				await new Promise((r) => setTimeout(r, 10));
+				await wsTab2Ready;
+
+				assert.equal(channels.length, 2);
+				assert.equal(channels[0]!.name, "arcade-gamelab-voice:/x/arcade.gamelab/voice/room/ws/r-multi");
+				assert.equal(channels[1]!.name, channels[0]!.name, "both tabs must join the same token-stripped channel");
+				assert.ok(
+					!channels[0]!.name.includes("secret-tab"),
+					"signed token must never appear in BroadcastChannel name",
+				);
+
+				// Yielded background tab must stay silent on both new replies AND room tts_start broadcasts
 				onViewTab1?.({
 					entries: [
 						{
@@ -494,8 +784,16 @@ describe("voice/engine.ts room config race protection", () => {
 					],
 					docs: {},
 				} as unknown as ConversationView);
+				ws1.emit({
+					type: "tts_start",
+					id: "2001-0",
+					engine: "supertonic",
+					voice: "supertonic-F2",
+					sampleRate: 24000,
+				});
 				const tab1Speaks = ws1.sent.map((s) => JSON.parse(s)).filter((m) => m.type === "speak");
 				assert.equal(tab1Speaks.length, 0, "Background tab must stay silent after newer tab claims leadership");
+				assert.notEqual(tab1.phase, "speaking", "Yielded tab must ignore tts_start broadcasts");
 				tab1.stop();
 				tab2.stop();
 			} finally {
@@ -505,6 +803,254 @@ describe("voice/engine.ts room config race protection", () => {
 			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
 			(globalThis as { location: unknown }).location = prevLoc;
 		}
+	});
+});
+
+describe("voice/barge-in.ts broadband echo, preroll & upsampling", () => {
+	it("suppresses broadband speech-like echo at non-multiple-of-32 lag (811) with DC offset, freezes floor during TTS, and upsamples <16 kHz cleanly", () => {
+		const detector = new BargeInDetector(16000, 0.62, 3);
+		const quiet = new Float32Array(320);
+		const quietPcm = new Int16Array(320);
+		for (let f = 0; f < 5; f++) detector.observeMic(quiet, 16000, quietPcm, "listening", false);
+		const floorBeforeTts = detector.floor;
+
+		// Generate deterministic broadband speech-like noise (not periodic) and feed playback reference
+		let seed = 0x12345678;
+		const nextRand = () => {
+			seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+			return (seed / 0xffffffff) * 2 - 1;
+		};
+		const totalRef = 4800;
+		const ref = new Float32Array(totalRef);
+		let lp = 0;
+		for (let i = 0; i < totalRef; i++) {
+			// 1-pole low-pass filtered broadband noise (~speech spectral tilt, narrow autocorrelation peak)
+			lp = lp * 0.65 + nextRand() * 0.35;
+			ref[i] = lp * 0.25;
+		}
+		detector.handlePlaybackAudio(ref, 16000);
+
+		// Echo arrives delayed by 811 samples (not a multiple of 32!) plus +0.04 DC bias
+		const lag = 811;
+		const frameLen = 320;
+		for (let f = 0; f < 5; f++) {
+			const start = totalRef - lag - frameLen;
+			const mic = new Float32Array(frameLen);
+			const pcm = new Int16Array(frameLen);
+			for (let i = 0; i < frameLen; i++) {
+				const s = ref[start + i]! * 0.6 + 0.04;
+				mic[i] = s;
+				pcm[i] = Math.round(Math.max(-1, Math.min(1, s)) * 32767);
+			}
+			const res = detector.observeMic(mic, 16000, pcm, "speaking", true);
+			assert.equal(res.triggered, false, "broadband echo at lag 811 must not trigger false barge-in");
+		}
+		assert.equal(detector.floor, floorBeforeTts, "noise floor must remain frozen while ttsSpeaking");
+
+		// Uncorrelated broadband speech triggers barge-in and drains <= 300 ms (4800 samples) preroll, zeroed on drain
+		let prerollLen = 0;
+		for (let f = 0; f < 4; f++) {
+			const speech = new Float32Array(frameLen);
+			const pcm = new Int16Array(frameLen);
+			for (let i = 0; i < frameLen; i++) {
+				const s = nextRand() * 0.15;
+				speech[i] = s;
+				pcm[i] = Math.round(s * 32767);
+			}
+			const res = detector.observeMic(speech, 16000, pcm, "speaking", true);
+			if (res.triggered) {
+				prerollLen = res.preroll?.length ?? 0;
+				break;
+			}
+		}
+		assert.ok(prerollLen > 0 && prerollLen <= 4800, `expected 0 < preroll <= 4800, got ${prerollLen}`);
+
+		// Upsampling 8 kHz -> 16 kHz across chunks interpolates linearly across chunk boundaries without duplicating sample
+		const up = new Pcm16kResampler();
+		const chunk1 = new Float32Array([0.0, 0.2, 0.4, 0.6]);
+		const chunk2 = new Float32Array([0.8, 0.6, 0.4, 0.2]);
+		const out1 = up.push(chunk1, 8000);
+		const out2 = up.push(chunk2, 8000);
+		// Midpoint between chunk1[3]=0.6 and chunk2[0]=0.8 must be ~0.7 (not duplicated 0.6!)
+		const boundarySample = out2[0]! / 32767;
+		assert.equal(out1.length, 7);
+		assert.ok(Math.abs(boundarySample - 0.7) < 0.02, `expected ~0.7 across boundary, got ${boundarySample}`);
+	});
+});
+
+describe("voice/playback.ts, voice/instant-cache.ts & voice.ts helpers", () => {
+	it("resets sentence-gap prebuffer without underrun penalty, stops sources on cancel, and guards invalid sample rates", async () => {
+		const stoppedSources: number[] = [];
+		let lastSource: { onended: (() => void) | null } | undefined;
+		let nowSec = 1.0;
+		class FakeAudioContext {
+			state: AudioContextState = "running";
+			onstatechange: (() => void) | null = null;
+			get currentTime() {
+				return nowSec;
+			}
+			destination = { connect() {}, disconnect() {} };
+			async resume() {}
+			async close() {
+				this.state = "closed";
+			}
+			createGain() {
+				return {
+					gain: {
+						value: 1,
+						cancelScheduledValues() {},
+						setValueAtTime() {},
+						linearRampToValueAtTime() {},
+					},
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createBiquadFilter() {
+				return { type: "highpass", frequency: { value: 0 }, connect() {}, disconnect() {} };
+			}
+			createDynamicsCompressor() {
+				return {
+					threshold: { value: 0 },
+					knee: { value: 0 },
+					ratio: { value: 0 },
+					attack: { value: 0 },
+					release: { value: 0 },
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createScriptProcessor() {
+				return { onaudioprocess: null, connect() {}, disconnect() {} };
+			}
+			createBuffer(_ch: number, frames: number, rate: number) {
+				const data = new Float32Array(frames);
+				return {
+					sampleRate: rate,
+					length: frames,
+					duration: frames / rate,
+					getChannelData: () => data,
+				};
+			}
+			createBufferSource() {
+				let onendedCb: (() => void) | null = null;
+				const src = {
+					buffer: null as unknown,
+					connect() {},
+					disconnect() {},
+					start() {},
+					stop() {
+						stoppedSources.push(1);
+					},
+					get onended() {
+						return onendedCb;
+					},
+					set onended(cb: (() => void) | null) {
+						onendedCb = cb;
+					},
+				};
+				lastSource = src;
+				return src;
+			}
+		}
+
+		const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+		(globalThis as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+		try {
+			const logs: string[] = [];
+			const pb = new SpeechPlayback({
+				log: (m) => logs.push(m),
+				setMicInputBlockedUntil: () => {},
+				onSpeakingChange: () => {},
+				onPlaybackAudio: () => {},
+				onStalled: () => {},
+				onContextState: () => {},
+			});
+			pb.startPcmStream(24000);
+			// Invalid sample rates are safely ignored instead of throwing RangeError/NotSupportedError
+			pb.pushPcmAudio(new Uint8Array(64), 0);
+			pb.pushPcmAudio(new Uint8Array(64), 999_999);
+			pb.pushPcmAudio(new Uint8Array(4800), 24000);
+			const finishPromise = pb.finishPcmStream();
+			// Barge-in cancel must stop active sources AND resolve finishPcmStream()
+			pb.cancelSpeechForBargeIn();
+			await finishPromise;
+			assert.equal(stoppedSources.length, 1);
+
+			// Sentence gap with activeSources === 0 must reset prebuffer without incrementing underruns
+			pb.startPcmStream(24000);
+			const fakeBuf = { sampleRate: 24000, length: 2400, duration: 0.1 } as AudioBuffer;
+			pb.pushAudioBuffer(fakeBuf);
+			lastSource?.onended?.(); // First sentence finished cleanly (activeSources === 0)
+			nowSec += 5.0; // Long inter-sentence pause
+			pb.pushAudioBuffer(fakeBuf);
+			pb.close();
+			assert.ok(!logs.some((l) => l.includes("playback underrun")));
+		} finally {
+			(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+		}
+	});
+
+	it("guards InstantVoiceCache against stale decode races, undefined Promise.any exits, and small compressed clips", async () => {
+		const prevFetch = globalThis.fetch;
+		const decodeGate = deferred<AudioBuffer>();
+		let fetchCall = 0;
+		globalThis.fetch = (async () => {
+			fetchCall += 1;
+			if (fetchCall === 1) return new Response(null, { status: 503 });
+			// 256-byte valid compressed clip (> 128 byte floor, < old 1024 byte floor)
+			return new Response(new Uint8Array(256), { status: 200 });
+		}) as typeof fetch;
+		try {
+			const cache = new InstantVoiceCache();
+			cache.warm({
+				workspace: "ws1" as import("@earendil-works/pi-roam/v1").WorkspaceId,
+				robot: "r1" as import("../contract.ts").RobotId,
+				ageBand: "young",
+				voice: { engine: "supertonic", voice: "v1", speed: 1 },
+				language: "en",
+			});
+			const fakeCtx = {
+				decodeAudioData: () => decodeGate.promise,
+			} as unknown as AudioContext;
+			const pendingPick = cache.pick("surprise", fakeCtx);
+			// Switch voice mid-decode: old decodeAudioData result must be rejected by generation guard!
+			cache.warm({
+				workspace: "ws1" as import("@earendil-works/pi-roam/v1").WorkspaceId,
+				robot: "r1" as import("../contract.ts").RobotId,
+				ageBand: "young",
+				voice: { engine: "supertonic", voice: "v2", speed: 1 },
+				language: "en",
+			});
+			decodeGate.resolve({ duration: 0.5 } as AudioBuffer);
+			const result = await pendingPick;
+			assert.equal(result, undefined, "stale voice decode must not be returned or cached after voice switch");
+			cache.dispose();
+		} finally {
+			globalThis.fetch = prevFetch;
+		}
+	});
+
+	it("truncates UTF-8 WS close reasons to <= 123 bytes safely and enforces socket-level SSRF lookup", async () => {
+		const longEmojiReason = "🚀".repeat(50); // 200 UTF-8 bytes
+		const truncated = truncateCloseReason(longEmojiReason);
+		assert.ok(Buffer.byteLength(truncated, "utf8") <= 123);
+		assert.ok(!truncated.includes("\uFFFD"), "must not split multi-byte UTF-8 code points");
+
+		const disp = createSafeWsDispatcher(((_h: string, _o: unknown, cb: (err: Error) => void) => {
+			cb(Object.assign(new Error("Blocked outbound IP address"), { code: "ERR_SSRF_BLOCKED" }));
+		}) as never);
+		const gotError = deferred<Error>();
+		disp.dispatch(
+			{ path: "/room", origin: "http://rebind.example", method: "GET" },
+			{
+				onResponseError(_ctrl, err) {
+					gotError.resolve(err);
+				},
+			},
+		);
+		const err = await gotError.promise;
+		assert.equal((err as { code?: string }).code, "ERR_SSRF_BLOCKED");
 	});
 });
 

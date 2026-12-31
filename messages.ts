@@ -110,7 +110,8 @@ export const CATALOG = {
 		tokenSet: "Set",
 		tokenNotSet: "Not set",
 		tokenNew: "New token",
-		tokenOptional: "Token (optional)",
+		tokenOptional: "Token (required if address is set)",
+		tokenRequired: "Enter the speech service token, or leave the address empty.",
 		voices: "Voices",
 		voicesNone: "The service doesn't answer.",
 
@@ -197,14 +198,10 @@ export const CATALOG = {
 		kidAllGames: "All games",
 		kidManageGames: "Manage games",
 		kidYourGames: "Your Games",
-		kidAllGamesArrow: "All games →",
-		kidManageArrow: "Manage →",
 		kidShelfEmpty: "No games yet — ask your robot for your first game idea!",
 		kidShowHiddenBtn: (count: number) =>
 			count === 1 ? "Show 1 hidden game again" : `Show ${count} hidden games again`,
 		kidLoadMore: "Load more…",
-		kidScrollLeft: "Scroll left",
-		kidScrollRight: "Scroll right",
 		kidPrevious: "Previous",
 		kidNext: "Next",
 		kidMyGames: "My Games",
@@ -220,21 +217,21 @@ export const CATALOG = {
 		kidQuotaEmpty: "New tomorrow",
 		kidQuotaEmptyShort: "0 left",
 		kidQuotaExplain: (remaining: number, effective: number) =>
-			`You can build ${remaining} of ${effective} new games today — playing & upgrading is always free!`,
+			`You can build ${remaining} of ${effective} new ${effective === 1 ? "game" : "games"} today — playing & upgrading is always free!`,
 		kidQuotaBonusExplain: (bonus: number, remaining: number) =>
-			`+${bonus} bonus unlocked! You can build ${remaining} more new games today (playing & upgrading is always free).`,
+			`+${bonus} bonus unlocked! You can build ${remaining} more new ${remaining === 1 ? "game" : "games"} today (playing & upgrading is always free).`,
 		kidQuotaEmptyExplain: (effective: number, limit: number) =>
-			`All ${effective} new games for today are built — playing & upgrading stays free! ${limit} fresh slots open tomorrow.`,
+			`${effective === 1 ? "Today's new game is built" : `All ${effective} new games for today are built`} — playing & upgrading stays free! ${limit} fresh ${limit === 1 ? "slot opens" : "slots open"} tomorrow.`,
 		kidGreeting: (child: string) =>
 			child ? `Hi ${child}! What shall we build today?` : "Hi! What shall we build today?",
 		kidGreetingLimitYoung: (effective: number) =>
-			`Awesome! All ${effective} new games for today are done — which game shall we play or make even cooler?`,
+			`Awesome! ${effective === 1 ? "Today's new game is done" : `All ${effective} new games for today are done`} — which game shall we play or make even cooler?`,
 		kidGreetingLimitOlder: (effective: number) =>
-			`All ${effective} new games for today are built — which existing game do you want to play or upgrade?`,
+			`${effective === 1 ? "Today's new game is built" : `All ${effective} new games for today are built`} — which existing game do you want to play or upgrade?`,
 		kidLimitBannerYoung: (limit: number) =>
-			`Playing, upgrading & Night Extra stay free — ${limit} new games tomorrow!`,
+			`Playing, upgrading & Night Extra stay free — ${limit} new ${limit === 1 ? "game" : "games"} tomorrow!`,
 		kidLimitBannerOlder: (limit: number) =>
-			`Playing, upgrading & Night Upgrade stay free — ${limit} new games tomorrow.`,
+			`Playing, upgrading & Night Upgrade stay free — ${limit} new ${limit === 1 ? "game" : "games"} tomorrow.`,
 		kidTalkTo: (robot: string) => `Talk to ${robot}`,
 		kidUpgradeYoung: (robot: string) => `Upgrade with ${robot}`,
 		kidUpgradeOlder: "Upgrade a game",
@@ -268,7 +265,6 @@ export const CATALOG = {
 		kidRevertOlder: "Revert",
 		kidRevertingNotice: (robot: string, game: string) => `${robot} is restoring the previous version of “${game}”…`,
 		kidKeptNotice: (game: string) => `Awesome! Keeping the new feature in “${game}”!`,
-		kidRevertOffline: (robot: string) => `${robot} is unavailable right now — try reverting again in a moment!`,
 		kidNightExtra: "Night Extra",
 		kidNightExtraOn: "Night Extra ON",
 		kidNightUpgrade: "Night Upgrade",
@@ -288,6 +284,7 @@ export const CATALOG = {
 		kidBuildStepTestLabel: "Testing your game — almost ready!",
 		kidGameStarting: "Starting game…",
 		kidGameLoadFailed: "Couldn't load the game right now.",
+		kidGameLoadTimeout: "The game took too long to load.",
 		kidGameLoadHint: "Check your connection or give it another try!",
 		kidErrDailyLimit: "All new games for today are built — fresh slots open tomorrow!",
 		kidErrMic: "Microphone is turned off — allow it or use typing mode!",
@@ -320,6 +317,7 @@ export const CATALOG = {
 		studioGrade: "Grade",
 		studioFieldTimezone: "IANA Timezone (blank = server default)",
 		studioFieldTimezonePlaceholder: "Europe/Berlin or America/New_York",
+		studioTimezoneInvalid: (tz: string) => `Invalid IANA timezone: “${tz}”`,
 		studioFieldOvernightToggle: "Enable automatic overnight Auto-Improve scheduler",
 		studioFieldOvernightHour: "Overnight hour (0–23)",
 		studioFieldProvider: "Provider (blank = inherit default)",
@@ -402,7 +400,8 @@ export const CATALOG = {
 		tokenSet: "Gesetzt",
 		tokenNotSet: "Nicht gesetzt",
 		tokenNew: "Neues Token",
-		tokenOptional: "Token (optional)",
+		tokenOptional: "Token (erforderlich, wenn Adresse gesetzt)",
+		tokenRequired: "Bitte ein Token für den Sprachdienst eingeben oder die Adresse leer lassen.",
 		voices: "Stimmen",
 		voicesNone: "Der Dienst antwortet nicht.",
 
@@ -490,14 +489,10 @@ export const CATALOG = {
 		kidAllGames: "Alle Spiele",
 		kidManageGames: "Spiele verwalten",
 		kidYourGames: "Deine Spiele",
-		kidAllGamesArrow: "Alle Spiele →",
-		kidManageArrow: "Verwalten →",
 		kidShelfEmpty: "Noch keine Spiele da — sag oder schreib deinem Roboter deine erste Idee!",
 		kidShowHiddenBtn: (count: number) =>
 			count === 1 ? "1 ausgeblendetes Spiel wieder anzeigen" : `${count} ausgeblendete Spiele wieder anzeigen`,
 		kidLoadMore: "Mehr laden…",
-		kidScrollLeft: "Nach links scrollen",
-		kidScrollRight: "Nach rechts scrollen",
 		kidPrevious: "Zurück",
 		kidNext: "Weiter",
 		kidMyGames: "Meine Spiele",
@@ -513,21 +508,21 @@ export const CATALOG = {
 		kidQuotaEmpty: "Morgen wieder neu",
 		kidQuotaEmptyShort: "0 frei",
 		kidQuotaExplain: (remaining: number, effective: number) =>
-			`Du kannst heute noch ${remaining} von ${effective} neuen Spielen bauen — Spielen & Verbessern ist immer frei!`,
+			`Du kannst heute noch ${remaining} von ${effective} neuen ${effective === 1 ? "Spiel" : "Spielen"} bauen — Spielen & Verbessern ist immer frei!`,
 		kidQuotaBonusExplain: (bonus: number, remaining: number) =>
-			`+${bonus} Bonus freigeschaltet! Du kannst heute noch ${remaining} neue Spiele bauen (Spielen & Verbessern bleibt immer frei).`,
+			`+${bonus} Bonus freigeschaltet! Du kannst heute noch ${remaining === 1 ? "1 neues Spiel" : `${remaining} neue Spiele`} bauen (Spielen & Verbessern bleibt immer frei).`,
 		kidQuotaEmptyExplain: (effective: number, limit: number) =>
-			`Alle ${effective} neuen Spiele für heute sind gebaut — Spielen & Verbessern bleibt jederzeit frei! Morgen gibt’s wieder ${limit} neue.`,
+			`${effective === 1 ? "Dein neues Spiel für heute ist gebaut" : `Alle ${effective} neuen Spiele für heute sind gebaut`} — Spielen & Verbessern bleibt jederzeit frei! Morgen gibt’s wieder ${limit === 1 ? "1 neues" : `${limit} neue`}.`,
 		kidGreeting: (child: string) =>
 			child ? `Hallo ${child}! Was willst du heute bauen?` : "Hallo! Was willst du heute bauen?",
 		kidGreetingLimitYoung: (effective: number) =>
-			`Super! Alle ${effective} neuen Spiele für heute sind fertig — welches Spiel wollen wir spielen oder noch cooler machen?`,
+			`Super! ${effective === 1 ? "Dein neues Spiel für heute ist fertig" : `Alle ${effective} neuen Spiele für heute sind fertig`} — welches Spiel wollen wir spielen oder noch cooler machen?`,
 		kidGreetingLimitOlder: (effective: number) =>
-			`Alle ${effective} neuen Spiele für heute sind gebaut — welches Spiel willst du spielen oder upgraden?`,
+			`${effective === 1 ? "Dein neues Spiel für heute ist gebaut" : `Alle ${effective} neuen Spiele für heute sind gebaut`} — welches Spiel willst du spielen oder upgraden?`,
 		kidLimitBannerYoung: (limit: number) =>
-			`Spielen, Verbessern & Nacht-Extra bleiben frei — morgen gibt’s ${limit} neue!`,
+			`Spielen, Verbessern & Nacht-Extra bleiben frei — morgen gibt’s ${limit === 1 ? "1 neues" : `${limit} neue`}!`,
 		kidLimitBannerOlder: (limit: number) =>
-			`Spielen, Verbessern & Nacht-Upgrade bleiben frei — morgen gibt’s ${limit} neue.`,
+			`Spielen, Verbessern & Nacht-Upgrade bleiben frei — morgen gibt’s ${limit === 1 ? "1 neues" : `${limit} neue`}.`,
 		kidTalkTo: (robot: string) => `Mit ${robot} sprechen`,
 		kidUpgradeYoung: (robot: string) => `Mit ${robot} verbessern`,
 		kidUpgradeOlder: "Spiel verbessern",
@@ -561,7 +556,6 @@ export const CATALOG = {
 		kidRevertOlder: "Rückgängig",
 		kidRevertingNotice: (robot: string, game: string) => `${robot} stellt die alte Version von „${game}“ wieder her…`,
 		kidKeptNotice: (game: string) => `Cool! Das Extra in „${game}“ bleibt drin!`,
-		kidRevertOffline: (robot: string) => `${robot} schläft gerade — probier das Zurücksetzen gleich noch einmal!`,
 		kidNightExtra: "Nacht-Extra",
 		kidNightExtraOn: "Nacht-Extra AN",
 		kidNightUpgrade: "Nacht-Upgrade",
@@ -581,6 +575,7 @@ export const CATALOG = {
 		kidBuildStepTestLabel: "Ich teste dein Spiel — gleich geht es los!",
 		kidGameStarting: "Spiel wird gestartet…",
 		kidGameLoadFailed: "Das Spiel konnte gerade nicht geladen werden.",
+		kidGameLoadTimeout: "Das Laden des Spiels hat zu lange gedauert.",
 		kidGameLoadHint: "Prüfe kurz das WLAN oder versuch es einfach noch einmal!",
 		kidErrDailyLimit: "Alle neuen Spiele für heute sind schon gebaut — morgen gibt’s wieder neue!",
 		kidErrMic: "Das Mikrofon ist gerade aus — tippe kurz auf erlauben oder nutze den Schreib-Modus!",
@@ -613,6 +608,7 @@ export const CATALOG = {
 		studioGrade: "Note",
 		studioFieldTimezone: "IANA-Zeitzone (leer = Server-Standard)",
 		studioFieldTimezonePlaceholder: "Europe/Berlin oder America/New_York",
+		studioTimezoneInvalid: (tz: string) => `Ungültige IANA-Zeitzone: „${tz}“`,
 		studioFieldOvernightToggle: "Automatischen Nacht-Auto-Improve-Planer aktivieren",
 		studioFieldOvernightHour: "Nacht-Stunde (0–23)",
 		studioFieldProvider: "Anbieter (leer = Standard übernehmen)",
@@ -695,7 +691,8 @@ export const CATALOG = {
 		tokenSet: "Configurado",
 		tokenNotSet: "Sin configurar",
 		tokenNew: "Nuevo token",
-		tokenOptional: "Token (opcional)",
+		tokenOptional: "Token (obligatorio si indicas dirección)",
+		tokenRequired: "Escribe el token del servicio de voz o deja la dirección vacía.",
 		voices: "Voces",
 		voicesNone: "El servicio no responde.",
 
@@ -750,9 +747,10 @@ export const CATALOG = {
 
 		// Parent insights bar
 		insightsOvernightTitle: (child: string) => `Mejora nocturna (${child})`,
-		insightsArmed: (count: number, hour: string) => `${count} listo(s) para esta noche (${hour})`,
+		insightsArmed: (count: number, hour: string) =>
+			count === 1 ? `1 listo para esta noche (${hour})` : `${count} listos para esta noche (${hour})`,
 		insightsNoneArmed: (hour: string) => `Ningún juego activado para esta noche (${hour})`,
-		insightsPending: (count: number) => `${count} pendiente(s) de revisar`,
+		insightsPending: (count: number) => (count === 1 ? "1 pendiente de revisar" : `${count} pendientes de revisar`),
 		insightsQuota: (used: number, effective: number) => `Nuevos hoy: ${used}/${effective}`,
 		insightsUnlimited: "Nuevos hoy: sin límite",
 		grantBonus: "+1 juego hoy",
@@ -783,14 +781,10 @@ export const CATALOG = {
 		kidAllGames: "Todos los juegos",
 		kidManageGames: "Gestionar juegos",
 		kidYourGames: "Tus juegos",
-		kidAllGamesArrow: "Todos los juegos →",
-		kidManageArrow: "Gestionar →",
 		kidShelfEmpty: "Aún no hay juegos — ¡dile o escríbele a tu robot tu primera idea!",
 		kidShowHiddenBtn: (count: number) =>
 			count === 1 ? "Mostrar de nuevo 1 juego oculto" : `Mostrar de nuevo ${count} juegos ocultos`,
 		kidLoadMore: "Cargar más…",
-		kidScrollLeft: "Desplazar a la izquierda",
-		kidScrollRight: "Desplazar a la derecha",
 		kidPrevious: "Anterior",
 		kidNext: "Siguiente",
 		kidMyGames: "Mis juegos",
@@ -802,25 +796,25 @@ export const CATALOG = {
 		kidHidToast: (title: string) => `«${title}» ocultado.`,
 		kidUndo: "Deshacer",
 		kidUnhidAllToast: "¡Todos los juegos vuelven a ser visibles!",
-		kidQuotaLeft: (n: number) => `${n} libres`,
+		kidQuotaLeft: (n: number) => (n === 1 ? "1 libre" : `${n} libres`),
 		kidQuotaEmpty: "Nuevos mañana",
 		kidQuotaEmptyShort: "0 libres",
 		kidQuotaExplain: (remaining: number, effective: number) =>
-			`Hoy puedes crear ${remaining} de ${effective} juegos nuevos — ¡jugar y mejorar siempre es gratis!`,
+			`Hoy puedes crear ${remaining} de ${effective} ${effective === 1 ? "juego nuevo" : "juegos nuevos"} — ¡jugar y mejorar siempre es gratis!`,
 		kidQuotaBonusExplain: (bonus: number, remaining: number) =>
-			`¡+${bonus} extra desbloqueado! Hoy puedes crear ${remaining} juegos nuevos más (jugar y mejorar siempre es gratis).`,
+			`¡+${bonus} extra desbloqueado! Hoy puedes crear ${remaining === 1 ? "1 juego nuevo más" : `${remaining} juegos nuevos más`} (jugar y mejorar siempre es gratis).`,
 		kidQuotaEmptyExplain: (effective: number, limit: number) =>
-			`¡Ya creaste los ${effective} juegos nuevos de hoy — jugar y mejorar sigue siendo gratis! Mañana tendrás ${limit} nuevos.`,
+			`${effective === 1 ? "¡Ya creaste el juego nuevo de hoy" : `¡Ya creaste los ${effective} juegos nuevos de hoy`} — jugar y mejorar sigue siendo gratis! Mañana tendrás ${limit === 1 ? "1 nuevo" : `${limit} nuevos`}.`,
 		kidGreeting: (child: string) =>
 			child ? `¡Hola ${child}! ¿Qué vamos a crear hoy?` : "¡Hola! ¿Qué vamos a crear hoy?",
 		kidGreetingLimitYoung: (effective: number) =>
-			`¡Genial! Ya hicimos los ${effective} juegos nuevos de hoy — ¿cuál jugamos o hacemos aún más guay?`,
+			`¡Genial! ${effective === 1 ? "Ya hicimos el juego nuevo de hoy" : `Ya hicimos los ${effective} juegos nuevos de hoy`} — ¿cuál jugamos o hacemos aún más guay?`,
 		kidGreetingLimitOlder: (effective: number) =>
-			`Ya creaste los ${effective} juegos nuevos de hoy — ¿qué juego quieres jugar o mejorar?`,
+			`${effective === 1 ? "Ya creaste el juego nuevo de hoy" : `Ya creaste los ${effective} juegos nuevos de hoy`} — ¿qué juego quieres jugar o mejorar?`,
 		kidLimitBannerYoung: (limit: number) =>
-			`Jugar, mejorar y el Extra Nocturno siguen libres — ¡mañana habrá ${limit} nuevos!`,
+			`Jugar, mejorar y el Extra Nocturno siguen libres — ¡mañana habrá ${limit === 1 ? "1 nuevo" : `${limit} nuevos`}!`,
 		kidLimitBannerOlder: (limit: number) =>
-			`Jugar, mejorar y la Mejora Nocturna siguen libres — mañana habrá ${limit} nuevos.`,
+			`Jugar, mejorar y la Mejora Nocturna siguen libres — mañana habrá ${limit === 1 ? "1 nuevo" : `${limit} nuevos`}.`,
 		kidTalkTo: (robot: string) => `Hablar con ${robot}`,
 		kidUpgradeYoung: (robot: string) => `Mejorar con ${robot}`,
 		kidUpgradeOlder: "Mejorar un juego",
@@ -855,7 +849,6 @@ export const CATALOG = {
 		kidRevertingNotice: (robot: string, game: string) =>
 			`${robot} está restaurando la versión anterior de «${game}»…`,
 		kidKeptNotice: (game: string) => `¡Genial! ¡Guardamos la mejora en «${game}»!`,
-		kidRevertOffline: (robot: string) => `${robot} no está disponible ahora — ¡intenta deshacerlo en un momento!`,
 		kidNightExtra: "Extra nocturno",
 		kidNightExtraOn: "Extra nocturno SÍ",
 		kidNightUpgrade: "Mejora nocturna",
@@ -875,6 +868,7 @@ export const CATALOG = {
 		kidBuildStepTestLabel: "Probando tu juego — ¡ya casi está!",
 		kidGameStarting: "Iniciando juego…",
 		kidGameLoadFailed: "No se pudo cargar el juego ahora mismo.",
+		kidGameLoadTimeout: "El juego tardó demasiado en cargar.",
 		kidGameLoadHint: "¡Comprueba la conexión o inténtalo de nuevo!",
 		kidErrDailyLimit: "¡Ya se crearon todos los juegos nuevos de hoy — mañana habrá más!",
 		kidErrMic: "El micrófono está desactivado — ¡actívalo o usa el modo escritura!",
@@ -908,6 +902,7 @@ export const CATALOG = {
 		studioGrade: "Nota",
 		studioFieldTimezone: "Zona horaria IANA (vacío = predeterminada del servidor)",
 		studioFieldTimezonePlaceholder: "Europe/Madrid o America/Mexico_City",
+		studioTimezoneInvalid: (tz: string) => `Zona horaria IANA no válida: «${tz}»`,
 		studioFieldOvernightToggle: "Activar el programador automático de mejora nocturna",
 		studioFieldOvernightHour: "Hora nocturna (0–23)",
 		studioFieldProvider: "Proveedor (vacío = heredar predeterminado)",
@@ -988,7 +983,8 @@ export const CATALOG = {
 		tokenSet: "設定済み",
 		tokenNotSet: "未設定",
 		tokenNew: "新しいトークン",
-		tokenOptional: "トークン（任意）",
+		tokenOptional: "トークン（アドレス指定時は必須）",
+		tokenRequired: "音声サービスのトークンを入力するか、アドレスを空欄にしてください。",
 		voices: "声の一覧",
 		voicesNone: "音声サービスから応答がありません。",
 
@@ -1075,13 +1071,9 @@ export const CATALOG = {
 		kidAllGames: "すべてのゲーム",
 		kidManageGames: "ゲームを整理",
 		kidYourGames: "きみのゲーム",
-		kidAllGamesArrow: "全部みる →",
-		kidManageArrow: "整理する →",
 		kidShelfEmpty: "まだゲームがないよ — ロボットに最初のアイデアを話しかけてみよう！",
 		kidShowHiddenBtn: (count: number) => `かくした${count}本のゲームをまた表示する`,
 		kidLoadMore: "もっと見る…",
-		kidScrollLeft: "左にスクロール",
-		kidScrollRight: "右にスクロール",
 		kidPrevious: "まえへ",
 		kidNext: "つぎへ",
 		kidMyGames: "マイゲーム",
@@ -1109,7 +1101,7 @@ export const CATALOG = {
 		kidGreetingLimitOlder: (effective: number) =>
 			`今日の新作${effective}本は作り終わったよ。どのゲームで遊ぶか、パワーアップするか選んでね！`,
 		kidLimitBannerYoung: (limit: number) =>
-			`遊ぶ・パワーアップ・夜のひみつ強化はずっと自由！あしたまた${limit}本作れるよ！`,
+			`遊ぶ・パワーアップ・夜のおまけはずっと自由！あしたまた${limit}本作れるよ！`,
 		kidLimitBannerOlder: (limit: number) =>
 			`遊ぶ・パワーアップ・ナイト強化はずっと自由。あしたまた${limit}本作れるよ。`,
 		kidTalkTo: (robot: string) => `${robot}と話す`,
@@ -1145,7 +1137,6 @@ export const CATALOG = {
 		kidRevertOlder: "元に戻す",
 		kidRevertingNotice: (robot: string, game: string) => `${robot}が「${game}」を前のバージョンに戻してるよ…`,
 		kidKeptNotice: (game: string) => `やった！「${game}」の新機能を残したよ！`,
-		kidRevertOffline: (robot: string) => `${robot}は今お休み中だよ — 少ししてからもう一回ためしてね！`,
 		kidNightExtra: "夜のおまけ",
 		kidNightExtraOn: "夜のおまけ オン",
 		kidNightUpgrade: "ナイト強化",
@@ -1165,6 +1156,7 @@ export const CATALOG = {
 		kidBuildStepTestLabel: "動作チェック中 — もうすぐできるよ！",
 		kidGameStarting: "ゲームを起動中…",
 		kidGameLoadFailed: "今はゲームを読み込めませんでした。",
+		kidGameLoadTimeout: "ゲームの読み込みに時間がかかりすぎました。",
 		kidGameLoadHint: "Wi-Fiを確かめるか、もういちど試してみてね！",
 		kidErrDailyLimit: "今日の新作ゲームはぜんぶ作ったよ — あしたまた作れるよ！",
 		kidErrMic: "マイクがオフだよ — 許可するか、文字で入力してみてね！",
@@ -1197,6 +1189,7 @@ export const CATALOG = {
 		studioGrade: "評価",
 		studioFieldTimezone: "IANA タイムゾーン（空欄 = サーバー標準）",
 		studioFieldTimezonePlaceholder: "Asia/Tokyo または Europe/Berlin",
+		studioTimezoneInvalid: (tz: string) => `無効な IANA タイムゾーンです: 「${tz}」`,
 		studioFieldOvernightToggle: "夜の自動パワーアップ・スケジューラを有効にする",
 		studioFieldOvernightHour: "実行時刻（0〜23時）",
 		studioFieldProvider: "プロバイダ（空欄 = 標準を継承）",

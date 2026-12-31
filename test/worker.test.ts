@@ -41,8 +41,12 @@ describe("worker.ts", () => {
 		// Visual Craft Gate rejects large (> 4 KB) new games with zero real sprites/images
 		const primitiveLarge = `<!doctype html><html><body><canvas id="c"></canvas><script>${"ctx.arc(10,10,5,0,6.28);\n".repeat(220)}requestAnimationFrame(()=>{});</script></body></html>`;
 		assert.ok(checkGameGuardrails(primitiveLarge, 220, { requireVisualAssets: true })?.includes("VISUAL CRAFT GATE"));
-		// Rejects SVG-only builds when an external raster asset catalog is active
+		// Accepts SVG-only games in zero-sidecar mode (`requireRasterAssets: false`), rejects when raster catalog is required
 		const svgOnlyLarge = `<!doctype html><html><body><svg></svg><svg></svg><canvas id="c"></canvas><script>${"ctx.fillRect(0,0,10,10);\n".repeat(220)}requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.equal(
+			checkGameGuardrails(svgOnlyLarge, 220, { requireVisualAssets: true, requireRasterAssets: false }),
+			null,
+		);
 		assert.ok(
 			checkGameGuardrails(svgOnlyLarge, 220, { requireVisualAssets: true, requireRasterAssets: true })?.includes(
 				"VISUAL CRAFT GATE",
@@ -187,9 +191,30 @@ describe("worker.ts", () => {
 				for (const name of toolRefs) {
 					assert.ok(validTools.has(name), `Unknown tool reference in prompt: ${name}`);
 				}
+				// Overnight Auto-Improve contract is reconciled (builder MUST NOT call open and MUST call propose-upgrade)
+				assert.ok(
+					rendered.includes("OVERNIGHT AUTO-IMPROVE") && rendered.includes("propose-upgrade"),
+					"Prompt must reconcile overnight Auto-Improve builder contract",
+				);
+				// Zero-sidecar robot prompt must NOT unconditionally inject /assets/packs/ or gamelab-kit.min.js!
+				assert.ok(
+					!rendered.includes("/assets/packs/libs/gamelab-kit.min.js"),
+					"robotPromptSection must not unconditionally reference external sidecar scripts",
+				);
 				// Volatile `Currently open` line must sit at the end to preserve prompt prefix caching
 				assert.ok(rendered.trimEnd().endsWith("Currently open on the child's screen: none (your face shows)."));
 			}
+
+			// Effective per-lab dailyNewGamesLimit override is surfaced in robotPromptSection
+			const youngRef = await ctx.get(RobotKind.contract, { workspace: k.pi, thing: youngId });
+			await youngRef.setSettings!({ dailyNewGamesLimit: 5 }, ctx);
+			await until(youngRef.settings!, (s) => s.dailyNewGamesLimit === 5, within("per-lab quota override", ctx));
+			const withLabQuota =
+				(await robotPromptSection([{ thing: youngId, name: "Bot", from: null, ref: youngRef } as never]).render(
+					{} as never,
+					ctx,
+				)) ?? "";
+			assert.ok(withLabQuota.includes("Effective per-lab daily new-game limit: 5 new games per day"));
 
 			const sRef = await ctx.get(StudioKind.contract, { workspace: k.pi, thing: studio });
 			await until(sRef.settings!, (s) => s !== undefined, within("studio settings", ctx));
@@ -201,6 +226,11 @@ describe("worker.ts", () => {
 			assert.ok(sTxt.includes("3 new games per day"));
 			assert.ok(sTxt.includes("STRICT"));
 			assert.ok(sTxt.includes(agentTool(StudioKind.name, "forge-sprite")));
+			assert.ok(sTxt.includes("Zero-Sidecar mode"));
+			assert.ok(
+				!sTxt.includes("pixel/greek-myth-olympus"),
+				"Zero-sidecar studio prompt must omit private pack list",
+			);
 
 			// Unlimited quota + external asset catalog sidecar prompt branches
 			await sRef.updateSettings!(
@@ -222,6 +252,9 @@ describe("worker.ts", () => {
 				)) ?? "";
 			assert.ok(sUnlimited.includes("unlimited new games per day"));
 			assert.ok(sUnlimited.includes("External CC0 asset catalog IS ACTIVE"));
+			assert.ok(sUnlimited.includes("*-sheet-4x4.png"));
+			assert.ok(sUnlimited.includes("pixel/cute-critters-sky"));
+			assert.ok(sUnlimited.includes("pixel/underwater-diving"));
 		}, context);
 	});
 });

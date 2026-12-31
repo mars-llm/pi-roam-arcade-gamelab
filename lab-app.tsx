@@ -29,10 +29,12 @@ import type { SupportedLocale } from "./messages.ts";
 import styles from "./parent-lab.module.css";
 import { ParentView } from "./parent-view.tsx";
 import { messages } from "./plugin.ts";
-import { ROBOT_READ } from "./robot-held.ts";
+import { ROBOT_NO_READ, ROBOT_PARENT_READ, ROBOT_READ, ROBOT_SETTINGS_READ, ROBOT_SHELL_READ } from "./robot-held.ts";
 import { useStudioId } from "./studio-hooks.ts";
 import { STUDIO_VIEW_READ, StudioContent } from "./studio-view.tsx";
 import { useLabMessages } from "./use-lab-messages.ts";
+
+const PI_INFO_READ = ["info"] as const;
 
 export function LabAppView({ root, focus, route }: AppProps<LabRoute>) {
 	if (root === null) return <NoLab focus={focus} route={route} />;
@@ -41,10 +43,16 @@ export function LabAppView({ root, focus, route }: AppProps<LabRoute>) {
 
 function NoLab({ focus, route }: { readonly focus: Target | null; readonly route: Route }) {
 	useChrome(true);
-	const piHold = useWorkspace(PI_WORKSPACE, ["info"] as const);
+	const piHold = useWorkspace(PI_WORKSPACE, PI_INFO_READ);
 	const piWs = piHold.kind === "ready" ? piHold.held.data.info.workspace : undefined;
-	if (focus === null && route.value.kind === "studio" && piWs !== undefined) {
-		return <StudioInApp key={piWs} onBack={() => route.replace(MAIN)} workspace={piWs} />;
+	if (focus === null && route.value.kind === "studio") {
+		if (piWs !== undefined) {
+			return <StudioInApp key={piWs} onBack={() => route.replace(MAIN)} workspace={piWs} />;
+		}
+		if (piHold.kind === "failed" || piHold.kind === "unavailable") {
+			return <BootStatus failed />;
+		}
+		return <BootStatus failed={false} />;
 	}
 	return (
 		<Container className={styles.noLab}>
@@ -103,7 +111,7 @@ function BootStatus({ failed }: { readonly failed: boolean }) {
 
 function Robot({ at, robot, focus }: { readonly at: LabAt; readonly robot: RobotId; readonly focus: Target | null }) {
 	const { lab, route } = at;
-	const hold = useThing(RobotKind, lab, robot, ROBOT_READ);
+	const hold = useThing(RobotKind, lab, robot, ROBOT_NO_READ);
 	const held = hold.kind === "ready" ? hold.held : undefined;
 	const play = held?.can.play;
 	const configure = held?.can.configure;
@@ -114,44 +122,93 @@ function Robot({ at, robot, focus }: { readonly at: LabAt; readonly robot: Robot
 	useChrome(parent || terminalFailure);
 	if (terminalFailure) return <BootStatus failed />;
 	if (held === undefined || play === undefined) return <BootStatus failed={false} />;
-	const session = held.data.session ?? null;
 	if (!parent) {
 		return (
-			<KidView
-				held={held}
-				lab={lab}
-				onParent={configure === undefined ? undefined : () => route.replace(MAIN)}
-				play={play}
-				robot={robot}
-			/>
+			<KidRobot lab={lab} onParent={configure === undefined ? undefined : () => route.replace(MAIN)} robot={robot} />
 		);
 	}
+	if (route.value.kind === "studio" || route.value.kind === "settings") {
+		return <ParentOverlayRoute at={at} focus={focus} robot={robot} />;
+	}
+	return <ParentShell at={at} focus={focus} robot={robot} />;
+}
+
+function KidRobot({
+	lab,
+	robot,
+	onParent,
+}: {
+	readonly lab: WorkspaceId;
+	readonly robot: RobotId;
+	readonly onParent?: () => void;
+}) {
+	const hold = useThing(RobotKind, lab, robot, ROBOT_READ);
+	if (hold.kind === "failed" || hold.kind === "unavailable") return <BootStatus failed />;
+	if (hold.kind !== "ready" || hold.held.can.play === undefined) return <BootStatus failed={false} />;
+	return <KidView held={hold.held} lab={lab} onParent={onParent} play={hold.held.can.play} robot={robot} />;
+}
+
+function ParentOverlayRoute({
+	at,
+	robot,
+	focus,
+}: {
+	readonly at: LabAt;
+	readonly robot: RobotId;
+	readonly focus: Target | null;
+}) {
+	const { lab, route } = at;
+	const hold = useThing(RobotKind, lab, robot, ROBOT_SETTINGS_READ);
+	if (hold.kind === "failed" || hold.kind === "unavailable") return <BootStatus failed />;
+	if (hold.kind !== "ready") return <BootStatus failed={false} />;
+	const { settings } = hold.held.data;
 	if (route.value.kind === "studio") {
 		return (
 			<StudioInApp
-				backLabel={held.data.settings.robot}
-				defaultLanguage={held.data.settings.language}
+				backLabel={settings.robot}
+				defaultLanguage={settings.language}
 				key={lab}
 				onBack={() => route.replace(tabRoute("games"))}
 				workspace={lab}
 			/>
 		);
 	}
-	if (route.value.kind === "settings") {
-		return (
-			<Focused
-				lab={lab}
-				language={held.data.settings.language}
-				route={route}
-				settings
-				target={focus ?? { kind: "workspace", workspace: lab }}
-			/>
-		);
-	}
+	return (
+		<Focused
+			lab={lab}
+			language={settings.language}
+			route={route}
+			settings
+			target={focus ?? { kind: "workspace", workspace: lab }}
+		/>
+	);
+}
+
+function ParentShell({
+	at,
+	robot,
+	focus,
+}: {
+	readonly at: LabAt;
+	readonly robot: RobotId;
+	readonly focus: Target | null;
+}) {
+	const { lab, route } = at;
+	const hold = useThing(RobotKind, lab, robot, ROBOT_SHELL_READ);
+	if (hold.kind === "failed" || hold.kind === "unavailable") return <BootStatus failed />;
+	if (hold.kind !== "ready") return <BootStatus failed={false} />;
+	const { settings, session } = hold.held.data;
 	const labScreen =
 		focus === null || (focus.kind === "workspace" && (focus.workspace === lab || focus.workspace === session));
-	if (!labScreen) return <Focused lab={lab} language={held.data.settings.language} route={route} target={focus} />;
-	return <ParentView at={at} configure={configure} held={held} robot={robot} />;
+	if (!labScreen) return <Focused lab={lab} language={settings.language} route={route} target={focus} />;
+	return <ParentRobot at={at} robot={robot} />;
+}
+
+function ParentRobot({ at, robot }: { readonly at: LabAt; readonly robot: RobotId }) {
+	const hold = useThing(RobotKind, at.lab, robot, ROBOT_PARENT_READ);
+	if (hold.kind === "failed" || hold.kind === "unavailable") return <BootStatus failed />;
+	if (hold.kind !== "ready" || hold.held.can.configure === undefined) return <BootStatus failed={false} />;
+	return <ParentView at={at} configure={hold.held.can.configure} held={hold.held} robot={robot} />;
 }
 
 function Focused({

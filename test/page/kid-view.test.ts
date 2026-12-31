@@ -53,7 +53,7 @@ describe("KidView & HomeTile (Pi Roam 1.12 openPage)", { skip: BROWSER_SKIP }, (
 			);
 			assert.equal(tileDisplay, "flex", "HomeTile must load parent-lab.module.css");
 
-			// 1b. Regression test (React #185): opening "New GameLab" (LabMake inside AddThing) must render cleanly!
+			// 1b. Regression test (React #185) + LabMake fill & submit verification
 			await page.open(`/?app=${LabApp}`);
 			await page.browser.wait(`Boolean(document.querySelector('[data-new-lab]'))`);
 			await page.browser.evaluate(`document.querySelector('[data-new-lab]').click()`);
@@ -62,6 +62,25 @@ describe("KidView & HomeTile (Pi Roam 1.12 openPage)", { skip: BROWSER_SKIP }, (
 				`document.body.textContent.includes('This view stopped with an error')`,
 			);
 			assert.equal(makeCrash, false, "LabMake must render inside AddThing without React #185 render loop");
+
+			// Fill child name & age in LabMake and verify form becomes submittable cleanly
+			await page.browser.evaluate(`(() => {
+				const inputs = document.querySelectorAll('[data-lab-make] input');
+				const setVal = (el, val) => {
+					const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+					proto?.set?.call(el, val);
+					el.dispatchEvent(new Event('input', { bubbles: true }));
+					el.dispatchEvent(new Event('change', { bubbles: true }));
+				};
+				if (inputs[0]) setVal(inputs[0], 'Nova');
+				if (inputs[1]) setVal(inputs[1], '9');
+			})()`);
+			await page.browser.wait(
+				`(() => {
+					const inputs = document.querySelectorAll('[data-lab-make] input');
+					return inputs[0]?.value === 'Nova' && inputs[1]?.value === '9';
+				})()`,
+			);
 
 			// 2. Seed a real zero-sidecar Lab workspace + saved game on the live Pi Roam 1.12 server
 			const { piWs, labWs, robotId, speechId } = await page.server.host.root(async (root) => {
@@ -99,6 +118,18 @@ describe("KidView & HomeTile (Pi Roam 1.12 openPage)", { skip: BROWSER_SKIP }, (
 				);
 				return { piWs: pWs, labWs: lWs, robotId: rRow.robot as RobotId, speechId: sRow.speech as SpeechId };
 			}, context);
+
+			// 2b. Verify ParentView GamesPanel renders with tabpanel role and game action sheet works (hide & restore)
+			await page.open(`/w/${piWs}/${labWs}/-/~games?app=${LabApp}`);
+			await page.browser.wait(
+				`Boolean(document.querySelector('[data-games-panel]')) && Boolean(document.querySelector('[role="tabpanel"]')) && Boolean(document.querySelector('[data-game-more]'))`,
+			);
+			await page.browser.evaluate(`document.querySelector('[data-game-more]').click()`);
+			await page.browser.wait(`Boolean(document.querySelector('[data-game-export]'))`);
+			// Close the action sheet via Escape before continuing
+			await page.browser.evaluate(
+				`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`,
+			);
 
 			// 3. Zero-sidecar typing-first KidView (speechReady === false)
 			await page.open(`/w/${piWs}/${labWs}/-/~child?app=${LabApp}`);

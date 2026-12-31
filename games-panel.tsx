@@ -35,8 +35,10 @@ export function GamesPanel({
 	settings,
 	session,
 	games,
+	moreAfter = false,
 	showing,
 	onPlay,
+	onLoadMore,
 	onOpenStudio,
 }: {
 	readonly lab: WorkspaceId;
@@ -45,8 +47,10 @@ export function GamesPanel({
 	readonly settings: LabSettings;
 	readonly session: SessionId | null;
 	readonly games: readonly GameRow[];
+	readonly moreAfter?: boolean;
 	readonly showing: GameId | null;
 	readonly onPlay: (game: GameId) => void;
+	readonly onLoadMore?: () => void;
 	readonly onOpenStudio?: () => void;
 }) {
 	const { t } = useLabMessages(settings.language);
@@ -137,61 +141,78 @@ export function GamesPanel({
 					</EmptyState.Body>
 				</EmptyState.Root>
 			) : (
-				<div className={styles.grid}>
-					{games.map((game) => (
-						<Card
-							className={styles.card}
-							data-game-card={game.game}
-							data-hidden={game.hidden ? "" : undefined}
-							key={game.game}
-						>
-							<a
-								className={styles.cardLink}
-								href={`#play-${game.game}`}
-								onClick={(e) => {
-									e.preventDefault();
-									onPlay(game.game);
-								}}
+				<>
+					<div className={styles.grid}>
+						{games.map((game) => (
+							<Card
+								className={styles.card}
+								data-game-card={game.game}
+								data-hidden={game.hidden ? "" : undefined}
+								key={game.game}
 							>
-								<span className={styles.tile}>{game.emoji}</span>
-								<span className={styles.cardName}>{game.title}</span>
-								<span className={styles.cardMeta}>
-									{showing === game.game ? (
-										<Chip.Root density="compact" variant="soft">
-											<Chip.Label>{t("chipOnScreen")}</Chip.Label>
-										</Chip.Root>
-									) : null}
-									{game.hidden ? (
-										<Chip.Root density="compact" variant="soft">
-											<Chip.Label>{t("chipHidden")}</Chip.Label>
-										</Chip.Root>
-									) : null}
-									{game.autoImprove ? (
-										<Chip.Root density="compact" variant="soft">
-											<Chip.Label aria-label={t("kidNightUpgradeOn")} title={t("kidNightUpgradeOn")}>
-												🌙
-											</Chip.Label>
-										</Chip.Root>
-									) : null}
-								</span>
-							</a>
-							<IconButton
-								aria-label={t("moreFor", game.title)}
-								className={styles.cardMore}
-								data-game-more={game.game}
+								<a
+									className={styles.cardLink}
+									href={`#play-${game.game}`}
+									onClick={(e) => {
+										e.preventDefault();
+										onPlay(game.game);
+									}}
+								>
+									<span className={styles.tile}>{game.emoji}</span>
+									<span className={styles.cardName}>{game.title}</span>
+								</a>
+								<div className={styles.cardFooter}>
+									<span className={styles.cardMeta}>
+										{showing === game.game ? (
+											<Chip.Root density="compact" variant="soft">
+												<Chip.Label>{t("chipOnScreen")}</Chip.Label>
+											</Chip.Root>
+										) : null}
+										{game.hidden ? (
+											<Chip.Root density="compact" variant="soft">
+												<Chip.Label>{t("chipHidden")}</Chip.Label>
+											</Chip.Root>
+										) : null}
+										{game.autoImprove ? (
+											<Chip.Root density="compact" variant="soft">
+												<Chip.Label aria-label={t("kidNightUpgradeOn")} title={t("kidNightUpgradeOn")}>
+													🌙
+												</Chip.Label>
+											</Chip.Root>
+										) : null}
+									</span>
+									<IconButton
+										aria-label={t("moreFor", game.title)}
+										className={styles.cardMore}
+										data-game-more={game.game}
+										density="compact"
+										hierarchy="tertiary"
+										onClick={() => {
+											setSelected(game.game);
+											setExportError(undefined);
+											sheet.open("game");
+										}}
+									>
+										<MoreHorizIcon />
+									</IconButton>
+								</div>
+							</Card>
+						))}
+					</div>
+					{moreAfter && onLoadMore ? (
+						<div className={styles.loadMoreRow}>
+							<Button
+								data-games-load-more=""
 								density="compact"
-								hierarchy="tertiary"
-								onClick={() => {
-									setSelected(game.game);
-									setExportError(undefined);
-									sheet.open("game");
-								}}
+								disabled={action.pending}
+								hierarchy="secondary"
+								onClick={onLoadMore}
 							>
-								<MoreHorizIcon />
-							</IconButton>
-						</Card>
-					))}
-				</div>
+								{t("kidLoadMore")}
+							</Button>
+						</div>
+					) : null}
+				</>
 			)}
 
 			{activeGame && sheet.isOpen("game") ? (

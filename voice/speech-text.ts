@@ -8,10 +8,21 @@ import type { TtsPronunciationRule, VoiceResponseSpeed } from "../contract.ts";
 import { normalizeLocale, type SupportedLocale } from "../messages.ts";
 
 const SENTENCE_END =
-	/(?:(?<![!?…])[!?…]+["')\]]*(?=\s|$)|(?<!\.)\.+["')\]]*(?=\s)|[。！？]+[」』）"')\]]*(?=\s|$|[^\s]))/g;
-const FIRST_CLAUSE_END = /(?:[,:;—–]+(?=\s)|[、]+(?=\s|$|[^\s]))/g;
+	/(?:(?<![!?…])[!?…]+["')\]]*(?=\s)|(?<!\.)\.+["')\]]*(?=\s)|[。！？]+[」』）"')\]]*(?=\s|[^\s」』）"')\]。！？]))/g;
+const FIRST_CLAUSE_END = /(?:[,:;—–]+(?=\s)|[、]+(?=\s|[^\s、]))/g;
 const ABBREVIATION =
-	/\b(?:e\.g|i\.e|etc|vs|approx|e\.g\.|i\.e\.|Mr|Mrs|Ms|Dr|No|cf|z\.B|bzw|usw|ca|Nr|inkl|evtl|min|max|d\.h|u\.a)\.$/i;
+	/(?:^|[\s(])(?:e\.g|i\.e|etc|vs|approx|e\.g\.|i\.e\.|Mr|Mrs|Ms|Dr|Prof|No|cf|z\.\s*B|bzw|usw|ca|Nr|inkl|evtl|min|max|d\.\s*h|u\.\s*a|v\.\s*a|o\.\s*ä|s\.\s*o|Sr|Sra|Srta|Ud|Uds|p\.\s*ej|ej)\.$/i;
+const SPACED_ABBREV_FIRST_DE = /(?:^|[\s(])(?:z|d|u|v|o|s)\.$/i;
+const SPACED_ABBREV_FIRST_ES = /(?:^|[\s(])p\.$/i;
+
+function isNonSentenceBoundary(candidate: string, after: string, locale: SupportedLocale): boolean {
+	if (ABBREVIATION.test(candidate)) return true;
+	if (/^\d+\.$/.test(candidate)) return true;
+	if (locale === "de" && /(?:^|\s)\d{1,3}\.$/.test(candidate)) return true;
+	if (SPACED_ABBREV_FIRST_DE.test(candidate) && /^\s*(?:$|(?:B|h|a|ä|o)(?:\.|$))/i.test(after)) return true;
+	if (SPACED_ABBREV_FIRST_ES.test(candidate) && /^\s*(?:$|ej(?:\.|$))/i.test(after)) return true;
+	return false;
+}
 
 type PronunciationRule = readonly [RegExp, string | ((match: string) => string)];
 
@@ -41,6 +52,7 @@ const DE_GAMING_GLOSSARY: readonly PronunciationRule[] = [
 	[/\busw\./gi, "und so weiter"],
 	[/\bbzw\./gi, "beziehungsweise"],
 	[/\bd\.\s*h\./gi, "das heißt"],
+	[/\bu\.\s*a\./gi, "unter anderem"],
 	[/\s*&\s*/g, " und "],
 	[/(\d)\s*%/g, "$1 Prozent"],
 ];
@@ -55,8 +67,9 @@ function buildUnicodeWordRegex(term: string): RegExp {
 }
 
 /**
- * Applies configurable TTS pronunciation rules (per-robot `spokenRobotName` + Studio `ttsDictionary` +
- * optional generic German gaming glossary). Applied ONLY on TTS synthesis, NEVER on displayed text!
+ * Applies configurable TTS pronunciation rules (generic German gaming glossary plus user-configured
+ * `spokenRobotName` and Studio `ttsDictionary` overrides, with user overrides taking precedence and
+ * protected from glossary rewrites). Applied ONLY on TTS synthesis, NEVER on displayed text!
  */
 export function normalizeForTts(
 	text: string,
@@ -69,22 +82,36 @@ export function normalizeForTts(
 ): string {
 	let out = text;
 	const lang = (options?.language ?? "en").toLowerCase();
+	const protectedSpans: string[] = [];
+	let sentinelStart = "\uE000";
+	while (out.includes(sentinelStart)) sentinelStart += "\uE000";
+	const sentinelEnd = "\uE001";
+	const protect = (replacement: string): string => {
+		const idx = protectedSpans.length;
+		protectedSpans.push(replacement);
+		return `${sentinelStart}${idx}${sentinelEnd}`;
+	};
+
 	const robot = (options?.robotName ?? "").trim();
 	const spoken = (options?.spokenRobotName ?? "").trim();
 	if (robot && spoken && robot.toLowerCase() !== spoken.toLowerCase()) {
-		out = out.replace(buildUnicodeWordRegex(robot), () => spoken);
+		out = out.replace(buildUnicodeWordRegex(robot), () => protect(spoken));
 	}
 	for (const rule of options?.dictionary ?? []) {
 		if (!lang.startsWith(rule.locale.toLowerCase())) continue;
 		const pat = rule.pattern.trim();
 		if (!pat) continue;
-		out = out.replace(buildUnicodeWordRegex(pat), () => rule.replacement);
+		out = out.replace(buildUnicodeWordRegex(pat), () => protect(rule.replacement));
 	}
 	if (lang.startsWith("de")) {
 		for (const [pattern, replacement] of DE_GAMING_GLOSSARY) {
 			out =
 				typeof replacement === "function" ? out.replace(pattern, replacement) : out.replace(pattern, replacement);
 		}
+	}
+	if (protectedSpans.length > 0) {
+		const restoreRe = new RegExp(`${escapeRegExp(sentinelStart)}(\\d+)${escapeRegExp(sentinelEnd)}`, "g");
+		out = out.replace(restoreRe, (_m, idx) => protectedSpans[Number(idx)] ?? "");
 	}
 	return out.replace(/\s+/g, " ").trim();
 }
@@ -169,13 +196,28 @@ export class SpeechChunker {
 		const out: string[] = [];
 		let cursor = 0;
 
+		const locale = normalizeLocale(this.#language);
 		const minFirstClause = this.#firstClauseMinChars();
 		if (this.#emittedCount === 0 && tail.length >= minFirstClause) {
+			// Constrain early clause split strictly before the first real sentence boundary to preserve low TTFA.
+			let firstSentenceEnd = Number.POSITIVE_INFINITY;
+			SENTENCE_END.lastIndex = 0;
+			for (;;) {
+				const sentMatch = SENTENCE_END.exec(tail);
+				if (sentMatch === null) break;
+				const end = sentMatch.index + sentMatch[0].length;
+				const sentCandidate = tail.slice(0, end).trim();
+				if (!sentCandidate) continue;
+				if (isNonSentenceBoundary(sentCandidate, tail.slice(end), locale)) continue;
+				firstSentenceEnd = end;
+				break;
+			}
 			FIRST_CLAUSE_END.lastIndex = 0;
 			for (;;) {
 				const clauseMatch = FIRST_CLAUSE_END.exec(tail);
 				if (clauseMatch === null) break;
 				const end = clauseMatch.index + clauseMatch[0].length;
+				if (end >= firstSentenceEnd) break;
 				const candidate = tail.slice(0, end).trim();
 				if (candidate.length >= minFirstClause && !/\d,$/.test(candidate)) {
 					out.push(candidate);
@@ -196,8 +238,7 @@ export class SpeechChunker {
 				cursor = end;
 				continue;
 			}
-			if (ABBREVIATION.test(candidate)) continue;
-			if (/^\d+\.$/.test(candidate)) continue;
+			if (isNonSentenceBoundary(candidate, tail.slice(end), locale)) continue;
 			out.push(candidate);
 			this.#emittedCount++;
 			cursor = end;

@@ -1,8 +1,15 @@
 # Third-Party Notices
 
-This repository is licensed under the MIT License (`Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>`).
+This repository is licensed under the MIT License (`Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>`), derived in part from [`pi-gamelab`](https://github.com/badlogic/pi-gamelab) (`Copyright (c) 2026 Mario Zechner / Earendil Inc.`, MIT License; see [LICENSE](LICENSE)).
 
-All source files, UI components, voice modules, SVG icons (`assets/logo.svg`), synthetic screenshots (`assets/screenshots/`), and Pixel Forge C99 code and QAT-INT4 weights (`pixel-forge/`) in this repository are original works owned by Marsmensch (2026, MIT).
+## Bundled Assets & Upstream Inspirations
+
+| Component / Path | Author / Source | License |
+| --- | --- | --- |
+| `pi-gamelab` (upstream plugin concept & derived portions) | Mario Zechner / Earendil Inc. (https://github.com/badlogic/pi-gamelab) | MIT |
+| `assets/svg-arcade/` (curated SVG arcade pack; see `assets/svg-arcade/LICENSE.txt`) | Marsmensch | CC0-1.0 |
+| `assets/libs/gamelab-kit.min.js` (60 FPS Canvas helper library) | Marsmensch | CC0-1.0 OR MIT |
+| `assets/logo.svg`, `assets/screenshots/`, `assets/templates/`, `pixel-forge/` | Marsmensch | MIT |
 
 ## Direct, Peer, and Development Dependencies
 
@@ -15,7 +22,15 @@ All source files, UI components, voice modules, SVG icons (`assets/logo.svg`), s
 | `@types/node` | `22.19.19` | DefinitelyTyped Contributors | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | `typescript` | `7.1.1-rc` | Microsoft Corporation | Apache-2.0 | https://github.com/microsoft/TypeScript |
 
-## MIT License Text (Applies to MIT-Licensed Dependencies Above)
+## Apache License 2.0 Notice Reference
+
+`typescript` (Apache-2.0) and `@biomejs/biome` (dual-licensed MIT OR Apache-2.0) are development-only tooling dependencies not redistributed in compiled runtime bundles. The full Apache License 2.0 text is available at https://www.apache.org/licenses/LICENSE-2.0.
+
+## CC0 1.0 Universal Summary (`assets/svg-arcade/`, `assets/libs/`)
+
+Assets marked CC0-1.0 are dedicated to the public domain under the Creative Commons CC0 1.0 Universal Public Domain Dedication (https://creativecommons.org/publicdomain/zero/1.0/legalcode).
+
+## MIT License Text (Applies to MIT-Licensed Components & Dependencies Above)
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining a copy

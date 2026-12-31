@@ -4,7 +4,7 @@ Arcade GameLab follows upstream Pi Roam plugin conventions.
 
 ## Prerequisites
 
-- Node.js `>=26.15.0`
+- Node.js `>=26.15.1`
 - Chrome or Chromium (for `npm run test:page`; override the binary path with `CHROMIUM_BIN`)
 - Optional: LLVM `clang` and `wasm-ld` (only required to modify `pixel-forge/gamelab_pixel_forge.c`; Apple `clang` on macOS does not target `wasm32`)
 

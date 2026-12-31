@@ -21,10 +21,13 @@ import { fetchBoundedJson, resolveSafeOutboundUrl, SAFE_EXTERNAL_ASSET_RE, safeO
 
 export const MAX_EXTERNAL_REFS = 100;
 const MAX_PNG_DIM_CACHE = 2000;
+const PNG_DIM_TTL_MS = 5 * 60_000;
 const MAX_HEAD_OK_CACHE = 2000;
 const HEAD_OK_TTL_MS = 5 * 60_000;
 const MAX_CATALOG_JSON_BYTES = 1024 * 1024;
-const PNG_DIM_CACHE = new Map<string, string>();
+const MAX_SEARCH_ITEMS = 60;
+const PROBE_CONCURRENCY = 8;
+const PNG_DIM_CACHE = new Map<string, { readonly label: string; readonly expiresAt: number }>();
 const HEAD_OK_CACHE = new Map<string, number>();
 
 export const FALLBACK_ROBOT_SETTINGS: LabSettings = {
@@ -65,16 +68,19 @@ export async function activeStudioSettings(
 	}
 }
 
-/** Reads the 24-byte PNG IHDR header (bounded + cached per extRoot) and formats pixel dimensions + layout hint. */
-async function probePngDimensions(extRoot: string, relUrl: string): Promise<string | undefined> {
+/** Reads the 24-byte PNG IHDR header (bounded + TTL-cached per pre-validated `safeRoot`) and formats dimensions + layout hint. */
+async function probePngDimensions(safeRoot: string, relUrl: string): Promise<string | undefined> {
+	if (!safeRoot) return undefined;
 	const stripped = relUrl.replace(/^https?:\/\/[^/]+/i, "").replace(/^\/?(?:assets\/)?/, "");
 	const rel = safeLocalAssetRel(stripped);
 	if (!rel || !rel.toLowerCase().endsWith(".png")) return undefined;
-	const cacheKey = `${extRoot}\0${rel}`;
+	const cacheKey = `${safeRoot}\0${rel}`;
+	const now = Date.now();
 	const hit = PNG_DIM_CACHE.get(cacheKey);
-	if (hit !== undefined) return hit;
-	const safeRoot = await resolveSafeOutboundUrl(extRoot);
-	if (!safeRoot) return undefined;
+	if (hit !== undefined) {
+		if (hit.expiresAt > now) return hit.label;
+		PNG_DIM_CACHE.delete(cacheKey);
+	}
 	try {
 		const res = await safeOutboundRequest(`${safeRoot}/${encodeURI(rel)}`, {
 			headers: { Range: "bytes=0-31" },
@@ -105,6 +111,7 @@ async function probePngDimensions(extRoot: string, relUrl: string): Promise<stri
 		const h = buf.readUInt32BE(20);
 		if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return undefined;
 		let label = `${w}x${h}`;
+		const baseName = rel.slice(rel.lastIndexOf("/") + 1).toLowerCase();
 		if (/ninja-adventure\/content\/character\/[^/]+\/sprite\.png$/i.test(rel) && w === 64 && h === 112) {
 			label = "64x112 (4 cols x 7 rows of 16x16; col=dir[down,up,left,right], row=walk 0..3)";
 		} else if (/-sheet-4x4\.png$/i.test(rel) && w >= 256 && h >= 256 && Math.abs(w - h) <= 16) {
@@ -113,13 +120,16 @@ async function probePngDimensions(extRoot: string, relUrl: string): Promise<stri
 			label = `${w}x${h} (4x4 actor sheet, ${fw}x${fh}/frame: row0=idle[0..3], row1=run[0..3], row2=jump[0..3], row3=attack[0..3] — use GameKit.createActor/drawActor)`;
 		} else if (w > h && w % h === 0 && w / h >= 2 && w / h <= 16) {
 			const frames = w / h;
-			label = `${w}x${h} (${frames}-frame horizontal strip, ${h}x${h}/frame — slice fw=Math.floor(img.naturalWidth/${frames}))`;
+			// Do not mislabel `bg-*` or 2:1 full-canvas backgrounds (`h >= 256 && frames === 2`) as horizontal strips.
+			if (!baseName.startsWith("bg-") && !(h >= 256 && frames === 2)) {
+				label = `${w}x${h} (${frames}-frame horizontal strip, ${h}x${h}/frame — slice fw=Math.floor(img.naturalWidth/${frames}))`;
+			}
 		}
 		if (PNG_DIM_CACHE.size >= MAX_PNG_DIM_CACHE) {
 			const first = PNG_DIM_CACHE.keys().next().value;
 			if (first !== undefined) PNG_DIM_CACHE.delete(first);
 		}
-		PNG_DIM_CACHE.set(cacheKey, label);
+		PNG_DIM_CACHE.set(cacheKey, { label, expiresAt: Date.now() + PNG_DIM_TTL_MS });
 		return label;
 	} catch {
 		return undefined;
@@ -202,9 +212,9 @@ type RawCatalogPack = {
 };
 
 function normalizeCatalogUrl(rawUrl: string): string {
-	// Convert absolute sidecar asset URLs (`https://host/assets/packs/...`) into host-agnostic `/assets/packs/...`
-	// so games stay portable and never trigger private-hostname privacy blocks on offline export.
-	const m = /^https?:\/\/[^/]+(\/assets\/packs\/.+)$/i.exec(rawUrl);
+	// Convert absolute sidecar asset URLs (`https://host/assets/packs/...` or `/assets/gen/...`) into host-agnostic
+	// `/assets/...` so games stay portable and never trigger private-hostname privacy blocks on offline export.
+	const m = /^https?:\/\/[^/]+(\/assets\/(?:packs|gen)\/.+)$/i.exec(rawUrl);
 	return m ? m[1]! : rawUrl;
 }
 
@@ -237,30 +247,38 @@ export async function searchExternalAssets(
 	const api = await resolveSafeOutboundUrl(assetApiUrl);
 	if (!api) return { count: 0, items: [] };
 	try {
+		const requestedLimit = Math.trunc(args.limit ?? MAX_SEARCH_ITEMS) || MAX_SEARCH_ITEMS;
+		const maxItems = Math.max(1, Math.min(requestedLimit, MAX_SEARCH_ITEMS));
 		const params = new URLSearchParams({ q: args.query || "" });
 		if (args.kind) params.set("kind", args.kind);
 		if (args.pack) params.set("pack", args.pack);
-		if (args.limit) params.set("limit", String(args.limit));
+		params.set("limit", String(maxItems));
 		const data = await fetchBoundedJson<{ count?: number; items?: RawCatalogItem[] }>(
 			`${api}/search?${params}`,
 			{ redirect: "error", signal: AbortSignal.timeout(5000), allowQuery: true },
 			MAX_CATALOG_JSON_BYTES,
 		);
 		if (!data) return { count: 0, items: [] };
-		const rawItems = Array.isArray(data.items) ? data.items : [];
-		const extRoot = externalAssetRootFromApi(api);
-		const enriched = (
-			await Promise.all(
-				rawItems.map(async (item) => {
+		const rawItems = (Array.isArray(data.items) ? data.items : []).slice(0, maxItems);
+		// `api` already passed `resolveSafeOutboundUrl` and `safeOutboundRequest` validates DNS at connect time.
+		const safeRoot = externalAssetRootFromApi(api);
+		const enriched: AssetItem[] = [];
+		for (let i = 0; i < rawItems.length; i += PROBE_CONCURRENCY) {
+			const batch = rawItems.slice(i, i + PROBE_CONCURRENCY);
+			const results = await Promise.all(
+				batch.map(async (item) => {
 					const rawUrl = typeof item?.url === "string" ? item.url : "";
 					const dims =
-						extRoot && rawUrl.toLowerCase().endsWith(".png")
-							? await probePngDimensions(extRoot, rawUrl)
+						safeRoot && rawUrl.toLowerCase().endsWith(".png")
+							? await probePngDimensions(safeRoot, rawUrl)
 							: undefined;
 					return sanitizeAssetItem(item, dims);
 				}),
-			)
-		).filter((x): x is AssetItem => x !== null);
+			);
+			for (const entry of results) {
+				if (entry !== null) enriched.push(entry);
+			}
+		}
 		return { count: typeof data.count === "number" ? data.count : enriched.length, items: enriched };
 	} catch {
 		return { count: 0, items: [] };

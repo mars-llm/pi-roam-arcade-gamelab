@@ -20,6 +20,7 @@ import styles from "./studio.module.css";
 import { useLabMessages } from "./use-lab-messages.ts";
 
 export const STUDIO_VIEW_READ = ["settings", "dailyQuotas", "upgrades", "preferences", "audits"] as const;
+const PI_INFO_READ = ["info"] as const;
 
 type StudioHeld = ThingViewProps<typeof StudioKind, typeof STUDIO_VIEW_READ>["held"];
 
@@ -80,12 +81,14 @@ export function StudioContent({
 		embedded ? undefined : loadStudioLang(),
 	);
 	const { t, locale } = useLabMessages(controlledLocale ?? overrideLang ?? defaultLanguage);
-	const piHold = useWorkspace(PI_WORKSPACE, ["info"] as const);
+	const piHold = useWorkspace(PI_WORKSPACE, PI_INFO_READ);
 	const piWs = piHold.kind === "ready" ? piHold.held.data.info.workspace : undefined;
 	const action = useAction(held);
 	const overlap = useEffectEvent(action.overlap);
 	const [tab, setTab] = useState<"overview" | "overnight" | "pipeline" | "audits">("overview");
 	const [snap, setSnap] = useState<StudioSnapshot | null>(null);
+	const [snapState, setSnapState] = useState<"loading" | "ready" | "failed">("loading");
+	const [snapRetrySeq, setSnapRetrySeq] = useState(0);
 	const [statusNote, setStatusNote] = useState<string>("");
 	const [validationError, setValidationError] = useState<string>("");
 	const [auditDraft, setAuditDraft] = useState("");
@@ -120,15 +123,26 @@ export function StudioContent({
 		void held.data.upgrades;
 		void held.data.preferences;
 		void held.data.audits;
-		if (!read) return;
+		void snapRetrySeq;
+		if (!read) {
+			setSnapState("failed");
+			return;
+		}
 		let gone = false;
+		setSnapState((prev) => (prev === "ready" ? "ready" : "loading"));
 		void overlap((ctx) => read.snapshot({}, ctx)).then((res) => {
-			if (!gone && res.kind === "done") setSnap(res.value);
+			if (gone) return;
+			if (res.kind === "done") {
+				setSnap(res.value);
+				setSnapState("ready");
+			} else {
+				setSnapState((prev) => (prev === "ready" ? "ready" : "failed"));
+			}
 		});
 		return () => {
 			gone = true;
 		};
-	}, [read, held.data.dailyQuotas, held.data.upgrades, held.data.preferences, held.data.audits]);
+	}, [read, held.data.dailyQuotas, held.data.upgrades, held.data.preferences, held.data.audits, snapRetrySeq]);
 
 	const configure = held.can.configure;
 	const manage = held.can.manage;
@@ -144,7 +158,7 @@ export function StudioContent({
 			return { error: `${t("dailyLimitOverride")}: 0–50` };
 		}
 		const rawHour = draft.overnightHour.trim();
-		const numHour = rawHour === "" ? 3 : Number(rawHour);
+		const numHour = rawHour === "" ? settings.schedule.overnightHour : Number(rawHour);
 		if (!Number.isInteger(numHour) || numHour < 0 || numHour > 23) {
 			return { error: `${t("studioFieldOvernightHour")}: 0–23` };
 		}
@@ -153,7 +167,7 @@ export function StudioContent({
 			try {
 				new Intl.DateTimeFormat("en-US", { timeZone: rawTz });
 			} catch {
-				return { error: `${t("studioFieldTimezone")}: “${rawTz}”` };
+				return { error: t("studioTimezoneInvalid", rawTz) };
 			}
 		}
 		return {
@@ -302,8 +316,17 @@ export function StudioContent({
 			{statusNote ? <output className={styles.statusLine}>{statusNote}</output> : null}
 
 			{tab === "overview" ? (
-				<div className={styles.section}>
-					{snap === null ? (
+				<div aria-label={t("studioTabOverview")} className={styles.section} role="tabpanel">
+					{snapState === "failed" && snap === null ? (
+						<div className={styles.actionsRow} role="alert">
+							<span className={styles.muted}>{t("kidBootFailed")}</span>
+							{read ? (
+								<Button density="compact" hierarchy="secondary" onClick={() => setSnapRetrySeq((n) => n + 1)}>
+									{t("kidTryAgain")}
+								</Button>
+							) : null}
+						</div>
+					) : snap === null ? (
 						<output className={styles.muted}>{t("kidBootLoading")}</output>
 					) : labs.length === 0 ? (
 						<p className={styles.muted}>{t("studioNoLabs")}</p>
@@ -377,7 +400,7 @@ export function StudioContent({
 			) : null}
 
 			{tab === "overnight" ? (
-				<div className={styles.section}>
+				<div aria-label={t("studioTabOvernight")} className={styles.section} role="tabpanel">
 					<div className={styles.actionsRow}>
 						{configure ? (
 							<Button
@@ -427,7 +450,7 @@ export function StudioContent({
 			) : null}
 
 			{tab === "pipeline" ? (
-				<div className={styles.section}>
+				<div aria-label={t("studioTabPipeline")} className={styles.section} role="tabpanel">
 					<Card className={styles.card} data-arcade-pipeline-section="">
 						<h3>{t("studioScheduleTitle")}</h3>
 						<label className={styles.field}>
@@ -563,7 +586,7 @@ export function StudioContent({
 			) : null}
 
 			{tab === "audits" ? (
-				<div className={styles.section}>
+				<div aria-label={t("studioTabAudits")} className={styles.section} role="tabpanel">
 					<Card className={styles.card}>
 						<textarea
 							aria-label={t("studioAuditRun")}

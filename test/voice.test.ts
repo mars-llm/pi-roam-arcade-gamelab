@@ -58,10 +58,32 @@ describe("voice/speech-text.ts", () => {
 	it("flushes first clause early for low TTFA in fast mode and emits remaining sentences", () => {
 		const chunker = new SpeechChunker("en", "fast");
 		const first = chunker.feed("Awesome space adventure idea, let us add bouncy stars! Ready to play?");
-		assert.ok(first.length >= 2);
-		assert.ok(first[0]!.endsWith(","));
+		assert.deepEqual(first, ["Awesome space adventure idea,", "let us add bouncy stars!"]);
 		const tail = chunker.flush("Awesome space adventure idea, let us add bouncy stars! Ready to play? Yes");
-		assert.deepEqual(tail, ["Yes"]);
+		assert.deepEqual(tail, ["Ready to play?", "Yes"]);
+	});
+
+	it("preserves split decimal and ellipsis tokens cleanly across streaming chunks", () => {
+		const enChunker = new SpeechChunker("en", "fast");
+		assert.deepEqual(enChunker.feed("Score is 1"), []);
+		assert.deepEqual(enChunker.feed("Score is 1."), []);
+		assert.deepEqual(enChunker.feed("Score is 1.5"), []);
+		assert.deepEqual(enChunker.feed("Score is 1.5 points!"), []);
+		assert.deepEqual(enChunker.feed("Score is 1.5 points! Next"), ["Score is 1.5 points!"]);
+
+		const ellipsisChunker = new SpeechChunker("en", "sentence");
+		assert.deepEqual(ellipsisChunker.feed("Wait"), []);
+		assert.deepEqual(ellipsisChunker.feed("Wait."), []);
+		assert.deepEqual(ellipsisChunker.feed("Wait.."), []);
+		assert.deepEqual(ellipsisChunker.feed("Wait..."), []);
+		assert.deepEqual(ellipsisChunker.feed("Wait... Go!"), ["Wait..."]);
+		assert.deepEqual(ellipsisChunker.flush("Wait... Go!"), ["Go!"]);
+
+		const deDecChunker = new SpeechChunker("de", "fast");
+		assert.deepEqual(deDecChunker.feed("Der Boost dauert 1"), []);
+		assert.deepEqual(deDecChunker.feed("Der Boost dauert 1,"), []);
+		assert.deepEqual(deDecChunker.feed("Der Boost dauert 1,5"), []);
+		assert.deepEqual(deDecChunker.flush("Der Boost dauert 1,5 Sekunden!"), ["Der Boost dauert 1,5 Sekunden!"]);
 	});
 
 	it("recognizes English and German stop commands", () => {
@@ -104,8 +126,8 @@ describe("voice/instant-phrases.ts", () => {
 		// Do not split mid-stream on "3." without trailing whitespace; consume Japanese closing quote after "！"
 		const chunker = new SpeechChunker("ja");
 		const out = chunker.feed("「すごい！」次のステージへ進もう。");
-		assert.equal(out[0], "「すごい！」");
-		assert.equal(out[1], "次のステージへ進もう。");
+		assert.deepEqual(out, ["「すごい！」"]);
+		assert.deepEqual(chunker.flush("「すごい！」次のステージへ進もう。"), ["次のステージへ進もう。"]);
 
 		const enChunker = new SpeechChunker("en");
 		assert.deepEqual(enChunker.feed("Version 3."), []);

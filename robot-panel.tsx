@@ -19,8 +19,11 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { useState } from "react";
 import { type RobotId, SpeechKind } from "./contract.ts";
+import { CATALOG, SUPPORTED_LOCALES } from "./messages.ts";
 import styles from "./parent-lab.module.css";
 import { useLabMessages } from "./use-lab-messages.ts";
+
+const ROBOT_RULE_NAMES = new Set<string>(SUPPORTED_LOCALES.map((loc) => CATALOG[loc].robotRules));
 
 export function RobotPanel({
 	lab,
@@ -53,7 +56,7 @@ export function RobotPanel({
 			{here.map((row) => (
 				<Rules
 					key={row.thing}
-					name={row.name === "Robot rules" ? t("robotRules") : row.name}
+					name={ROBOT_RULE_NAMES.has(row.name) ? t("robotRules") : row.name}
 					thing={row.thing}
 					workspace={lab}
 				/>

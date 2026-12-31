@@ -78,7 +78,16 @@ function useTokenStaging(token: string): TokenStageResult {
 	return job && result?.job === job ? result.state : WAITING_STAGE;
 }
 
-/** Validates optional speech URL and stages any non-empty bearer token before lab creation. */
+/** Event dispatched on `window` when a lab's Speech service URL or token changes, so sibling settings panels refresh voices. */
+export const SPEECH_UPDATED_EVENT = "arcade-speech-updated";
+
+function notifySpeechUpdated(workspace: string): void {
+	try {
+		window.dispatchEvent(new CustomEvent(SPEECH_UPDATED_EVENT, { detail: workspace }));
+	} catch {}
+}
+
+/** Validates optional speech URL and requires/stages a bearer token whenever a speech URL is set. */
 export function useSpeechMake(entry: SpeechEntry): SpeechMakeState {
 	const { t } = useLabMessages();
 	const staged = useTokenStaging(entry.url.trim() === "" ? "" : entry.token);
@@ -87,7 +96,8 @@ export function useSpeechMake(entry: SpeechEntry): SpeechMakeState {
 	return useMemo((): SpeechMakeState => {
 		if (!ADDRESS.test(rawUrl)) return { kind: "missing", line: t("addressInvalid") };
 		const speechUrl = cleanSpeechUrl(rawUrl);
-		if (speechUrl === "" || token === "") return { kind: "ready", input: { speechUrl } };
+		if (speechUrl === "") return { kind: "ready", input: { speechUrl } };
+		if (token.trim() === "") return { kind: "missing", line: t("tokenRequired") };
 		if (staged.kind === "failed") return { kind: "missing", line: staged.error };
 		if (staged.kind === "waiting") return { kind: "waiting" };
 		return { kind: "ready", input: { speechUrl, speechAttempt: staged.attempt } };
@@ -159,7 +169,13 @@ export function SpeechSettings({
 					normalize={cleanSpeechUrl}
 					of={manage}
 					placeholder="https://voice.example.com"
-					save={manage && ((nextUrl, ctx) => manage.setUrl({ url: nextUrl }, ctx))}
+					save={
+						manage &&
+						(async (nextUrl, ctx) => {
+							await manage.setUrl({ url: nextUrl }, ctx);
+							notifySpeechUpdated(workspace);
+						})
+					}
 					value={url}
 				/>
 				<ValueRow
@@ -176,6 +192,7 @@ export function SpeechSettings({
 						save={async (token, ctx) => {
 							await manage.setToken({ token }, ctx);
 							setTokenRevision((rev) => rev + 1);
+							notifySpeechUpdated(workspace);
 						}}
 						secret
 						value=""
@@ -183,10 +200,20 @@ export function SpeechSettings({
 				) : null}
 				{manage && url !== "" ? (
 					<ValueRow
-						data={{ "data-speech-voices": voiceTotal === undefined ? "" : String(voiceTotal) }}
+						data={{
+							"data-speech-voices": !tokenSet || voiceTotal === undefined ? "" : String(voiceTotal),
+						}}
 						label={t("voices")}
-						onChoose={catalog ? () => sheet.open(VOICE_SHEET_KEY) : undefined}
-						value={voiceTotal === undefined ? "…" : voiceTotal === null ? t("voicesNone") : String(voiceTotal)}
+						onChoose={tokenSet && catalog ? () => sheet.open(VOICE_SHEET_KEY) : undefined}
+						value={
+							!tokenSet
+								? t("tokenNotSet")
+								: voiceTotal === undefined
+									? "…"
+									: voiceTotal === null
+										? t("voicesNone")
+										: String(voiceTotal)
+						}
 					/>
 				) : null}
 			</RowList>

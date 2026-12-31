@@ -9,19 +9,23 @@ import {
 	forbidden,
 	invalid,
 	type JsonValue,
+	PI_WORKSPACE,
 	type PiRoamPrincipal,
+	ThingsList,
 	type Watchable,
+	Workspace,
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import { Gives, ServerRuntime, thingServer } from "@earendil-works/pi-roam/v1/server";
+import { analyzeGameHtml, prepareExportHtml, safeLocalAssetRel } from "../audit.ts";
 import {
-	analyzeGameHtml,
-	isSafeAssetBaseUrl,
-	prepareExportHtml,
-	safeLocalAssetRel,
-	validateOutboundServiceUrl,
-} from "../audit.ts";
-import { FORGE_PATH, HEALTHY_STUDIO, type PipelineSettings, type RobotId, StudioKind } from "../contract.ts";
+	FORGE_PATH,
+	HEALTHY_STUDIO,
+	type PipelineSettings,
+	type RobotId,
+	type StudioId,
+	StudioKind,
+} from "../contract.ts";
 import { forgePixelAsset } from "../pixel-forge.ts";
 import { validateGameHtmlOnServer } from "../server-validator.ts";
 import { collectPrivacyNames } from "../store/mappers.ts";
@@ -33,7 +37,7 @@ import {
 	resetLabContexts,
 } from "./automation.ts";
 import { externalAssetRootFromApi, FALLBACK_STUDIO_SETTINGS } from "./external-assets.ts";
-import { defined, FORGED_PNG_NAME_RE, safeOutboundRequest } from "./http-utils.ts";
+import { FORGED_PNG_NAME_RE, safeOutboundRequest } from "./http-utils.ts";
 
 function redactStudioSettings(settings: PipelineSettings): PipelineSettings {
 	return {
@@ -48,17 +52,17 @@ export function serveStudioThing(
 	watchdogs: Set<ReturnType<typeof setTimeout>>,
 	automationState: AutomationState = { disposed: false },
 ): void {
+	const studioHomeByThing = new Map<StudioId, WorkspaceId>();
+
 	thingServer(host, StudioKind, {
 		implement: ({ thing, workspace, caller, granted, self }) => {
 			const store = self.get(ArcadeStore, {});
 			const runtime = self.registry(ServerRuntime);
-			// Only Studio Admins (`manage`) see all labs directly at root; non-admin editors see authorized labs via `snapshot()` or lab-scoped streams.
-			const canSeeAllLabs = granted.has("manage");
-			const canSeeSensitiveSettings = caller.kind === "server" || granted.has("configure");
 			const studioRow = () => self.liveQuery(store.studios.one, { studio: thing }, { first: 1 });
 			const healthRow = () => self.liveQuery(store.health.one, { studio: thing }, { first: 1 });
 			const allRobotsLive = () => self.liveQuery(store.robots.all, {}, { first: 100 });
 			const wsRobotsLive = () => self.liveQuery(store.robots.inWorkspace, { workspace }, { first: 50 });
+			const piInfo = self.get(Workspace, { workspace: PI_WORKSPACE }).info;
 			const wsGives =
 				caller.kind !== "server" && caller.kind !== "agent"
 					? self.get(Gives, { workspace, callerKey: callerKeyOf(caller) })
@@ -72,6 +76,33 @@ export function serveStudioThing(
 			const upgradesList = () => self.list("upgrades", [[store.upgrades.ofStudio, { studio: thing }]]);
 			const surprisesList = () => self.list("surprises", [[store.surprises.ofStudio, { studio: thing }]]);
 			const prefsList = () => self.list("preferences", [[store.preferences.ofStudio, { studio: thing }]]);
+
+			/** Verifies Studio lives directly in `workspace` (row.from === null), not inherited into a child lab. */
+			const isStudioHome = async (ctx: Ctx): Promise<boolean> => {
+				if (caller.kind === "server") return true;
+				return runtime.value.host.root(async (root) => {
+					const list = await root.get(ThingsList, { workspace, kind: StudioKind.name, from: "" });
+					const w = await list.list.watch(root);
+					try {
+						const entry = w.value.rows.find((r) => r.thing === thing);
+						if (entry === undefined) return false;
+						if (entry.from === null) {
+							studioHomeByThing.set(thing, workspace);
+							return true;
+						}
+						studioHomeByThing.set(thing, entry.from);
+						return false;
+					} finally {
+						await w.stop();
+					}
+				}, ctx);
+			};
+
+			/** Global Studio settings/secrets/alerts require root-workspace `manage` (never inherited child-lab admin). */
+			const isRootStudioAdmin = async (ctx: Ctx): Promise<boolean> => {
+				if (caller.kind === "server") return true;
+				return granted.has("manage") && (await isStudioHome(ctx));
+			};
 
 			const filterAgentRows = <T extends { robot: RobotId }>(
 				rows: readonly T[],
@@ -89,7 +120,6 @@ export function serveStudioThing(
 				wsRows: { readonly rows: readonly { readonly robot: RobotId }[] },
 				answers: Readonly<Record<string, { readonly ticks: readonly string[] } | undefined>>,
 			): T[] => {
-				if (canSeeAllLabs) return [...rows];
 				if (wsRows.rows.length === 0) return [];
 				const allowed = new Set(
 					wsRows.rows.filter((r) => answers[r.robot]?.ticks.includes("play")).map((r) => r.robot),
@@ -117,12 +147,10 @@ export function serveStudioThing(
 						studioTicks: ["read", "participate", "configure", "manage"],
 					};
 				}
-				if (caller.kind === "agent") {
-					if (session !== "" && caller.session === session) {
-						return { robotTicks: ["play", "participate", "build"], studioTicks: ["read", "participate"] };
-					}
+				if (caller.kind === "agent" && (session === "" || caller.session !== session)) {
 					return { robotTicks: [], studioTicks: [] };
 				}
+				// Query Pi Roam `Gives` for BOTH person AND agent callers so revoked agent ACL ticks are enforced!
 				const g = await ctx.get(Gives, { workspace: robotWorkspace, callerKey: callerKeyOf(caller) });
 				const w = await g.answers.watch(ctx);
 				try {
@@ -194,10 +222,13 @@ export function serveStudioThing(
 
 			return {
 				settings: () =>
-					self.derive([studioRow()], ([{ rows }]) => {
-						const raw = rows[0]?.settings ?? FALLBACK_STUDIO_SETTINGS;
-						return canSeeSensitiveSettings ? raw : redactStudioSettings(raw);
-					}),
+					caller.kind === "server"
+						? self.derive([studioRow()], ([{ rows }]) => rows[0]?.settings ?? FALLBACK_STUDIO_SETTINGS)
+						: self.derive([studioRow(), piInfo], ([{ rows }, pi]) => {
+								const raw = rows[0]?.settings ?? FALLBACK_STUDIO_SETTINGS;
+								const isHome = studioHomeByThing.get(thing) === workspace || pi.workspace === workspace;
+								return granted.has("manage") && isHome ? raw : redactStudioSettings(raw);
+							}),
 				health: () => {
 					const hSrc = healthRow();
 					if (caller.kind === "agent") {
@@ -214,7 +245,7 @@ export function serveStudioThing(
 						return self.derive([hSrc, wsRobotsLive(), wsGives.answers], ([{ rows }, w, a]) => {
 							const h = rows[0]?.health ?? HEALTHY_STUDIO;
 							if (h.robot === null) return h;
-							if (w.rows.length === 0) return canSeeAllLabs ? h : HEALTHY_STUDIO;
+							if (w.rows.length === 0) return HEALTHY_STUDIO;
 							return a[h.robot]?.ticks.includes("play") ? h : HEALTHY_STUDIO;
 						});
 					}
@@ -270,8 +301,9 @@ export function serveStudioThing(
 					const allowedRobots = new Set(visibleLabs.map((l) => l.robot));
 					const visibleHealth =
 						rawHealth.robot === null || allowedRobots.has(rawHealth.robot) ? rawHealth : HEALTHY_STUDIO;
+					const canSeeSensitive = await isRootStudioAdmin(ctx);
 					return {
-						settings: canSeeSensitiveSettings ? rawSettings : redactStudioSettings(rawSettings),
+						settings: canSeeSensitive ? rawSettings : redactStudioSettings(rawSettings),
 						health: visibleHealth,
 						labs: visibleLabs,
 						dailyQuotas: qPage.items.filter((r) => allowedRobots.has(r.robot)),
@@ -286,16 +318,33 @@ export function serveStudioThing(
 					await requireRobotTick(robot, "play", ctx);
 					return store.checkDailyQuota({ studio: thing, robot }, ctx);
 				},
-				auditHtml: async ({ html }, ctx) =>
-					analyzeGameHtml(html, await currentSettings(ctx), await visiblePrivacyNames(ctx)),
-				prepareExport: async ({ slug, html, language }, ctx) =>
-					prepareExportHtml(html, slug, await currentSettings(ctx), await visiblePrivacyNames(ctx), language),
+				auditHtml: async ({ html }, ctx) => {
+					const redactTerms = !(await isRootStudioAdmin(ctx));
+					return analyzeGameHtml(html, await currentSettings(ctx), await visiblePrivacyNames(ctx), {
+						redactTerms,
+					});
+				},
+				prepareExport: async ({ slug, html, language }, ctx) => {
+					const redactTerms = !(await isRootStudioAdmin(ctx));
+					return prepareExportHtml(
+						html,
+						slug,
+						await currentSettings(ctx),
+						await visiblePrivacyNames(ctx),
+						language,
+						{
+							redactTerms,
+						},
+					);
+				},
 
 				reportProviderError: async ({ robot, detail }, ctx) => {
 					if (robot !== undefined) {
 						await requireRobotTick(robot, "participate", ctx);
-					} else if (caller.kind !== "server" && !granted.has("configure")) {
-						throw forbidden("arcade.gamelab: requires configure permission to report studio-wide errors");
+					} else if (!(await isRootStudioAdmin(ctx))) {
+						throw forbidden(
+							"arcade.gamelab: requires root Studio manage permission to report studio-wide errors",
+						);
 					}
 					return store.reportProviderError({ studio: thing, robot: robot ?? null, detail }, ctx);
 				},
@@ -318,7 +367,10 @@ export function serveStudioThing(
 						throw invalid("args", `arcade.gamelab: cannot propose upgrade for missing game ${game}`);
 					}
 					const settings = await currentSettings(ctx);
-					const rejected = validateGameHtmlOnServer(page.html, settings.maxHtmlKb);
+					const rejected = validateGameHtmlOnServer(page.html, settings.maxHtmlKb, {
+						strictSandboxGuard: settings.strictSandboxGuard,
+						enforcePerformanceBudget: settings.enforcePerformanceBudget,
+					});
 					if (rejected !== null) throw invalid("args", `Cannot propose broken upgrade — ${rejected}`);
 					const errs = await store.errors({ robot, game }, ctx);
 					if (errs.length > 0) {
@@ -406,8 +458,13 @@ export function serveStudioThing(
 				},
 				clearHealthAlert: async (_args, ctx) => {
 					const cur = (await store.health.one.page({ studio: thing }, 1, ctx)).items[0]?.health;
-					if (cur && cur.robot !== null && !granted.has("manage")) {
-						await requireRobotTick(cur.robot, "configure", ctx);
+					const rootAdmin = await isRootStudioAdmin(ctx);
+					if (cur && cur.robot !== null) {
+						if (!rootAdmin) await requireRobotTick(cur.robot, "configure", ctx);
+					} else if (!rootAdmin) {
+						throw forbidden(
+							"arcade.gamelab: requires root Studio manage permission to clear studio-wide health alerts",
+						);
 					}
 					return store.clearHealthAlert({ studio: thing }, ctx);
 				},
@@ -431,26 +488,10 @@ export function serveStudioThing(
 				},
 
 				updateSettings: async (patch, ctx) => {
-					const cur = await currentSettings(ctx);
-					const nextSidecars = patch.sidecars ?? cur.sidecars;
-					const safeApi = validateOutboundServiceUrl(nextSidecars.assetApiUrl);
-					if (safeApi === null) {
-						throw invalid("args", "arcade.gamelab: invalid sidecars.assetApiUrl");
+					if (!(await isRootStudioAdmin(ctx))) {
+						throw forbidden("arcade.gamelab: global studio settings may only be changed by a root Studio admin");
 					}
-					if (!isSafeAssetBaseUrl(nextSidecars.assetBaseUrl)) {
-						throw invalid("args", "arcade.gamelab: invalid sidecars.assetBaseUrl");
-					}
-					const next: PipelineSettings = {
-						...cur,
-						...defined(patch),
-						schedule: patch.schedule ?? cur.schedule,
-						modelRouting: patch.modelRouting ?? cur.modelRouting,
-						sidecars: {
-							assetApiUrl: safeApi,
-							assetBaseUrl: nextSidecars.assetBaseUrl.trim().replace(/\/+$/, ""),
-						},
-					};
-					return store.updateStudioSettings({ studio: thing, settings: next }, ctx);
+					return store.patchStudioSettings({ studio: thing, patch }, ctx);
 				},
 				removeIdea: async ({ robot, idea }, ctx) => {
 					await requireRobotTick(robot, "configure", ctx);
@@ -458,10 +499,12 @@ export function serveStudioThing(
 				},
 			};
 		},
-		making: async ({ thing }, ctx) => {
+		making: async ({ thing, workspace }, ctx) => {
+			studioHomeByThing.set(thing, workspace);
 			await (await ctx.get(ArcadeStore, {})).putStudio({ studio: thing }, ctx);
 		},
 		deleted: async (thing, ctx) => {
+			studioHomeByThing.delete(thing);
 			await (await ctx.get(ArcadeStore, {})).clearStudio({ studio: thing }, ctx);
 		},
 	});

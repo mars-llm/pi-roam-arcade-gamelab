@@ -11,7 +11,7 @@ import { responses } from "./answers.ts";
 import { BargeInDetector, type BargeInPhase, Pcm16kResampler } from "./barge-in.ts";
 import { type InstantVoiceCache, playVoiceChime } from "./instant-cache.ts";
 import { classifyKidIntent, type InstantCategory } from "./instant-phrases.ts";
-import { Interruption } from "./interruption.ts";
+import { ENDED_TURN_TIMEOUT_MS, Interruption } from "./interruption.ts";
 import { SpeechPlayback } from "./playback.ts";
 import { bargeInPhase, echoCancellationFor } from "./policy.ts";
 import {
@@ -73,7 +73,8 @@ const STT_RATE_HZ = 16000;
 const MAX_MIC_CHUNK_SAMPLES = 8000;
 const MAX_WS_BUFFERED_BYTES = 64 * 1024;
 const MAX_INFLIGHT_SENTENCES = 8;
-const SPEAK_TIMEOUT_MS = 120_000;
+const MAX_QUEUED_SENTENCES = 32;
+const SPEAK_TIMEOUT_MS = 30_000;
 const RESUME_TIMEOUT_MS = 1500;
 const HEARD_DISPLAY_MS = 5000;
 const ERROR_DISPLAY_MS = 8000;
@@ -121,18 +122,27 @@ function watchConversation(
 	onFail: (reason: string) => void,
 ): () => void {
 	const abort = new AbortController();
+	let watcher: { stop?: () => unknown } | undefined;
 	void overlap((ctx) => watchable.watch(withAbortSignal(abort.signal, ctx))).then((res) => {
-		if (abort.signal.aborted) return;
 		if (res.kind === "failed") {
-			onFail(res.error);
+			if (!abort.signal.aborted) onFail(res.error);
+			return;
+		}
+		watcher = res.value as unknown as { stop?: () => unknown };
+		if (abort.signal.aborted) {
+			void watcher?.stop?.();
 			return;
 		}
 		onValue(res.value.value);
 		res.value.start(async (msg) => {
+			if (abort.signal.aborted) return;
 			if (msg.kind === "value") onValue(msg.value);
 		});
 	});
-	return () => abort.abort();
+	return () => {
+		abort.abort();
+		void watcher?.stop?.();
+	};
 }
 
 function captureBaseline(view: ConversationView): BaselineSnapshot {
@@ -170,9 +180,12 @@ export class VoiceEngine {
 	#autoMuteAfterUtterance = false;
 	#pauseSeconds: number | undefined;
 	#startingPromise: Promise<void> | undefined;
+	#lifecycleGen = 0;
 	#connectGeneration = 0;
+	#permanentlyClosed = false;
 	#reconnectDelayMs = 2000;
 	#reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+	#turnExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 
 	#socket: WebSocket | undefined;
 	#micStream: MediaStream | undefined;
@@ -193,6 +206,9 @@ export class VoiceEngine {
 	#meId: string | undefined;
 	#roomRole: "owner" | "guest" | undefined;
 	#sentVoiceConfigSig: string | undefined;
+	#hadEngineOverride = false;
+	#hadVoiceOverride = false;
+	#hadSttEngineOverride = false;
 	readonly #tabId =
 		typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
 			? crypto.randomUUID()
@@ -218,7 +234,7 @@ export class VoiceEngine {
 	readonly #displaySkipped = new Set<string>();
 	readonly #silencedAnswers = new Set<string>();
 	readonly #spokenTexts = new Map<string, number>();
-	readonly #chunkers = new Map<string, SpeechChunker>();
+	readonly #chunkers = new Map<string, { readonly chunker: SpeechChunker; lastText: string }>();
 	readonly #sentenceCounters = new Map<string, number>();
 	readonly #sentenceLabels = new Map<string, string>();
 	readonly #inflightTts = new Map<string, ReturnType<typeof setTimeout>>();
@@ -356,6 +372,9 @@ export class VoiceEngine {
 			this.#cancelAllSpeech("speech muted");
 			this.#inFollowUpWindow = false;
 			this.#lastSpokenEndedWithQuestion = false;
+			if (this.#muted && !this.#micStream) {
+				this.#closeSocketIdle();
+			}
 		}
 		this.#refreshPhase();
 	}
@@ -386,7 +405,7 @@ export class VoiceEngine {
 	}
 
 	unmuteWithChime(): void {
-		if (!this.#running || !this.#micStream) return;
+		if (!this.#running || !this.#micStream || this.#playing) return;
 		this.playListenChime();
 		this.#ignoreMicUntil = Date.now() + CHIME_MIC_GUARD_MS;
 		this.setMuted(false);
@@ -473,6 +492,11 @@ export class VoiceEngine {
 	/** Starts quiet observation mode (no WebSocket, no microphone) for zero-sidecar typing labs. */
 	startTextOnly(): void {
 		if (this.#running) return;
+		clearTimeout(this.#reconnectTimer);
+		this.#reconnectTimer = undefined;
+		this.#connectGeneration += 1;
+		this.#lifecycleGen += 1;
+		this.#permanentlyClosed = false;
 		this.#running = true;
 		this.#textOnly = true;
 		this.error = undefined;
@@ -489,14 +513,20 @@ export class VoiceEngine {
 	/** Opens the speech room for audio playback only, without requesting microphone permission. */
 	startSpeakerOnly(): void {
 		this.#textOnly = false;
+		this.#permanentlyClosed = false;
 		if (this.#running) {
 			if (!this.#socket) {
+				clearTimeout(this.#reconnectTimer);
+				this.#reconnectTimer = undefined;
 				this.rebind();
 				this.#connectRoom();
 			}
 			this.#refreshPhase();
 			return;
 		}
+		clearTimeout(this.#reconnectTimer);
+		this.#reconnectTimer = undefined;
+		this.#lifecycleGen += 1;
 		this.#running = true;
 		this.error = undefined;
 		this.audioBlocked = false;
@@ -511,17 +541,29 @@ export class VoiceEngine {
 	}
 
 	setMuted(muted: boolean): void {
+		if (this.#playing && !muted) return;
 		clearTimeout(this.#followUpOpenTimer);
 		clearTimeout(this.#followUpIdleTimer);
 		if (muted === this.#muted) return;
 		this.#muted = muted;
+		for (const track of this.#micStream?.getAudioTracks() ?? []) {
+			track.enabled = !muted;
+		}
+		if (this.#micCtx) {
+			if (muted) void this.#micCtx.suspend().catch(() => {});
+			else void this.#micCtx.resume().catch(() => {});
+		}
 		if (muted) {
 			this.#inFollowUpWindow = false;
+			clearTimeout(this.#turnExpiryTimer);
 			this.#sendCommand({ type: "reset" });
 			this.#bargeIn.resetStreaming();
 			const held = this.#interruption.reset();
 			this.#userSpeaking = false;
 			if (held.text) this.#deliverUtterance(held.text, held.stopped);
+			if (!this.#speechOutputEnabled && !this.#micStream) {
+				this.#closeSocketIdle();
+			}
 		}
 		this.#refreshPhase();
 	}
@@ -561,6 +603,11 @@ export class VoiceEngine {
 		this.#stopWatching = undefined;
 		this.#boundView = view;
 		this.#busy = false;
+		this.#working = false;
+		this.#baseline = undefined;
+		this.#chunkers.clear();
+		this.#sentenceCounters.clear();
+		this.#skipAnswers.clear();
 		if (chat && view) {
 			this.#stopWatching = watchConversation(
 				view,
@@ -591,9 +638,14 @@ export class VoiceEngine {
 	}
 
 	async #startMicrophone(): Promise<void> {
+		if (this.#playing) return;
 		if (this.#running && this.#micStream) return;
 		const upgrading = this.#running && !this.#micStream;
+		const gen = upgrading ? this.#lifecycleGen : ++this.#lifecycleGen;
+		this.#permanentlyClosed = false;
 		if (!upgrading) {
+			clearTimeout(this.#reconnectTimer);
+			this.#reconnectTimer = undefined;
 			this.#running = true;
 			this.error = undefined;
 			this.audioBlocked = false;
@@ -611,12 +663,13 @@ export class VoiceEngine {
 			void micCtx.resume().catch(() => {});
 			this.#echoCancellation = true;
 			const stream = await this.#openMicStream(true);
-			this.#micStream = stream;
-			if (!this.#running) {
+			if (!this.#running || this.#playing || gen !== this.#lifecycleGen) {
+				for (const track of stream.getTracks()) track.stop();
 				void micCtx.close().catch(() => {});
-				this.#cleanup();
 				return;
 			}
+			for (const track of stream.getAudioTracks()) track.enabled = !this.#muted;
+			this.#micStream = stream;
 			this.#micCtx = micCtx;
 			this.#micSource = micCtx.createMediaStreamSource(stream);
 			const proc = micCtx.createScriptProcessor(1024, 1, 1);
@@ -634,12 +687,16 @@ export class VoiceEngine {
 			this.#syncOutputEchoCancellation();
 			navigator.mediaDevices?.addEventListener("devicechange", this.#onDeviceChange);
 			const lock = await navigator.wakeLock?.request("screen").catch(() => undefined);
-			if (!this.#running) {
+			if (!this.#running || gen !== this.#lifecycleGen) {
 				void lock?.release().catch(() => {});
 				return;
 			}
 			this.#wakeLock = lock;
 		} catch (err) {
+			if (gen !== this.#lifecycleGen) {
+				void micCtx?.close().catch(() => {});
+				return;
+			}
 			if (upgrading) {
 				this.#teardownMicrophone(micCtx);
 				this.#muted = true;
@@ -653,7 +710,7 @@ export class VoiceEngine {
 			this.#setPhase("error");
 			return;
 		}
-		if (!this.#running) return;
+		if (!this.#running || gen !== this.#lifecycleGen) return;
 		this.#textOnly = false;
 		if (!upgrading || !this.#socket) {
 			this.rebind();
@@ -680,13 +737,18 @@ export class VoiceEngine {
 
 	#cleanup(): void {
 		clearTimeout(this.#reconnectTimer);
+		this.#reconnectTimer = undefined;
+		clearTimeout(this.#turnExpiryTimer);
+		this.#turnExpiryTimer = undefined;
 		clearTimeout(this.#heardTimer);
 		clearTimeout(this.#errorTimer);
 		clearTimeout(this.#fillerTimer);
 		clearTimeout(this.#followUpOpenTimer);
 		clearTimeout(this.#followUpIdleTimer);
 		this.#fillerSeq += 1;
+		this.#lifecycleGen += 1;
 		this.#connectGeneration += 1;
+		this.#permanentlyClosed = false;
 		this.#textOnly = false;
 		this.#lastSpokenEndedWithQuestion = false;
 		this.#inFollowUpWindow = false;
@@ -699,6 +761,9 @@ export class VoiceEngine {
 		this.#socket = undefined;
 		this.#roomRole = undefined;
 		this.#sentVoiceConfigSig = undefined;
+		this.#hadEngineOverride = false;
+		this.#hadVoiceOverride = false;
+		this.#hadSttEngineOverride = false;
 		this.#teardownLeaderChannel();
 		this.#cancelAllSpeech("voice stopped");
 		this.#playback.close();
@@ -724,35 +789,79 @@ export class VoiceEngine {
 		this.lastReplyText = undefined;
 	}
 
+	#closeSocketIdle(): void {
+		clearTimeout(this.#reconnectTimer);
+		this.#reconnectTimer = undefined;
+		this.#connectGeneration += 1;
+		const old = this.#socket;
+		this.#socket = undefined;
+		this.#roomRole = undefined;
+		this.#sentVoiceConfigSig = undefined;
+		this.#hadEngineOverride = false;
+		this.#hadVoiceOverride = false;
+		this.#hadSttEngineOverride = false;
+		this.#remoteTalkers.clear();
+		this.#teardownLeaderChannel();
+		try {
+			old?.close();
+		} catch {}
+	}
+
+	#scheduleReconnect(waitMs: number): void {
+		clearTimeout(this.#reconnectTimer);
+		const gen = this.#connectGeneration;
+		this.#reconnectTimer = setTimeout(() => {
+			this.#reconnectTimer = undefined;
+			if (
+				this.#running &&
+				!this.#textOnly &&
+				!this.#socket &&
+				!this.#permanentlyClosed &&
+				gen === this.#connectGeneration
+			) {
+				this.#connectRoom();
+			}
+		}, waitMs);
+	}
+
 	#connectRoom(): void {
+		clearTimeout(this.#reconnectTimer);
+		this.#reconnectTimer = undefined;
 		const gen = ++this.#connectGeneration;
 		void this.#room.address().then(
 			(urlPath) => {
-				if (this.#running && gen === this.#connectGeneration && !this.#socket) this.#openSocket(urlPath);
+				if (this.#running && !this.#textOnly && gen === this.#connectGeneration && !this.#socket) {
+					this.#openSocket(urlPath);
+				}
 			},
 			(err: unknown) => {
-				if (!this.#running || gen !== this.#connectGeneration) return;
+				if (!this.#running || this.#textOnly || gen !== this.#connectGeneration) return;
 				if (this.#speechOutputEnabled || !this.#muted) {
 					this.#showError(`Voice room unavailable: ${errorText(err)}; retrying`, true);
 				}
 				const wait = this.#reconnectDelayMs;
 				this.#reconnectDelayMs = Math.min(15_000, this.#reconnectDelayMs * 2);
-				this.#reconnectTimer = setTimeout(() => {
-					if (this.#running) this.#connectRoom();
-				}, wait);
+				this.#scheduleReconnect(wait);
 			},
 		);
 	}
 
 	#openSocket(urlPath: string): void {
+		clearTimeout(this.#reconnectTimer);
+		this.#reconnectTimer = undefined;
+		this.#permanentlyClosed = false;
 		this.#setupLeaderChannel(urlPath);
 		const ws = new WebSocket(`${location.origin.replace(/^http/, "ws")}${urlPath}`);
 		ws.binaryType = "arraybuffer";
 		this.#socket = ws;
 		this.#roomRole = undefined;
 		this.#sentVoiceConfigSig = undefined;
+		this.#hadEngineOverride = false;
+		this.#hadVoiceOverride = false;
+		this.#hadSttEngineOverride = false;
 
 		ws.onopen = () => {
+			if (this.#socket !== ws) return;
 			this.#reconnectDelayMs = 2000;
 			this.#refreshPhase();
 		};
@@ -776,14 +885,24 @@ export class VoiceEngine {
 			this.#socket = undefined;
 			this.#roomRole = undefined;
 			this.#sentVoiceConfigSig = undefined;
+			this.#hadEngineOverride = false;
+			this.#hadVoiceOverride = false;
+			this.#hadSttEngineOverride = false;
 			this.#userSpeaking = false;
-			this.#interruption.reset();
+			clearTimeout(this.#turnExpiryTimer);
+			const held = this.#interruption.reset();
 			this.#bargeIn.resetStreaming();
 			this.#remoteTalkers.clear();
 			this.#cancelAllSpeech("room closed", false, false);
-
 			const unset = ev.code === UNSET_TOKEN_CODE;
 			const permanent = PERMANENT_CLOSE_CODES.has(ev.code);
+			if (permanent) {
+				this.#permanentlyClosed = true;
+				this.#muted = true;
+				this.#teardownMicrophone();
+			}
+			if (held.text) this.#deliverUtterance(held.text, held.stopped, false);
+
 			const codeSuffix = ev.code && ev.code !== 1000 && ev.code !== 1005 ? ` (${ev.code})` : "";
 			const reasonSuffix = ev.reason ? `: ${ev.reason}` : "";
 			if (this.#speechOutputEnabled || !this.#muted) {
@@ -802,9 +921,7 @@ export class VoiceEngine {
 			}
 			const wait = unset ? UNSET_TOKEN_RETRY_MS : this.#reconnectDelayMs;
 			if (!unset) this.#reconnectDelayMs = Math.min(15_000, this.#reconnectDelayMs * 2);
-			this.#reconnectTimer = setTimeout(() => {
-				if (this.#running) this.#connectRoom();
-			}, wait);
+			this.#scheduleReconnect(wait);
 		};
 	}
 
@@ -823,7 +940,9 @@ export class VoiceEngine {
 		this.#isLeaderTab = true;
 		if (typeof BroadcastChannel === "undefined") return;
 		try {
-			const channel = new BroadcastChannel(`arcade-gamelab-voice:${urlPath}`);
+			// Strip signed query/hash tokens so all tabs for the same lab share leader election without leaking tokens.
+			const channelPath = urlPath.split(/[?#]/, 1)[0] ?? urlPath;
+			const channel = new BroadcastChannel(`arcade-gamelab-voice:${channelPath}`);
 			this.#leaderChannel = channel;
 			channel.onmessage = (ev: MessageEvent) => {
 				const msg = ev.data as { readonly type?: string; readonly tabId?: string } | null;
@@ -884,17 +1003,31 @@ export class VoiceEngine {
 	#ensureVoiceConfig(force = false): void {
 		if (!this.#canConfigureRoom() || this.#socket?.readyState !== WebSocket.OPEN) return;
 		const cfg = this.#getSettings();
+		const engineVal = cfg.engine || "";
+		const voiceVal = cfg.voice || "";
+		const sttVal = cfg.sttEngine && cfg.sttEngine !== "auto" ? cfg.sttEngine : "";
+		const ttsSteps = ttsStepsForQuality(cfg.ttsQuality);
+		const sig = JSON.stringify({
+			engine: engineVal,
+			voice: voiceVal,
+			speed: cfg.speed,
+			language: cfg.language ?? "",
+			sttEngine: sttVal || "auto",
+			ttsSteps,
+		});
+		if (!force && sig === this.#sentVoiceConfigSig) return;
 		const cmd: RoomCommand = {
 			type: "config",
-			...(cfg.engine ? { engine: cfg.engine } : {}),
-			...(cfg.voice ? { voice: cfg.voice } : {}),
+			...(engineVal ? { engine: engineVal } : this.#hadEngineOverride ? { engine: "" } : {}),
+			...(voiceVal ? { voice: voiceVal } : this.#hadVoiceOverride ? { voice: "" } : {}),
 			speed: cfg.speed,
 			...(cfg.language ? { language: cfg.language } : {}),
-			...(cfg.sttEngine && cfg.sttEngine !== "auto" ? { sttEngine: cfg.sttEngine } : {}),
-			ttsSteps: ttsStepsForQuality(cfg.ttsQuality),
+			...(sttVal ? { sttEngine: sttVal } : this.#hadSttEngineOverride ? { sttEngine: "auto" } : {}),
+			ttsSteps,
 		};
-		const sig = JSON.stringify(cmd);
-		if (!force && sig === this.#sentVoiceConfigSig) return;
+		this.#hadEngineOverride = engineVal !== "";
+		this.#hadVoiceOverride = voiceVal !== "";
+		this.#hadSttEngineOverride = sttVal !== "";
 		this.#sentVoiceConfigSig = sig;
 		this.#sendCommand(cmd);
 	}
@@ -924,6 +1057,7 @@ export class VoiceEngine {
 				this.#sendPauseConfig();
 				this.#ensureVoiceConfig(true);
 				if (ev.current) this.#onTtsStart(ev.current.id, ev.current.sampleRate);
+				this.#dispatchQueuedSentences();
 				break;
 			case "member_joined":
 			case "member_updated":
@@ -932,6 +1066,7 @@ export class VoiceEngine {
 			case "member_left":
 				this.#members.delete(ev.member.id);
 				this.#remoteTalkers.delete(ev.member.id);
+				this.#playback.removeHuman(ev.member.id);
 				break;
 			case "speak_ack":
 				if (ev.duplicate) this.#onTtsEnd(ev.id, "done");
@@ -959,17 +1094,29 @@ export class VoiceEngine {
 				break;
 			case "speech_end":
 				this.#userSpeaking = false;
+				this.#interruption.speechEnd();
+				this.#armTurnExpiryTimer();
 				if (this.#inFollowUpWindow && !this.#muted) this.#armFollowUpIdleTimer();
 				break;
 			case "interim":
 				this.#interruption.interim(ev.text);
 				break;
 			case "error":
-				if (ev.id !== undefined) this.#onTtsEnd(ev.id, "failed");
+				if (ev.id !== undefined) {
+					this.#onTtsEnd(ev.id, "failed");
+				} else if (ev.code !== "mic_rate") {
+					const flushed = this.#interruption.error();
+					if (!this.#interruption.hasOpenTurns) clearTimeout(this.#turnExpiryTimer);
+					if (flushed.text) {
+						this.#inFollowUpWindow = false;
+						this.#deliverUtterance(flushed.text, flushed.stopped);
+					}
+				}
 				if (ev.code !== "mic_rate") this.#showError(ev.message);
 				break;
 			case "final": {
 				const finalized = this.#interruption.final(ev.text.trim());
+				if (!this.#interruption.hasOpenTurns) clearTimeout(this.#turnExpiryTimer);
 				if (finalized.text) {
 					this.#inFollowUpWindow = false;
 					this.#deliverUtterance(finalized.text, finalized.stopped);
@@ -984,22 +1131,45 @@ export class VoiceEngine {
 		this.#refreshPhase();
 	}
 
-	#deliverUtterance(text: string, alreadyStopped: boolean): void {
+	#armTurnExpiryTimer(): void {
+		clearTimeout(this.#turnExpiryTimer);
+		if (!this.#interruption.hasOpenTurns) return;
+		this.#turnExpiryTimer = setTimeout(() => {
+			if (!this.#running) return;
+			const flushed = this.#interruption.tick();
+			if (flushed.text) {
+				this.#inFollowUpWindow = false;
+				this.#deliverUtterance(flushed.text, flushed.stopped);
+			}
+			if (this.#interruption.hasOpenTurns) this.#armTurnExpiryTimer();
+			this.#refreshPhase();
+		}, ENDED_TURN_TIMEOUT_MS + 50);
+	}
+
+	#deliverUtterance(text: string, alreadyStopped: boolean, allowReaction = true): void {
 		this.#showHeard(text);
 		if (isStopCommand(text) && (alreadyStopped || this.#busy || this.#isSpeaking())) {
 			this.#silenceCurrentAnswers("stop command");
 			if (this.#autoMuteAfterUtterance) this.setMuted(true);
-			void this.#getChat()
-				?.stop()
-				.catch((err: unknown) => this.#showError(`Stop failed: ${errorText(err)}`));
+			if (!alreadyStopped && this.#busy) {
+				const chat = this.#getChat();
+				if (chat) {
+					this.#transcripts.stopping(
+						chat.stop().catch((err: unknown) => {
+							this.#showError(`Stop failed: ${errorText(err)}`);
+							return { restored: [] };
+						}),
+					);
+				}
+			}
 			return;
 		}
 		const chat = this.#getChat();
 		const msg = voiceMessage(text, chat?.chatMode ?? false, chat?.agentName);
-		if (msg.interrupts) this.#silenceCurrentAnswers("new utterance");
+		if (this.#isSpeaking()) this.#silenceCurrentAnswers("new utterance");
 		this.#transcripts.push(msg.text, msg.interrupts && !alreadyStopped);
 		if (this.#autoMuteAfterUtterance) this.setMuted(true);
-		if (msg.interrupts && this.#isProducer() && this.#speechOutputEnabled) {
+		if (allowReaction && this.#isProducer() && this.#speechOutputEnabled && typeof AudioContext !== "undefined") {
 			if (this.#getSettings().instantReactions === true) {
 				void this.#playInstantClip(classifyKidIntent(text));
 			} else {
@@ -1021,7 +1191,11 @@ export class VoiceEngine {
 		if (!this.#sentVoiceConfigSig) this.#ensureVoiceConfig();
 
 		const pcm16 = this.#resampler.push(samples, sampleRate);
-		this.#interruption.tick();
+		const expired = this.#interruption.tick();
+		if (expired.text) {
+			this.#inFollowUpWindow = false;
+			this.#deliverUtterance(expired.text, expired.stopped);
+		}
 		const detPhase: BargeInPhase = bargeInPhase({
 			hearing: this.#userSpeaking || this.#bargeIn.isStreaming(),
 			playing: this.#playback.speaking,
@@ -1049,7 +1223,7 @@ export class VoiceEngine {
 	}
 
 	#onConversationUpdate(view: ConversationView | null): void {
-		if (!view) return;
+		if (!this.#running || !view) return;
 		const live = view.docs["pi.live"] as
 			| { readonly run?: unknown; readonly tools?: readonly { readonly result?: unknown }[] }
 			| undefined;
@@ -1064,10 +1238,23 @@ export class VoiceEngine {
 
 		const current = responses(view);
 		const presentKeys = new Set(current.map((a) => a.key));
-		for (const staleKey of this.#chunkers.keys()) {
-			if (!presentKeys.has(staleKey)) {
-				this.#chunkers.delete(staleKey);
-				this.#sentenceCounters.delete(staleKey);
+		for (const [staleKey, staleEntry] of [...this.#chunkers]) {
+			if (presentKeys.has(staleKey)) continue;
+			const staleNorm = normalizeDedupText(staleEntry.lastText);
+			// If a streaming reply committed under a drifted timestamp, migrate its chunker instead of dropping tail or repeating.
+			const migrated = current.find(
+				(a) =>
+					!this.#chunkers.has(a.key) &&
+					!this.#skipAnswers.has(a.key) &&
+					staleNorm.length > 0 &&
+					normalizeDedupText(a.text).startsWith(staleNorm),
+			);
+			this.#chunkers.delete(staleKey);
+			const prevCounter = this.#sentenceCounters.get(staleKey);
+			this.#sentenceCounters.delete(staleKey);
+			if (migrated) {
+				this.#chunkers.set(migrated.key, staleEntry);
+				if (prevCounter !== undefined) this.#sentenceCounters.set(migrated.key, prevCounter);
 			}
 		}
 
@@ -1084,25 +1271,24 @@ export class VoiceEngine {
 			}
 			if (this.#skipAnswers.has(ans.key)) continue;
 			const dedupKey = normalizeDedupText(ans.text);
-			if (ans.done && !this.#chunkers.has(ans.key) && this.#wasRecentlySpoken(dedupKey)) {
+			if ((ans.done || ans.closed) && !this.#chunkers.has(ans.key) && this.#wasRecentlySpoken(dedupKey)) {
 				addBounded(this.#skipAnswers, ans.key);
 				continue;
 			}
 
-			let chunker = this.#chunkers.get(ans.key);
-			if (!chunker) {
+			let entry = this.#chunkers.get(ans.key);
+			if (!entry) {
 				const cfg = this.#getSettings();
-				chunker = new SpeechChunker(cfg.language, cfg.responseSpeed ?? "sentence");
-				this.#chunkers.set(ans.key, chunker);
+				entry = { chunker: new SpeechChunker(cfg.language, cfg.responseSpeed ?? "sentence"), lastText: "" };
+				this.#chunkers.set(ans.key, entry);
 			}
-			const emitted = chunker.push(ans.text, ans.done || ans.closed);
+			const emitted = entry.chunker.push(ans.text, ans.done || ans.closed);
+			entry.lastText = ans.text;
 			for (const sentence of emitted) {
 				this.#queueSentence(ans.key, sentence);
 			}
-			if (dedupKey && (emitted.length > 0 || ans.done || ans.closed)) {
-				this.#rememberSpokenText(dedupKey);
-			}
-			if (ans.done) {
+			if (ans.done || ans.closed) {
+				if (dedupKey) this.#rememberSpokenText(dedupKey);
 				this.#chunkers.delete(ans.key);
 				this.#sentenceCounters.delete(ans.key);
 				addBounded(this.#skipAnswers, ans.key);
@@ -1110,10 +1296,13 @@ export class VoiceEngine {
 		}
 
 		if (!this.#busy && this.#chunkers.size > 0) {
-			for (const [key, chunker] of this.#chunkers) {
+			for (const [key, entry] of this.#chunkers) {
 				const matched = current.find((a) => a.key === key);
-				if (matched) {
-					for (const tail of chunker.flush(matched.text)) this.#queueSentence(key, tail);
+				const text = matched?.text ?? entry.lastText;
+				if (text) {
+					for (const tail of entry.chunker.flush(text)) this.#queueSentence(key, tail);
+					const dedupKey = normalizeDedupText(text);
+					if (dedupKey) this.#rememberSpokenText(dedupKey);
 				}
 				this.#chunkers.delete(key);
 				this.#sentenceCounters.delete(key);
@@ -1125,20 +1314,29 @@ export class VoiceEngine {
 	}
 
 	#queueSentence(answerKey: string, text: string): void {
-		if (!this.#speechOutputEnabled || !this.#isLeaderTab) return;
+		if (!this.#running || !this.#speechOutputEnabled || !this.#isLeaderTab) return;
+		if (this.#textOnly || this.#permanentlyClosed) return;
 		const idx = this.#sentenceCounters.get(answerKey) ?? 0;
 		this.#sentenceCounters.set(answerKey, idx + 1);
 		const id = `${answerKey}-${idx}`;
-		if (this.#socket?.readyState !== WebSocket.OPEN) return;
+		const state = this.#socket?.readyState;
+		if (state !== undefined && state !== WebSocket.OPEN && state !== WebSocket.CONNECTING) return;
 
+		while (this.#queuedSentences.length >= MAX_QUEUED_SENTENCES) {
+			const dropped = this.#queuedSentences.shift();
+			if (dropped) this.#sentenceLabels.delete(dropped.id);
+		}
 		this.#queuedSentences.push({ id, text });
 		this.#sentenceLabels.set(id, text);
 		this.#lastSpokenEndedWithQuestion = /[?？]\s*["'»”)」』）]*$/.test(text.trim());
-		this.#dispatchQueuedSentences();
+		if (state === WebSocket.OPEN) {
+			this.#dispatchQueuedSentences();
+		}
 		this.#refreshPhase();
 	}
 
 	#dispatchQueuedSentences(): void {
+		if (this.#socket?.readyState !== WebSocket.OPEN) return;
 		const cfg = this.#getSettings();
 		const robotName = this.#getChat()?.agentName;
 		while (this.#inflightTts.size < MAX_INFLIGHT_SENTENCES) {
@@ -1167,7 +1365,7 @@ export class VoiceEngine {
 	}
 
 	#onTtsStart(id: string, sampleRate: number): void {
-		if (!this.#speechOutputEnabled || this.#isUtteranceSilenced(id)) return;
+		if (!this.#speechOutputEnabled || !this.#isLeaderTab || this.#isUtteranceSilenced(id)) return;
 		clearTimeout(this.#fillerTimer);
 		this.#trackInflight(id);
 		this.#utteranceRates.set(id, sampleRate);
@@ -1204,6 +1402,7 @@ export class VoiceEngine {
 			addBounded(this.#silencedAnswers, key);
 		}
 		this.#chunkers.clear();
+		this.#sentenceCounters.clear();
 		const view = this.#readView();
 		for (const ans of view ? responses(view) : []) {
 			addBounded(this.#skipAnswers, ans.key);
@@ -1324,8 +1523,15 @@ export class VoiceEngine {
 					for (const t of nextStream.getTracks()) t.stop();
 					return;
 				}
-				const src = ctx.createMediaStreamSource(nextStream);
-				src.connect(proc);
+				let src: MediaStreamAudioSourceNode;
+				try {
+					src = ctx.createMediaStreamSource(nextStream);
+					src.connect(proc);
+				} catch {
+					for (const t of nextStream.getTracks()) t.stop();
+					return;
+				}
+				for (const t of nextStream.getAudioTracks()) t.enabled = !this.#muted;
 				this.#micSource?.disconnect();
 				for (const t of this.#micStream?.getTracks() ?? []) t.stop();
 				this.#micSource = src;
@@ -1451,8 +1657,9 @@ export class VoiceEngine {
 	#refreshPhase(): void {
 		if (!this.#running) return;
 		const typingOnly = this.#textOnly || (!this.#speechOutputEnabled && this.#muted && !this.#socket);
-		const next: VoicePhase =
-			!typingOnly && this.#socket?.readyState !== WebSocket.OPEN
+		const next: VoicePhase = this.#permanentlyClosed
+			? "error"
+			: !typingOnly && this.#socket?.readyState !== WebSocket.OPEN
 				? "connecting"
 				: this.#playback.speaking
 					? "speaking"
@@ -1468,7 +1675,12 @@ export class VoiceEngine {
 										: "thinking"
 									: "listening";
 
-		if (next !== "hearing" && !this.#userSpeaking && !this.#interruption.pending) {
+		if (
+			next !== "hearing" &&
+			!this.#userSpeaking &&
+			!this.#interruption.pending &&
+			!this.#interruption.hasOpenTurns
+		) {
 			this.#bargeIn.resetStreaming();
 		}
 		this.#setPhase(next);

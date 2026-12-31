@@ -4,7 +4,7 @@
 // theme preset, daily new-game limit override, optional voice + speed + listen pause, and allowed CDN sources.
 
 import { Button } from "@earendil-works/elanor-react";
-import { checkValue } from "@earendil-works/pi-roam/v1";
+import { checkValue, idOf } from "@earendil-works/pi-roam/v1";
 import {
 	ErrorLine,
 	PickRow,
@@ -13,14 +13,17 @@ import {
 	type ThingSettingsProps,
 	useAction,
 	useSheet,
+	useThing,
+	useThings,
 	ValueRow,
 } from "@earendil-works/pi-roam/v1/web";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AutosaveRow } from "./autosave-row.tsx";
 import { isValidChildAge, LANGUAGES, themeOptions, useVoiceCatalog } from "./client-utils.ts";
 import {
 	type RobotKind,
 	SourceHost,
+	SpeechKind,
 	type SttEngineChoice,
 	type ThemePreset,
 	type TtsQualityPreset,
@@ -28,6 +31,7 @@ import {
 	type VoiceResponseSpeed,
 } from "./contract.ts";
 import styles from "./parent-lab.module.css";
+import { SETTINGS_READ as SPEECH_SETTINGS_READ, SPEECH_UPDATED_EVENT } from "./speech-parts.tsx";
 import { useLabMessages } from "./use-lab-messages.ts";
 import { stopSample, VoiceList } from "./voice-list.tsx";
 
@@ -63,7 +67,31 @@ export function RobotSettings({
 	const action = useAction(configure);
 	const { settings, voiceProfile, speechReady } = held.data;
 	const { t } = useLabMessages(settings.language);
-	const voices = useVoiceCatalog(configure, speechReady, (c, ctx) => c.voices({}, ctx));
+	const [voiceRefreshSeq, setVoiceRefreshSeq] = useState(0);
+	const speeches = useThings(workspace, { kind: SpeechKind });
+	const speechId =
+		speeches.kind === "ready"
+			? speeches.rows.map((row) => idOf(SpeechKind, row)).find((id) => id !== undefined)
+			: undefined;
+	const speechHold = useThing(SpeechKind, workspace, speechId, SPEECH_SETTINGS_READ);
+	useEffect(() => {
+		const onUpdated = (event: Event) => {
+			const detail = (event as CustomEvent<string>).detail;
+			if (detail === workspace) setVoiceRefreshSeq((n) => n + 1);
+		};
+		window.addEventListener(SPEECH_UPDATED_EVENT, onUpdated);
+		return () => window.removeEventListener(SPEECH_UPDATED_EVENT, onUpdated);
+	}, [workspace]);
+	const speechKey =
+		speechHold.kind === "ready"
+			? `${speechHold.held.data.url}:${String(speechHold.held.data.tokenSet)}`
+			: String(speechReady);
+	const voices = useVoiceCatalog(
+		configure,
+		speechReady,
+		(c, ctx) => c.voices({}, ctx),
+		`${speechKey}:${voiceRefreshSeq}`,
+	);
 	const [sourcesDraft, setSourcesDraft] = useState(settings.sources.join("\n"));
 	const [sourcesError, setSourcesError] = useState<string | undefined>();
 
@@ -182,8 +210,16 @@ export function RobotSettings({
 						<ValueRow
 							data={{ "data-robot-voice": "" }}
 							label={t("voice")}
-							onChoose={configure && voices ? () => sheet.open("voice") : undefined}
-							value={voiceLabel}
+							onChoose={
+								configure
+									? voices
+										? () => sheet.open("voice")
+										: voices === null
+											? () => setVoiceRefreshSeq((n) => n + 1)
+											: undefined
+									: undefined
+							}
+							value={voices === undefined ? "…" : voices === null ? t("voicesNone") : voiceLabel}
 						/>
 						{settings.voice !== null ? (
 							<PickRow

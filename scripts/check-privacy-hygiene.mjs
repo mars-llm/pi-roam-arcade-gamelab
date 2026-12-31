@@ -47,7 +47,8 @@ const SAFE_GENERIC_TERMS = new Set([
 ]);
 
 const FORBIDDEN = [
-	{ name: "tailscale-fqdn", re: /\b[a-z0-9-]+\.tail[a-z0-9-]*\.ts\.net\b/i },
+	{ name: "tailscale-fqdn", re: /[a-z0-9-]\.ts\.net\b/i },
+	{ name: "tailscale-ipv6", re: /\bfd7a:115c:a1e0:/i },
 	{ name: "tailscale-cgnat-ip", re: /\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b/ },
 	{ name: "rfc1918-lan-ip", re: /\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b/ },
 	{ name: "local-macos-home", re: /\/Users\/[A-Za-z0-9._-]+(?=\/|\b)/ },
@@ -56,7 +57,8 @@ const FORBIDDEN = [
 	{ name: "private-key-block", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
 	{ name: "google-api-key", re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
 	{ name: "github-token", re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b/ },
-	{ name: "openai-key", re: /\bsk-(?:proj-)?[A-Za-z0-9]{20,}\b/ },
+	{ name: "anthropic-key", re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
+	{ name: "openai-key", re: /\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/ },
 	{ name: "aws-access-key", re: /\bAKIA[0-9A-Z]{16}\b/ },
 ];
 
@@ -92,11 +94,20 @@ function loadTermsFromFile(filePath) {
 
 function discoverPiRoamStoreDbs() {
 	const out = [];
-	if (process.env.ARCADE_PRIVACY_STORE_DB) {
-		for (const p of process.env.ARCADE_PRIVACY_STORE_DB.split(path.delimiter)) {
-			if (p.trim() && fs.existsSync(p.trim())) out.push(p.trim());
+	const explicitRaw = process.env.ARCADE_PRIVACY_STORE_DB?.trim() ?? "";
+	if (explicitRaw) {
+		const configured = explicitRaw
+			.split(path.delimiter)
+			.map((p) => p.trim())
+			.filter(Boolean);
+		for (const p of configured) {
+			if (!fs.existsSync(p)) {
+				console.error("PRIVACY HYGIENE CHECK FAILED: Configured ARCADE_PRIVACY_STORE_DB does not exist.");
+				process.exit(1);
+			}
+			out.push(p);
 		}
-		return out;
+		return { dbs: out, explicit: true };
 	}
 	const candidateRoots = [
 		path.join(os.homedir(), ".local", "share", "pi", "pis"),
@@ -114,52 +125,64 @@ function discoverPiRoamStoreDbs() {
 			}
 		} catch {}
 	}
-	return out;
+	return { dbs: out, explicit: false };
 }
 
 function loadTermsFromPiRoamStores() {
-	const dbs = discoverPiRoamStoreDbs();
+	const { dbs, explicit } = discoverPiRoamStoreDbs();
 	if (dbs.length === 0) return;
 	let DatabaseSync;
 	try {
 		({ DatabaseSync } = require("node:sqlite"));
 	} catch {
+		if (explicit) {
+			console.error("PRIVACY HYGIENE CHECK FAILED: node:sqlite is unavailable to read ARCADE_PRIVACY_STORE_DB.");
+			process.exit(1);
+		}
 		return;
 	}
+	const SAFE_SQL_IDENT_RE = /^[A-Za-z0-9._:-]+$/;
 	for (const dbPath of dbs) {
 		let db;
 		try {
 			db = new DatabaseSync(dbPath, { readOnly: true });
-			const tables = new Set(
-				db
-					.prepare("SELECT name FROM sqlite_master WHERE type='table'")
-					.all()
-					.map((r) => String(r.name)),
-			);
-			const robotTable = "arcade.gamelab.store:arcade.gamelab.robots";
-			if (tables.has(robotTable)) {
-				for (const row of db.prepare(`SELECT settings FROM "${robotTable}"`).all()) {
+			const tables = db
+				.prepare("SELECT name FROM sqlite_master WHERE type='table'")
+				.all()
+				.map((r) => String(r.name));
+			// Inspect current (`arcade.gamelab`) AND any legacy (`demo.gamelab` / prior lab plugin) robots & studios tables.
+			for (const tableName of tables) {
+				if (!SAFE_SQL_IDENT_RE.test(tableName)) continue;
+				if (/:[A-Za-z0-9._-]+\.robots$/.test(tableName)) {
 					try {
-						const s = JSON.parse(String(row.settings));
-						addDynamicTerm(s?.child);
-						addDynamicTerm(s?.robot);
-						addDynamicTerm(s?.spokenRobotName);
+						for (const row of db.prepare(`SELECT settings FROM "${tableName}"`).all()) {
+							try {
+								const s = JSON.parse(String(row.settings));
+								addDynamicTerm(s?.child);
+								addDynamicTerm(s?.robot);
+								addDynamicTerm(s?.spokenRobotName);
+							} catch {}
+						}
 					} catch {}
-				}
-			}
-			const studioTable = "arcade.gamelab.store:arcade.gamelab.studios";
-			if (tables.has(studioTable)) {
-				for (const row of db.prepare(`SELECT settings FROM "${studioTable}"`).all()) {
+				} else if (/:[A-Za-z0-9._-]+\.studios$/.test(tableName)) {
 					try {
-						const s = JSON.parse(String(row.settings));
-						if (Array.isArray(s?.privacyBlocklist)) {
-							for (const term of s.privacyBlocklist) addDynamicTerm(term);
+						for (const row of db.prepare(`SELECT settings FROM "${tableName}"`).all()) {
+							try {
+								const s = JSON.parse(String(row.settings));
+								if (Array.isArray(s?.privacyBlocklist)) {
+									for (const term of s.privacyBlocklist) addDynamicTerm(term);
+								}
+							} catch {}
 						}
 					} catch {}
 				}
 			}
 		} catch {
-			// Ignore unreadable or non-Pi-Roam SQLite files cleanly.
+			if (explicit) {
+				console.error("PRIVACY HYGIENE CHECK FAILED: Configured ARCADE_PRIVACY_STORE_DB could not be opened.");
+				process.exit(1);
+			}
+			// Ignore unreadable or non-Pi-Roam auto-discovered SQLite files cleanly.
 		} finally {
 			try {
 				db?.close();
@@ -185,10 +208,30 @@ let dynIdx = 0;
 for (const term of dynamicTerms) {
 	dynIdx++;
 	const esc = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	FORBIDDEN.push({
-		name: `learned-privacy-term-#${dynIdx}`,
-		re: new RegExp(`(?<![\\p{L}\\p{N}])${esc}(?:['’]?s)?(?![\\p{L}\\p{N}])`, "iu"),
-	});
+	if (term.length >= 6) {
+		// Longer distinctive terms (>= 6 chars) match even inside all-lowercase compounds (`secrettownworld`).
+		FORBIDDEN.push({
+			name: `learned-privacy-term-#${dynIdx}`,
+			re: new RegExp(esc, "iu"),
+		});
+	} else {
+		// Word/possessive/digit boundaries + CamelCase boundaries (`NameGame`, `SuperName`, `Name2026`) without
+		// false-positiving on short English/HTML substrings like `<strong>` or `CHANGELOG`.
+		FORBIDDEN.push({
+			name: `learned-privacy-term-#${dynIdx}`,
+			re: new RegExp(`(?<![\\p{L}\\p{N}])${esc}(?:['’]?s|\\d+)?(?![\\p{L}\\p{N}])`, "iu"),
+		});
+		if (term[0].toUpperCase() !== term[0].toLowerCase()) {
+			const capEsc = `${term[0].toUpperCase()}${term.slice(1).toLowerCase()}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			FORBIDDEN.push({
+				name: `learned-privacy-term-#${dynIdx}`,
+				re: new RegExp(
+					`(?:(?<![\\p{L}])|(?<=[\\p{Ll}]))${capEsc}(?:['’]?s|\\d+)?(?:(?![\\p{L}])|(?=[\\p{Lu}]))`,
+					"u",
+				),
+			});
+		}
+	}
 }
 
 const findings = [];

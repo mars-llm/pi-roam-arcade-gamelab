@@ -9,12 +9,14 @@ import {
 	epochNow,
 	eq,
 	invalid,
+	lt,
 	query,
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import type { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
 import { studioClock } from "../audit.ts";
 import {
+	DEFAULT_VOICE_PROFILE,
 	defaultStudioSettings,
 	ERRORS_MAX,
 	GAME_MAX,
@@ -33,7 +35,14 @@ import {
 	type StoreTables,
 	stringList,
 } from "./mappers.ts";
-import { Games } from "./schema.ts";
+import { DailyQuotas, Games, Surprises } from "./schema.ts";
+
+const ACTIVE_SURPRISE_WINDOW_MS = 4 * 60_000;
+const MAX_DAILY_QUOTAS_PER_STUDIO = 365;
+
+function definedPatch<T extends object>(changes: T): Partial<T> {
+	return Object.fromEntries(Object.entries(changes).filter(([, v]) => v !== undefined)) as Partial<T>;
+}
 
 export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, helpers: StoreHelpers) {
 	const {
@@ -93,11 +102,28 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 				return null;
 			}, ctx),
 
+		patchRobotSettings: ({ robot, patch }: { robot: RobotId; patch: Partial<LabSettings> }, ctx: Ctx) =>
+			self.tx(async (tx) => {
+				const row = await mustRobot(tx, robot);
+				const settings: LabSettings = { ...row.settings, ...definedPatch(patch) };
+				tx.update(robots, { robot }, { settings });
+				return settings;
+			}, ctx),
+
 		setVoiceProfile: ({ robot, profile }: { robot: RobotId; profile: VoiceProfile }, ctx: Ctx) =>
 			self.tx(async (tx) => {
 				await mustRobot(tx, robot);
 				tx.put(voiceProfiles, { robot, profile, updatedAt: epochNow() });
 				return null;
+			}, ctx),
+
+		patchVoiceProfile: ({ robot, patch }: { robot: RobotId; patch: Partial<VoiceProfile> }, ctx: Ctx) =>
+			self.tx(async (tx) => {
+				await mustRobot(tx, robot);
+				const cur = (await tx.get(voiceProfiles, { robot }))?.profile ?? DEFAULT_VOICE_PROFILE;
+				const profile: VoiceProfile = { ...cur, ...definedPatch(patch) };
+				tx.put(voiceProfiles, { robot, profile, updatedAt: epochNow() });
+				return profile;
 			}, ctx),
 
 		clearRobot: ({ robot }: { robot: RobotId }, ctx: Ctx) =>
@@ -144,10 +170,10 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 			ctx: Ctx,
 		) =>
 			self.tx(async (tx) => {
-				await mustRobot(tx, robot);
+				const rRow = await mustRobot(tx, robot);
 				const updatedAt = await nextAt(tx, robot);
+				const byteSize = Buffer.byteLength(html, "utf8");
 				if (game === null) {
-					const rRow = await mustRobot(tx, robot);
 					const studioRow = await firstStudio(tx);
 					const quotaNow = studioRow !== undefined ? await computeQuota(tx, studioRow.studio, robot) : undefined;
 					if (enforceQuota && quotaNow !== undefined && !quotaNow.allowed) {
@@ -211,7 +237,10 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 							}
 						}
 					}
-					const made = crypto.randomUUID().slice(0, 8) as GameId;
+					let made = crypto.randomUUID().replace(/-/g, "").slice(0, 12) as GameId;
+					while ((await tx.get(games, { robot, game: made })) !== undefined) {
+						made = crypto.randomUUID().replace(/-/g, "").slice(0, 12) as GameId;
+					}
 					tx.put(games, {
 						robot,
 						game: made,
@@ -220,7 +249,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 						html,
 						previous: "",
 						hidden: false,
-						size: html.length,
+						size: byteSize,
 						undo: false,
 						updatedAt,
 						errors: { lines: [] },
@@ -232,6 +261,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 						lastRunNote: "",
 					});
 					if (studioRow !== undefined && quotaNow !== undefined) {
+						const nowMs = epochNow();
 						const prev = await tx.get(dailyQuotas, {
 							studio: studioRow.studio,
 							robot,
@@ -246,8 +276,62 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 							used: keys.length,
 							bonus: prev?.bonus ?? 0,
 							gameKeys: { items: keys },
-							updatedAt: epochNow(),
+							updatedAt: nowMs,
 						});
+						// Close the newest active surprise for this robot and expire any older stale ones.
+						const recentSurprises = (
+							await tx.page(
+								surprises,
+								query(Surprises)
+									.where((r) => and(eq(r.studio, studioRow.studio), eq(r.robot, robot)))
+									.orderBy((r) => r.createdAt, "desc"),
+								15,
+							)
+						).items;
+						const activeCutoff = Date.now() - ACTIVE_SURPRISE_WINDOW_MS;
+						let closedNewest = false;
+						for (const s of recentSurprises) {
+							if (s.status !== "pending" && s.status !== "building") continue;
+							if (!closedNewest && s.createdAt >= activeCutoff) {
+								tx.update(
+									surprises,
+									{ studio: studioRow.studio, robot, surprise: s.surprise },
+									{ status: "done" },
+								);
+								closedNewest = true;
+							} else if (s.createdAt < activeCutoff) {
+								tx.update(
+									surprises,
+									{ studio: studioRow.studio, robot, surprise: s.surprise },
+									{ status: "dismissed" },
+								);
+							}
+						}
+						// Bounded retention on DailyQuotas
+						const quotaPage = (
+							await tx.page(
+								dailyQuotas,
+								query(DailyQuotas)
+									.where((r) => eq(r.studio, studioRow.studio))
+									.orderBy((r) => r.updatedAt, "desc"),
+								MAX_DAILY_QUOTAS_PER_STUDIO + 1,
+							)
+						).items;
+						if (quotaPage.length > MAX_DAILY_QUOTAS_PER_STUDIO) {
+							const cutoff = quotaPage[MAX_DAILY_QUOTAS_PER_STUDIO - 1]!.updatedAt;
+							const stale = (
+								await tx.page(
+									dailyQuotas,
+									query(DailyQuotas)
+										.where((r) => and(eq(r.studio, studioRow.studio), lt(r.updatedAt, cutoff)))
+										.orderBy((r) => r.updatedAt, "desc"),
+									100,
+								)
+							).items;
+							for (const old of stale) {
+								tx.delete(dailyQuotas, { studio: studioRow.studio, robot: old.robot, dateKey: old.dateKey });
+							}
+						}
 						// Auto-clear stale provider alert only if it belongs to this robot or is studio-wide
 						const hRow = await tx.get(health, { studio: studioRow.studio });
 						if (hRow === undefined || hRow.health.robot === null || hRow.health.robot === robot) {
@@ -265,7 +349,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 						emoji,
 						html,
 						previous: row.html,
-						size: html.length,
+						size: byteSize,
 						undo: true,
 						updatedAt,
 						errors: { lines: [] },
@@ -282,12 +366,16 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 			self.tx(async (tx) => {
 				const row = await mustGame(tx, robot, game);
 				const html = applyUniqueEdit(row.html, oldText, newText, game);
-				if (html.length > GAME_MAX) {
+				const byteSize = Buffer.byteLength(html, "utf8");
+				if (byteSize > GAME_MAX) {
 					throw invalid("args", `Edited game exceeds maximum size (${Math.round(GAME_MAX / 1024)} KB).`);
 				}
 				const studioRow = await firstStudio(tx);
-				const maxKb = studioRow?.settings.maxHtmlKb ?? 220;
-				const rejected = validateGameHtmlOnServer(html, maxKb);
+				const settings = studioRow?.settings ?? defaultStudioSettings();
+				const rejected = validateGameHtmlOnServer(html, settings.maxHtmlKb, {
+					strictSandboxGuard: settings.strictSandboxGuard,
+					enforcePerformanceBudget: settings.enforcePerformanceBudget,
+				});
 				if (rejected !== null) throw invalid("args", rejected);
 				tx.update(
 					games,
@@ -295,13 +383,13 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 					{
 						html,
 						previous: row.html,
-						size: html.length,
+						size: byteSize,
 						undo: true,
 						updatedAt: await nextAt(tx, robot),
 						errors: { lines: [] },
 					},
 				);
-				return html.length;
+				return byteSize;
 			}, ctx),
 
 		undoGame: ({ robot, game }: { robot: RobotId; game: GameId }, ctx: Ctx) =>
@@ -314,7 +402,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 					{
 						html: row.previous,
 						previous: "",
-						size: row.previous.length,
+						size: Buffer.byteLength(row.previous, "utf8"),
 						undo: false,
 						updatedAt: await nextAt(tx, robot),
 						errors: { lines: [] },
@@ -345,6 +433,10 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 			self.tx(async (tx) => {
 				await mustGame(tx, robot, game);
 				tx.update(games, { robot, game }, { hidden });
+				if (hidden) {
+					const owner = await tx.get(robots, { robot });
+					if (owner?.showing === game) tx.update(robots, { robot }, { showing: "" });
+				}
 				return null;
 			}, ctx),
 

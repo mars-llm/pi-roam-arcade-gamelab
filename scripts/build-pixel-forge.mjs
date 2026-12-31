@@ -16,11 +16,11 @@ const anBuf = fs.readFileSync(path.join(PF_DIR, "animator_q4.bin"));
 if (wasmBuf.length < 8 || wasmBuf[0] !== 0x00 || wasmBuf[1] !== 0x61 || wasmBuf[2] !== 0x73 || wasmBuf[3] !== 0x6d) {
 	throw new Error("Invalid WASM binary header in pixel-forge/gamelab_pixel_forge.wasm");
 }
-if (atBuf.subarray(0, 4).toString("ascii") !== "AT40" || atBuf.length > 53248) {
-	throw new Error(`Invalid AT40 weights (${atBuf.length} bytes, max 53248)`);
+if (atBuf.subarray(0, 4).toString("ascii") !== "AT40" || atBuf.length < 51024 || atBuf.length > 53248) {
+	throw new Error(`Invalid AT40 weights (${atBuf.length} bytes, expected 51024..53248)`);
 }
-if (anBuf.subarray(0, 4).toString("ascii") !== "AN40" || anBuf.length > 65536) {
-	throw new Error(`Invalid AN40 weights (${anBuf.length} bytes, max 65536)`);
+if (anBuf.subarray(0, 4).toString("ascii") !== "AN40" || anBuf.length < 58832 || anBuf.length > 65536) {
+	throw new Error(`Invalid AN40 weights (${anBuf.length} bytes, expected 58832..65536)`);
 }
 
 const wasmB64 = wasmBuf.toString("base64");

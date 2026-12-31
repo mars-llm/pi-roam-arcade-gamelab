@@ -9,10 +9,19 @@ import {
 	epochNow,
 	eq,
 	invalid,
+	lt,
 	query,
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
-import { analyzeGameHtml, buildSurpriseBrief, classifyModelError, sanitizePromptText, studioClock } from "../audit.ts";
+import {
+	analyzeGameHtml,
+	buildSurpriseBrief,
+	classifyModelError,
+	isSafeAssetBaseUrl,
+	sanitizePromptText,
+	studioClock,
+	validateOutboundServiceUrl,
+} from "../audit.ts";
 import {
 	type AuditId,
 	type AuditRow,
@@ -60,6 +69,7 @@ import {
 	MAX_FORGED_CACHE,
 	Preferences,
 	Robots,
+	Studios,
 	Surprises,
 	UpgradeSnapshots,
 	Upgrades,
@@ -68,7 +78,15 @@ import {
 const MAX_AUDITS_PER_STUDIO = 200;
 const MAX_SURPRISES_PER_STUDIO = 100;
 const MAX_UPGRADES_PER_STUDIO = 200;
+const MAX_DAILY_QUOTAS_PER_STUDIO = 365;
+const MAX_IDEAS_PER_STUDIO = 300;
+const MAX_PREFERENCES_PER_STUDIO = 400;
+const ACTIVE_SURPRISE_WINDOW_MS = 4 * 60_000;
 const OVERNIGHT_SNAPSHOT_SLOT = "overnight";
+
+function definedPatch<T extends object>(changes: T): Partial<T> {
+	return Object.fromEntries(Object.entries(changes).filter(([, v]) => v !== undefined)) as Partial<T>;
+}
 
 export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers: StoreHelpers) {
 	const {
@@ -87,6 +105,7 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 	} = tables;
 	const { nextAt, mustGame, studioSettingsOf, computeQuota, bumpPreference } = helpers;
 	let lastForgeEvictAt = 0;
+	let forgeEvictRunning = false;
 
 	return {
 		putStudio: ({ studio }: { studio: StudioId }, ctx: Ctx) =>
@@ -100,6 +119,22 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 
 		clearStudio: ({ studio }: { studio: StudioId }, ctx: Ctx) =>
 			self.tx(async (tx) => {
+				// Delete all upgrade snapshots belonging to this studio's upgrades so no 512 KB blobs are orphaned.
+				for (let rounds = 0; rounds < 50; rounds++) {
+					const batch = (
+						await tx.page(
+							upgrades,
+							query(Upgrades).where((r) => eq(r.studio, studio)),
+							200,
+						)
+					).items;
+					if (batch.length === 0) break;
+					for (const u of batch) {
+						tx.delete(upgradeSnapshots, { robot: u.robot, game: u.game, slot: u.upgrade });
+						tx.delete(upgrades, { studio, robot: u.robot, upgrade: u.upgrade });
+					}
+					if (batch.length < 200) break;
+				}
 				tx.delete(studios, { studio });
 				tx.delete(health, { studio });
 				tx.deleteWhere(dailyQuotas, (r) => eq(r.studio, studio));
@@ -108,6 +143,11 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 				tx.deleteWhere(surprises, (r) => eq(r.studio, studio));
 				tx.deleteWhere(preferences, (r) => eq(r.studio, studio));
 				tx.deleteWhere(audits, (r) => eq(r.studio, studio));
+				// If no studios remain, also purge any leftover overnight dispatch snapshots.
+				const remaining = (await tx.page(studios, query(Studios), 1)).items;
+				if (remaining.length === 0) {
+					tx.deleteWhere(upgradeSnapshots, (r) => eq(r.slot, OVERNIGHT_SNAPSHOT_SLOT));
+				}
 				return null;
 			}, ctx),
 
@@ -115,6 +155,31 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 			self.tx(async (tx) => {
 				tx.put(studios, { studio, settings, updatedAt: epochNow() });
 				return settings;
+			}, ctx),
+
+		patchStudioSettings: ({ studio, patch }: { studio: StudioId; patch: Partial<PipelineSettings> }, ctx: Ctx) =>
+			self.tx(async (tx) => {
+				const cur = await studioSettingsOf(tx, studio);
+				const nextSidecars = patch.sidecars ?? cur.sidecars;
+				const safeApi = validateOutboundServiceUrl(nextSidecars.assetApiUrl);
+				if (safeApi === null) {
+					throw invalid("args", "arcade.gamelab: invalid sidecars.assetApiUrl");
+				}
+				if (!isSafeAssetBaseUrl(nextSidecars.assetBaseUrl)) {
+					throw invalid("args", "arcade.gamelab: invalid sidecars.assetBaseUrl");
+				}
+				const next: PipelineSettings = {
+					...cur,
+					...definedPatch(patch),
+					schedule: patch.schedule ?? cur.schedule,
+					modelRouting: patch.modelRouting ?? cur.modelRouting,
+					sidecars: {
+						assetApiUrl: safeApi,
+						assetBaseUrl: nextSidecars.assetBaseUrl.trim().replace(/\/+$/, ""),
+					},
+				};
+				tx.put(studios, { studio, settings: next, updatedAt: epochNow() });
+				return next;
 			}, ctx),
 
 		allChildNames: (_args: Record<string, never>, ctx: Ctx) =>
@@ -234,6 +299,30 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 					gameKeys: prev?.gameKeys ?? { items: [] },
 					updatedAt: epochNow(),
 				});
+				const quotaPage = (
+					await tx.page(
+						dailyQuotas,
+						query(DailyQuotas)
+							.where((r) => eq(r.studio, studio))
+							.orderBy((r) => r.updatedAt, "desc"),
+						MAX_DAILY_QUOTAS_PER_STUDIO + 1,
+					)
+				).items;
+				if (quotaPage.length > MAX_DAILY_QUOTAS_PER_STUDIO) {
+					const cutoff = quotaPage[MAX_DAILY_QUOTAS_PER_STUDIO - 1]!.updatedAt;
+					const stale = (
+						await tx.page(
+							dailyQuotas,
+							query(DailyQuotas)
+								.where((r) => and(eq(r.studio, studio), lt(r.updatedAt, cutoff)))
+								.orderBy((r) => r.updatedAt, "desc"),
+							100,
+						)
+					).items;
+					for (const old of stale) {
+						tx.delete(dailyQuotas, { studio, robot: old.robot, dateKey: old.dateKey });
+					}
+				}
 				return computeQuota(tx, studio, robot);
 			}, ctx),
 
@@ -268,26 +357,31 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 				if (!q.allowed) {
 					throw invalid("args", `Daily new-game limit reached (${q.used}/${q.effectiveLimit} today).`);
 				}
-				if (q.limit > 0) {
-					const activeCutoff = Date.now() - 10 * 60_000;
-					const recentSurprises = (
-						await tx.page(
-							surprises,
-							query(Surprises)
-								.where((r) => and(eq(r.studio, studio), eq(r.robot, robot)))
-								.orderBy((r) => r.createdAt, "desc"),
-							20,
-						)
-					).items;
-					const inFlight = recentSurprises.filter(
-						(s) => (s.status === "pending" || s.status === "building") && s.createdAt >= activeCutoff,
-					).length;
-					if (inFlight >= q.remaining) {
-						throw invalid(
-							"args",
-							`Daily new-game limit reached (${q.used} created + ${inFlight} in progress / ${q.effectiveLimit} today).`,
-						);
+				const activeCutoff = Date.now() - ACTIVE_SURPRISE_WINDOW_MS;
+				const recentSurprises = (
+					await tx.page(
+						surprises,
+						query(Surprises)
+							.where((r) => and(eq(r.studio, studio), eq(r.robot, robot)))
+							.orderBy((r) => r.createdAt, "desc"),
+						25,
+					)
+				).items;
+				// Auto-expire stale pending/building surprises aligned with ACTIVE_SURPRISE_WINDOW_MS (4 min).
+				let inFlight = 0;
+				for (const s of recentSurprises) {
+					if (s.status !== "pending" && s.status !== "building") continue;
+					if (s.createdAt < activeCutoff) {
+						tx.update(surprises, { studio, robot, surprise: s.surprise }, { status: "dismissed" });
+					} else {
+						inFlight++;
 					}
+				}
+				if (q.limit > 0 && inFlight >= q.remaining) {
+					throw invalid(
+						"args",
+						`Daily new-game limit reached (${q.used} created + ${inFlight} in progress / ${q.effectiveLimit} today).`,
+					);
 				}
 				const rRow = await tx.get(robots, { robot });
 				const pRows = (
@@ -320,21 +414,36 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 					createdAt: epochNow(),
 				};
 				tx.put(surprises, { studio, ...row });
-				// Bounded retention: prune oldest terminal surprises beyond MAX_SURPRISES_PER_STUDIO
-				const allSurprises = (
+				// Bounded retention: paginate beyond MAX_SURPRISES_PER_STUDIO so non-terminal rows never stall pruning.
+				const newestSurprises = (
 					await tx.page(
 						surprises,
 						query(Surprises)
 							.where((r) => eq(r.studio, studio))
 							.orderBy((r) => r.createdAt, "desc"),
-						MAX_SURPRISES_PER_STUDIO + 40,
+						MAX_SURPRISES_PER_STUDIO + 1,
 					)
 				).items;
-				if (allSurprises.length > MAX_SURPRISES_PER_STUDIO) {
-					for (const old of allSurprises.slice(MAX_SURPRISES_PER_STUDIO)) {
-						if (old.status === "done" || old.status === "dismissed") {
-							tx.delete(surprises, { studio, robot: old.robot, surprise: old.surprise });
+				if (newestSurprises.length > MAX_SURPRISES_PER_STUDIO) {
+					let cursor = newestSurprises[MAX_SURPRISES_PER_STUDIO - 1]!.createdAt;
+					for (let round = 0; round < 5; round++) {
+						const older = (
+							await tx.page(
+								surprises,
+								query(Surprises)
+									.where((r) => and(eq(r.studio, studio), lt(r.createdAt, cursor)))
+									.orderBy((r) => r.createdAt, "desc"),
+								100,
+							)
+						).items;
+						if (older.length === 0) break;
+						for (const old of older) {
+							if (old.status === "done" || old.status === "dismissed" || old.createdAt < activeCutoff) {
+								tx.delete(surprises, { studio, robot: old.robot, surprise: old.surprise });
+							}
 						}
+						if (older.length < 100) break;
+						cursor = older.at(-1)!.createdAt;
 					}
 				}
 				return row;
@@ -385,6 +494,9 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 				outcome,
 				note,
 				disarm,
+				onlyIfDispatched,
+				restoreSnapshot,
+				keepSnapshot,
 			}: {
 				robot: RobotId;
 				game: GameId;
@@ -392,12 +504,24 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 				outcome: OvernightOutcome;
 				note: string;
 				disarm: boolean;
+				onlyIfDispatched?: boolean;
+				restoreSnapshot?: boolean;
+				keepSnapshot?: boolean;
 			},
 			ctx: Ctx,
 		) =>
 			self.tx(async (tx) => {
 				const row = await tx.get(games, { robot, game });
-				if (row === undefined) return null;
+				if (row === undefined) return false;
+				// Guard watchdog/reconciliation writes so already-succeeded or already-decided upgrades are never clobbered.
+				if (onlyIfDispatched === true && (row.lastRunDateKey !== dateKey || row.lastRunOutcome !== "dispatched")) {
+					return false;
+				}
+				const snap = await tx.get(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+				const shouldRestore =
+					restoreSnapshot === true && snap !== undefined && snap.beforeHtml !== "" && row.html !== snap.beforeHtml;
+				const restoredAt = shouldRestore ? await nextAt(tx, robot) : undefined;
+				// Atomically restore pre-upgrade snapshot BEFORE deleting it on failed/idle aborts.
 				tx.update(
 					games,
 					{ robot, game },
@@ -407,15 +531,59 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 						lastRunOutcome: outcome,
 						lastRunNote: note.slice(0, 240),
 						...(disarm ? { autoImprove: false } : {}),
+						...(shouldRestore && snap !== undefined && restoredAt !== undefined
+							? {
+									html: snap.beforeHtml,
+									previous: "",
+									size: Buffer.byteLength(snap.beforeHtml, "utf8"),
+									undo: false,
+									errors: { lines: [] },
+									updatedAt: restoredAt,
+								}
+							: {}),
 					},
 				);
-				if (disarm && outcome !== "succeeded") {
+				if (keepSnapshot !== true && (restoreSnapshot === true || (disarm && outcome !== "succeeded"))) {
 					tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
 				}
-				return null;
+				return true;
 			}, ctx),
 
-		// Atomic overnight claim: prevents concurrent scheduler + manual double-dispatch and captures pre-upgrade snapshot.
+		staleOvernightRuns: ({ maxAgeMs }: { maxAgeMs: number }, ctx: Ctx) =>
+			self.tx(async (tx) => {
+				const cutoff = Date.now() - Math.max(0, maxAgeMs);
+				const dispatched = (
+					await tx.page(
+						games,
+						query(Games).where((g) => eq(g.lastRunOutcome, "dispatched")),
+						100,
+					)
+				).items;
+				const stale: { robot: RobotId; game: GameId; dateKey: string; lastRunAt: EpochMs }[] = [];
+				for (const g of dispatched) {
+					if (g.lastRunAt <= cutoff) {
+						stale.push({ robot: g.robot, game: g.game, dateKey: g.lastRunDateKey, lastRunAt: g.lastRunAt });
+					}
+				}
+				// Clean up orphaned overnight snapshots whose game is gone or no longer dispatched.
+				const snaps = (
+					await tx.page(
+						upgradeSnapshots,
+						query(UpgradeSnapshots).where((s) => eq(s.slot, OVERNIGHT_SNAPSHOT_SLOT)),
+						100,
+					)
+				).items;
+				for (const s of snaps) {
+					if (s.createdAt > cutoff) continue;
+					const gRow = await tx.get(games, { robot: s.robot, game: s.game });
+					if (gRow === undefined || gRow.lastRunOutcome !== "dispatched") {
+						tx.delete(upgradeSnapshots, { robot: s.robot, game: s.game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+					}
+				}
+				return stale;
+			}, ctx),
+
+		// Atomic overnight claim: enforces max 1 in-flight overnight game per robot and captures pre-upgrade snapshot.
 		claimOvernightRun: (
 			{ studio, robot, game, windowKey }: { studio: StudioId; robot: RobotId; game: GameId; windowKey: string },
 			ctx: Ctx,
@@ -430,6 +598,20 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 					(gRow.lastRunOutcome === "dispatched" || gRow.lastRunOutcome === "succeeded")
 				) {
 					return { claimed: false, reason: "already dispatched in this window", beforeHtml: "" };
+				}
+				const robotInFlight = (
+					await tx.page(
+						games,
+						query(Games).where((g) => and(eq(g.robot, robot), eq(g.lastRunOutcome, "dispatched"))),
+						5,
+					)
+				).items;
+				if (robotInFlight.some((g) => g.game !== game)) {
+					return {
+						claimed: false,
+						reason: "another overnight run already in flight for this lab",
+						beforeHtml: "",
+					};
 				}
 				const existingUpgrades = (
 					await tx.page(
@@ -475,7 +657,7 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 						{
 							html: snap.beforeHtml,
 							previous: "",
-							size: snap.beforeHtml.length,
+							size: Buffer.byteLength(snap.beforeHtml, "utf8"),
 							undo: false,
 							errors: { lines: [] },
 							updatedAt: await nextAt(tx, robot),
@@ -568,6 +750,11 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 				if (existingUpgrades.some((u) => u.game === game && u.status === "pending")) {
 					throw refused(`a pending upgrade already exists for game ${game}`);
 				}
+				const overnightSnap = await tx.get(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+				const beforeHtml = overnightSnap?.beforeHtml || gRow.previous;
+				if (beforeHtml !== "" && gRow.html === beforeHtml) {
+					throw refused(`no changes detected in game ${game}: edit the game before proposing an upgrade`);
+				}
 				const now = epochNow();
 				const cleanTags = [
 					...new Set(featureTags.map((t) => sanitizePromptText(t, 32).toLowerCase()).filter((t) => t.length > 0)),
@@ -586,8 +773,6 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 				};
 				tx.put(upgrades, { studio, ...row, featureTags: { items: cleanTags } });
 				// Capture full pre-upgrade snapshot (prefers overnight dispatch baseline over 1-step `previous`) + post-upgrade hash
-				const overnightSnap = await tx.get(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
-				const beforeHtml = overnightSnap?.beforeHtml || gRow.previous;
 				if (beforeHtml !== "") {
 					tx.put(upgradeSnapshots, {
 						robot,
@@ -615,22 +800,37 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 						lastRunNote: featureTitle.slice(0, 200),
 					},
 				);
-				// Bounded retention: prune oldest decided upgrades beyond MAX_UPGRADES_PER_STUDIO
-				const allUpgrades = (
+				// Bounded retention: paginate beyond MAX_UPGRADES_PER_STUDIO so pending rows never stall pruning.
+				const newestUpgrades = (
 					await tx.page(
 						upgrades,
 						query(Upgrades)
 							.where((r) => eq(r.studio, studio))
 							.orderBy((r) => r.createdAt, "desc"),
-						MAX_UPGRADES_PER_STUDIO + 40,
+						MAX_UPGRADES_PER_STUDIO + 1,
 					)
 				).items;
-				if (allUpgrades.length > MAX_UPGRADES_PER_STUDIO) {
-					for (const old of allUpgrades.slice(MAX_UPGRADES_PER_STUDIO)) {
-						if (old.status !== "pending") {
-							tx.delete(upgrades, { studio, robot: old.robot, upgrade: old.upgrade });
-							tx.delete(upgradeSnapshots, { robot: old.robot, game: old.game, slot: old.upgrade });
+				if (newestUpgrades.length > MAX_UPGRADES_PER_STUDIO) {
+					let cursor = newestUpgrades[MAX_UPGRADES_PER_STUDIO - 1]!.createdAt;
+					for (let round = 0; round < 5; round++) {
+						const older = (
+							await tx.page(
+								upgrades,
+								query(Upgrades)
+									.where((r) => and(eq(r.studio, studio), lt(r.createdAt, cursor)))
+									.orderBy((r) => r.createdAt, "desc"),
+								100,
+							)
+						).items;
+						if (older.length === 0) break;
+						for (const old of older) {
+							if (old.status !== "pending") {
+								tx.delete(upgrades, { studio, robot: old.robot, upgrade: old.upgrade });
+								tx.delete(upgradeSnapshots, { robot: old.robot, game: old.game, slot: old.upgrade });
+							}
 						}
+						if (older.length < 100) break;
+						cursor = older.at(-1)!.createdAt;
 					}
 				}
 				return row;
@@ -648,37 +848,22 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 				const status: UpgradeStatus = keep ? "kept" : "reverted";
 				const decidedAt = epochNow();
 				const snap = await tx.get(upgradeSnapshots, { robot, game: row.game, slot: upgrade });
-				// Deterministic rollback: restore true pre-upgrade snapshot (survives multi-edit upgrades; protects newer kid edits!)
-				if (!keep) {
+				// Deterministic rollback: restore true pre-upgrade snapshot (idempotent if already at beforeHtml; never unguarded `previous`).
+				if (!keep && snap !== undefined && snap.beforeHtml !== "") {
 					const gRow = await tx.get(games, { robot, game: row.game });
-					if (snap !== undefined && snap.beforeHtml !== "") {
-						if (gRow !== undefined) {
-							if (snap.afterHash !== "" && sha256Hex(gRow.html) !== snap.afterHash) {
-								throw refused(
-									"game was modified after this upgrade; revert refused to protect newer edits (keep the upgrade instead)",
-								);
-							}
-							tx.update(
-								games,
-								{ robot, game: row.game },
-								{
-									html: snap.beforeHtml,
-									previous: "",
-									size: snap.beforeHtml.length,
-									undo: false,
-									errors: { lines: [] },
-									updatedAt: await nextAt(tx, robot),
-								},
+					if (gRow !== undefined && gRow.html !== snap.beforeHtml) {
+						if (snap.afterHash !== "" && sha256Hex(gRow.html) !== snap.afterHash) {
+							throw refused(
+								"game was modified after this upgrade; revert refused to protect newer edits (keep the upgrade instead)",
 							);
 						}
-					} else if (gRow !== undefined && gRow.previous !== "") {
 						tx.update(
 							games,
 							{ robot, game: row.game },
 							{
-								html: gRow.previous,
+								html: snap.beforeHtml,
 								previous: "",
-								size: gRow.previous.length,
+								size: Buffer.byteLength(snap.beforeHtml, "utf8"),
 								undo: false,
 								errors: { lines: [] },
 								updatedAt: await nextAt(tx, robot),
@@ -701,7 +886,35 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 		recordPreference: (
 			{ studio, robot, tag, delta }: { studio: StudioId; robot: RobotId; tag: string; delta: number },
 			ctx: Ctx,
-		) => self.tx((tx) => bumpPreference(tx, studio, robot, tag, delta), ctx),
+		) =>
+			self.tx(async (tx) => {
+				const row = await bumpPreference(tx, studio, robot, tag, delta);
+				const newestPrefs = (
+					await tx.page(
+						preferences,
+						query(Preferences)
+							.where((r) => eq(r.studio, studio))
+							.orderBy((r) => r.updatedAt, "desc"),
+						MAX_PREFERENCES_PER_STUDIO + 1,
+					)
+				).items;
+				if (newestPrefs.length > MAX_PREFERENCES_PER_STUDIO) {
+					const cutoff = newestPrefs[MAX_PREFERENCES_PER_STUDIO - 1]!.updatedAt;
+					const older = (
+						await tx.page(
+							preferences,
+							query(Preferences)
+								.where((r) => and(eq(r.studio, studio), lt(r.updatedAt, cutoff)))
+								.orderBy((r) => r.updatedAt, "desc"),
+							100,
+						)
+					).items;
+					for (const old of older) {
+						tx.delete(preferences, { studio, robot: old.robot, tag: old.tag });
+					}
+				}
+				return row;
+			}, ctx),
 
 		addIdea: (
 			{
@@ -736,6 +949,30 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 					updatedAt: now,
 				};
 				tx.put(ideas, { studio, ...row, tags: { items: [...tags] } });
+				const newestIdeas = (
+					await tx.page(
+						ideas,
+						query(Ideas)
+							.where((r) => eq(r.studio, studio))
+							.orderBy((r) => r.updatedAt, "desc"),
+						MAX_IDEAS_PER_STUDIO + 1,
+					)
+				).items;
+				if (newestIdeas.length > MAX_IDEAS_PER_STUDIO) {
+					const cutoff = newestIdeas[MAX_IDEAS_PER_STUDIO - 1]!.updatedAt;
+					const older = (
+						await tx.page(
+							ideas,
+							query(Ideas)
+								.where((r) => and(eq(r.studio, studio), lt(r.updatedAt, cutoff)))
+								.orderBy((r) => r.updatedAt, "desc"),
+							100,
+						)
+					).items;
+					for (const old of older) {
+						tx.delete(ideas, { studio, robot: old.robot, idea: old.idea });
+					}
+				}
 				return row;
 			}, ctx),
 
@@ -814,7 +1051,8 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 		) =>
 			self.tx(async (tx) => {
 				const settings = await studioSettingsOf(tx, studio);
-				const res = analyzeGameHtml(html, settings, [...extraBlocklist]);
+				// Never persist raw matched blocklist terms into viewer-readable Audits.findings.
+				const res = analyzeGameHtml(html, settings, [...extraBlocklist], { redactTerms: true });
 				const row: AuditRow = {
 					audit: crypto.randomUUID().slice(0, 12) as AuditId,
 					robot,
@@ -843,51 +1081,172 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 				return row;
 			}, ctx),
 
-		// Built-in Pixel Forge SQLite cache (bounded FIFO eviction protecting sprites referenced by current, undo, and upgrade snapshots)
+		// Built-in Pixel Forge SQLite cache (serialized, paginated eviction protecting ALL referenced games & snapshots)
 		getForgedPng: ({ hash }: { hash: string }, ctx: Ctx) =>
 			self.tx(async (tx) => (await tx.get(forgedAssets, { hash }))?.pngB64 ?? null, ctx),
 
 		putForgedPng: async ({ hash, pngB64 }: { hash: string; pngB64: string }, ctx: Ctx) => {
-			const shouldEvict = Date.now() - lastForgeEvictAt >= 60_000;
 			await self.tx(async (tx) => {
 				tx.put(forgedAssets, { hash, pngB64, createdAt: epochNow() });
-				if (!shouldEvict) return null;
-				const oldest = (
-					await tx.page(
-						forgedAssets,
-						query(ForgedAssets).orderBy((r) => r.createdAt, "asc"),
-						MAX_FORGED_CACHE + 250,
-					)
-				).items;
-				if (oldest.length > MAX_FORGED_CACHE) {
-					const referenced = new Set<string>([hash.toLowerCase()]);
-					const refRe = /pf-([0-9a-f]{16})\.png/gi;
-					const collectRefs = (html: string) => {
-						if (!html) return;
-						for (const m of html.matchAll(refRe)) {
-							if (m[1]) referenced.add(m[1].toLowerCase());
-						}
-					};
-					const savedGames = (await tx.page(games, query(Games), 500)).items;
-					for (const g of savedGames) {
-						collectRefs(g.html);
-						collectRefs(g.previous);
-					}
-					const savedSnaps = (await tx.page(upgradeSnapshots, query(UpgradeSnapshots), 200)).items;
-					for (const s of savedSnaps) {
-						collectRefs(s.beforeHtml);
-					}
-					let drop = oldest.length - MAX_FORGED_CACHE;
-					for (const entry of oldest) {
-						if (drop <= 0) break;
-						if (referenced.has(entry.hash.toLowerCase())) continue;
-						tx.delete(forgedAssets, { hash: entry.hash });
-						drop--;
-					}
-				}
 				return null;
 			}, ctx);
-			if (shouldEvict) lastForgeEvictAt = Date.now();
+
+			if (forgeEvictRunning || Date.now() - lastForgeEvictAt < 60_000) return null;
+			forgeEvictRunning = true;
+			try {
+				const scanStartedAt = epochNow();
+				// Fast check: only scan Games/UpgradeSnapshots if ForgedAssets actually exceeds MAX_FORGED_CACHE.
+				const headCheck = await self.tx(
+					async (tx) =>
+						(
+							await tx.page(
+								forgedAssets,
+								query(ForgedAssets).orderBy((r) => r.createdAt, "desc"),
+								MAX_FORGED_CACHE + 1,
+							)
+						).items.map((r) => ({ hash: r.hash, createdAt: r.createdAt })),
+					ctx,
+				);
+				if (headCheck.length <= MAX_FORGED_CACHE) return null;
+
+				const cutoffAt = headCheck[MAX_FORGED_CACHE - 1]!.createdAt;
+				const referenced = new Set<string>([hash.toLowerCase()]);
+				const refRe = /pf-([0-9a-f]{16})\.png/gi;
+				const collectRefs = (html: string) => {
+					if (!html) return;
+					for (const m of html.matchAll(refRe)) {
+						if (m[1]) referenced.add(m[1].toLowerCase());
+					}
+				};
+
+				// Paginate ALL games per robot in small 20-row batches (never 500-row ~512 MB fetch or hard cap at 500!).
+				const allRobots = await self.tx(
+					async (tx) => (await tx.page(robots, query(Robots), 500)).items.map((r) => r.robot),
+					ctx,
+				);
+				for (const robotId of allRobots) {
+					let cursor: EpochMs | undefined;
+					for (let round = 0; round < 500; round++) {
+						const batch = await self.tx(
+							async (tx) =>
+								(
+									await tx.page(
+										games,
+										cursor === undefined
+											? query(Games)
+													.where((r) => eq(r.robot, robotId))
+													.orderBy((r) => r.updatedAt, "desc")
+											: query(Games)
+													.where((r) => and(eq(r.robot, robotId), lt(r.updatedAt, cursor!)))
+													.orderBy((r) => r.updatedAt, "desc"),
+										20,
+									)
+								).items,
+							ctx,
+						);
+						for (const g of batch) {
+							collectRefs(g.html);
+							collectRefs(g.previous);
+						}
+						if (batch.length < 20) break;
+						cursor = batch.at(-1)!.updatedAt;
+					}
+				}
+
+				// Paginate ALL UpgradeSnapshots in small 20-row batches (never hard-capped at 200!).
+				let snapCursor: EpochMs | undefined;
+				for (let round = 0; round < 500; round++) {
+					const batch = await self.tx(
+						async (tx) =>
+							(
+								await tx.page(
+									upgradeSnapshots,
+									snapCursor === undefined
+										? query(UpgradeSnapshots).orderBy((r) => r.createdAt, "desc")
+										: query(UpgradeSnapshots)
+												.where((r) => lt(r.createdAt, snapCursor!))
+												.orderBy((r) => r.createdAt, "desc"),
+									20,
+								)
+							).items,
+						ctx,
+					);
+					for (const s of batch) collectRefs(s.beforeHtml);
+					if (batch.length < 20) break;
+					const nextCursor = batch.at(-1)!.createdAt;
+					if (snapCursor !== undefined && nextCursor >= snapCursor) break;
+					snapCursor = nextCursor;
+				}
+
+				// Collect ALL excess candidates beyond MAX_FORGED_CACHE (no 250/min eviction cap!).
+				const candidates: { readonly hash: string; readonly createdAt: EpochMs }[] = [];
+				const seenHashes = new Set<string>();
+				for (const item of headCheck.slice(MAX_FORGED_CACHE)) {
+					if (!seenHashes.has(item.hash)) {
+						seenHashes.add(item.hash);
+						candidates.push(item);
+					}
+				}
+				let assetCursor = cutoffAt;
+				for (let round = 0; round < 100; round++) {
+					const page = await self.tx(
+						async (tx) =>
+							(
+								await tx.page(
+									forgedAssets,
+									query(ForgedAssets)
+										.where((r) => lt(r.createdAt, assetCursor))
+										.orderBy((r) => r.createdAt, "desc"),
+									200,
+								)
+							).items.map((r) => ({ hash: r.hash, createdAt: r.createdAt })),
+						ctx,
+					);
+					for (const item of page) {
+						if (!seenHashes.has(item.hash)) {
+							seenHashes.add(item.hash);
+							candidates.push(item);
+						}
+					}
+					if (page.length < 200) break;
+					const nextCursor = page.at(-1)!.createdAt;
+					if (nextCursor >= assetCursor) break;
+					assetCursor = nextCursor;
+				}
+
+				// Evict unreferenced excess entries in bounded write transactions, protecting any game saved mid-scan.
+				for (let i = 0; i < candidates.length; i += 100) {
+					const slice = candidates.slice(i, i + 100);
+					await self.tx(async (tx) => {
+						for (const robotId of allRobots) {
+							const newest = (
+								await tx.page(
+									games,
+									query(Games)
+										.where((r) => eq(r.robot, robotId))
+										.orderBy((r) => r.updatedAt, "desc"),
+									3,
+								)
+							).items;
+							for (const g of newest) {
+								if (g.updatedAt >= scanStartedAt) {
+									collectRefs(g.html);
+									collectRefs(g.previous);
+								}
+							}
+						}
+						for (const entry of slice) {
+							if (entry.createdAt >= scanStartedAt) continue;
+							if (referenced.has(entry.hash.toLowerCase())) continue;
+							tx.delete(forgedAssets, { hash: entry.hash });
+						}
+						return null;
+					}, ctx);
+				}
+			} finally {
+				forgeEvictRunning = false;
+				lastForgeEvictAt = Date.now();
+			}
 			return null;
 		},
 	};

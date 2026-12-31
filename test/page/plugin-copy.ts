@@ -8,13 +8,17 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 
 const PLUGIN_ROOT = resolve(import.meta.dirname, "../..");
-const SKIP = new Set(["node_modules", ".git", "test", "dist"]);
+const SKIP = new Set(["node_modules", ".git", "test", "dist", ".state", "coverage", ".env"]);
 
 export async function stageCleanPluginCopy(): Promise<{ readonly dir: string; readonly cleanup: () => Promise<void> }> {
 	const dir = await mkdtemp(join(tmpdir(), "arcade-gamelab-page-test-"));
 	await cp(PLUGIN_ROOT, dir, {
 		recursive: true,
-		filter: (src) => src === PLUGIN_ROOT || !SKIP.has(basename(src)),
+		filter: (src) => {
+			if (src === PLUGIN_ROOT) return true;
+			const name = basename(src);
+			return !SKIP.has(name) && !name.startsWith(".env.");
+		},
 	});
 	return {
 		dir,

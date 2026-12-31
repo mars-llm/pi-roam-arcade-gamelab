@@ -7,6 +7,7 @@
 import { isStopCommand } from "./speech-text.ts";
 
 export const CANDIDATE_START_MS = 1500;
+export const ENDED_TURN_TIMEOUT_MS = 4500;
 
 export type InterruptionState = {
 	readonly busy: boolean;
@@ -57,24 +58,54 @@ export function meaningful(text: string): boolean {
 	return extractContentWords(text).some((w) => w.length > 1 || /[\p{N}\p{Script=Han}]/u.test(w));
 }
 
+const HAS_CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const CJK_SEQ_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u30fc\p{N}]+/gu;
+const MIN_CJK_ECHO_CHARS = 6;
+const CJK_BIGRAM_ECHO_THRESHOLD = 0.75;
+
+function extractCjkText(input: string): string {
+	const matches = input.normalize("NFKC").toLowerCase().match(CJK_SEQ_RE);
+	return matches ? matches.join("") : "";
+}
+
 /**
- * Detects speaker echo: three or more words where every word already appeared in recent robot speech.
- * Short replies ("yes", "stop") are never rejected as echo.
+ * Detects speaker echo: three or more space-delimited words where every word already appeared
+ * in recent robot speech, or >= 6 CJK characters matching recent robot speech by substring or
+ * bigram overlap. Short replies ("yes", "stop", "止めて") are never rejected as echo.
  */
 export function isEcho(text: string, recentRobotSpeech: readonly string[]): boolean {
+	if (recentRobotSpeech.length === 0) return false;
 	const words = extractContentWords(text);
-	if (words.length < 3) return false;
-	const spoken = new Set<string>();
-	for (const line of recentRobotSpeech) {
-		for (const w of extractContentWords(line)) spoken.add(w);
+	if (words.length >= 3) {
+		const spoken = new Set<string>();
+		for (const line of recentRobotSpeech) {
+			for (const w of extractContentWords(line)) spoken.add(w);
+		}
+		if (words.every((w) => spoken.has(w))) return true;
 	}
-	return words.every((w) => spoken.has(w));
+	if (!HAS_CJK_RE.test(text)) return false;
+	const cjk = extractCjkText(text);
+	if (cjk.length < MIN_CJK_ECHO_CHARS) return false;
+	const spokenCjk = recentRobotSpeech.map(extractCjkText).filter((line) => line.length > 0);
+	if (spokenCjk.length === 0) return false;
+	if (spokenCjk.some((line) => line.includes(cjk)) || spokenCjk.join("").includes(cjk)) return true;
+	const spokenBigrams = new Set<string>();
+	for (const line of spokenCjk) {
+		for (let i = 0; i + 1 < line.length; i++) spokenBigrams.add(line.slice(i, i + 2));
+	}
+	let matched = 0;
+	const total = cjk.length - 1;
+	for (let i = 0; i < total; i++) {
+		if (spokenBigrams.has(cjk.slice(i, i + 2))) matched++;
+	}
+	return matched / total >= CJK_BIGRAM_ECHO_THRESHOLD;
 }
 
 type OpenTurn = {
 	fromCandidate: boolean;
 	speechCut: boolean;
 	runStopped: boolean;
+	endedAt: number | null;
 };
 
 export class Interruption {
@@ -92,6 +123,10 @@ export class Interruption {
 		return this.#candidateStartedAt !== null;
 	}
 
+	get hasOpenTurns(): boolean {
+		return this.#openTurns.length > 0;
+	}
+
 	/** Opens a barge-in candidate stream without cutting playback yet. */
 	trigger(): void {
 		if (this.#candidateStartedAt !== null) return;
@@ -105,16 +140,54 @@ export class Interruption {
 			fromCandidate: this.#candidateStartedAt !== null,
 			speechCut: false,
 			runStopped: false,
+			endedAt: null,
 		});
 		this.#candidateStartedAt = null;
 	}
 
-	/** Drops a candidate stream if the room VAD reports no speech before `CANDIDATE_START_MS`. */
-	tick(): void {
-		if (this.#candidateStartedAt === null) return;
-		if (this.#clock() - this.#candidateStartedAt < CANDIDATE_START_MS) return;
-		this.#candidateStartedAt = null;
-		this.#cancelCandidate("candidate timed out");
+	/** Marks the oldest active turn as ended so a missed `final` expires cleanly instead of deadlocking. */
+	speechEnd(): void {
+		const active = this.#openTurns.find((turn) => turn.endedAt === null);
+		if (active) active.endedAt = this.#clock();
+	}
+
+	/** Drops the oldest open turn on an STT/room error and flushes any held transcripts if no turns remain. */
+	error(): { readonly text: string | undefined; readonly stopped: boolean } {
+		const dropped = this.#openTurns.shift();
+		if (dropped?.fromCandidate && this.#openTurns.length === 0 && this.#candidateStartedAt === null) {
+			this.#cancelCandidate("speech error");
+		}
+		if (this.#openTurns.length > 0) return { text: undefined, stopped: false };
+		return this.#flushBuffered();
+	}
+
+	/**
+	 * Drops timed-out barge-in candidates (`CANDIDATE_START_MS`) and expires ended turns that never
+	 * received a `final` (`ENDED_TURN_TIMEOUT_MS`), flushing any buffered transcripts once unblocked.
+	 */
+	tick(): { readonly text: string | undefined; readonly stopped: boolean } {
+		const now = this.#clock();
+		if (this.#candidateStartedAt !== null && now - this.#candidateStartedAt >= CANDIDATE_START_MS) {
+			this.#candidateStartedAt = null;
+			this.#cancelCandidate("candidate timed out");
+		}
+		let expiredAny = false;
+		let expiredFromCandidate = false;
+		while (this.#openTurns.length > 0) {
+			const oldest = this.#openTurns[0]!;
+			if (oldest.endedAt === null || now - oldest.endedAt < ENDED_TURN_TIMEOUT_MS) break;
+			this.#openTurns.shift();
+			expiredAny = true;
+			expiredFromCandidate ||= oldest.fromCandidate;
+		}
+		if (expiredAny) {
+			this.#deps.log("expired unfinalized speech turn");
+			if (expiredFromCandidate && this.#openTurns.length === 0 && this.#candidateStartedAt === null) {
+				this.#cancelCandidate("unfinalized turn expired");
+			}
+			if (this.#openTurns.length === 0) return this.#flushBuffered();
+		}
+		return { text: undefined, stopped: false };
 	}
 
 	/** Evaluates an interim transcript against the newest open turn. */
@@ -128,7 +201,12 @@ export class Interruption {
 	 * continuous dictation delivers as one combined message.
 	 */
 	final(text: string): { readonly text: string | undefined; readonly stopped: boolean } {
-		const turn = this.#openTurns.shift() ?? { fromCandidate: false, speechCut: false, runStopped: false };
+		const turn = this.#openTurns.shift() ?? {
+			fromCandidate: false,
+			speechCut: false,
+			runStopped: false,
+			endedAt: null,
+		};
 		const usable = meaningful(text) && (turn.speechCut || turn.runStopped || !this.#isSpeakerEcho(text, turn));
 		if (usable) {
 			this.#evaluate(text, turn);

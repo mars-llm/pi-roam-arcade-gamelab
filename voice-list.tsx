@@ -24,6 +24,8 @@ let playing:
 export function playSample(from: SampleFrom, choice: VoiceChoice, language: string): void {
 	stopSample();
 	const context = new AudioContext();
+	// Resume synchronously inside the user gesture so Safari/iOS does not stall sample playback.
+	void context.resume().catch(() => {});
 	const controller = new AbortController();
 	const query = new URLSearchParams({
 		engine: choice.engine,
@@ -39,6 +41,11 @@ export function playSample(from: SampleFrom, choice: VoiceChoice, language: stri
 		.then(async (reply) => {
 			if (!reply.ok) throw new Error(`HTTP ${reply.status}`);
 			const buffer = await context.decodeAudioData(await reply.arrayBuffer());
+			if (playing?.context !== context) {
+				if (context.state !== "closed") void context.close().catch(() => {});
+				return;
+			}
+			if (context.state !== "running") await context.resume().catch(() => {});
 			if (playing?.context !== context) {
 				if (context.state !== "closed") void context.close().catch(() => {});
 				return;
@@ -108,7 +115,10 @@ export function VoiceList({
 						end={mark(selected === null || selected === undefined)}
 						Icon={undefined}
 						name={t("voiceDefault")}
-						onChoose={() => onSelect(null)}
+						onChoose={() => {
+							stopSample();
+							onSelect(null);
+						}}
 					/>
 				</RowList>
 			)}

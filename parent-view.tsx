@@ -3,7 +3,14 @@
 // Parent view: lab header + View as child button, chat beside Games & Robot tabs (desktop) or 3 tabs (mobile).
 
 import { Button, Container, IconButton, Tabs } from "@earendil-works/elanor-react";
-import { ArrowBackIcon, HostedView, RefreshIcon, SmartToyIcon, TitleRow } from "@earendil-works/pi-roam/v1/web";
+import {
+	ArrowBackIcon,
+	HostedView,
+	RefreshIcon,
+	SmartToyIcon,
+	TitleRow,
+	useAction,
+} from "@earendil-works/pi-roam/v1/web";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { LANGUAGES } from "./client-utils.ts";
 import type { GameId, RobotId } from "./contract.ts";
@@ -11,7 +18,7 @@ import { GameFrame } from "./game-frame.tsx";
 import { GamesPanel } from "./games-panel.tsx";
 import { LAB_STUDIO, type LabAt, type LabTab, tabRoute } from "./lab-route.ts";
 import styles from "./parent-lab.module.css";
-import type { Configure, RobotHeld } from "./robot-held.ts";
+import type { Configure, RobotParentHeld } from "./robot-held.ts";
 import { RobotPanel } from "./robot-panel.tsx";
 import { useLabMessages } from "./use-lab-messages.ts";
 
@@ -23,12 +30,13 @@ export function ParentView({
 }: {
 	readonly at: LabAt;
 	readonly robot: RobotId;
-	readonly held: RobotHeld;
+	readonly held: RobotParentHeld;
 	readonly configure: Configure;
 }) {
 	const { lab, route } = at;
 	const { settings, session, games, showing } = held.data;
 	const { t } = useLabMessages(settings.language);
+	const action = useAction(configure);
 	const [narrow, setNarrow] = useState(() =>
 		typeof window !== "undefined" ? window.matchMedia("(max-width: 899px)").matches : false,
 	);
@@ -104,6 +112,8 @@ export function ParentView({
 			configure={configure}
 			games={games.rows}
 			lab={lab}
+			moreAfter={games.moreAfter}
+			onLoadMore={() => void action.overlap((ctx) => configure.more(ctx))}
 			onOpenStudio={() => route.go(LAB_STUDIO)}
 			onPlay={(game) => {
 				setRestartSeq(0);
@@ -144,7 +154,11 @@ export function ParentView({
 							<Tabs.Tab value="robot">{t("robotTab")}</Tabs.Tab>
 						</Tabs.List>
 					</Tabs.Root>
-					<div className={styles.panel}>
+					<div
+						aria-label={activeTab === "chat" ? t("chat") : activeTab === "games" ? t("games") : t("robotTab")}
+						className={styles.panel}
+						role="tabpanel"
+					>
 						{activeTab === "chat" ? (
 							<div className={styles.chat}>{chatNode}</div>
 						) : activeTab === "games" ? (
@@ -164,7 +178,13 @@ export function ParentView({
 								<Tabs.Tab value="robot">{t("robotTab")}</Tabs.Tab>
 							</Tabs.List>
 						</Tabs.Root>
-						<div className={styles.panel}>{sideTab === "games" ? gamesNode : robotNode}</div>
+						<div
+							aria-label={sideTab === "games" ? t("games") : t("robotTab")}
+							className={styles.panel}
+							role="tabpanel"
+						>
+							{sideTab === "games" ? gamesNode : robotNode}
+						</div>
 					</div>
 				</div>
 			)}

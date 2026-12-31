@@ -305,7 +305,7 @@ describe("N-Lab dynamic quotas, atomic saveGame guard, Auto-Improve & Surprise M
 		await k.host.root(async (ctx) => {
 			const ref = await ctx.get(RobotKind.contract, { workspace: k.pi, thing: r1 });
 			const build = withTicks(ref, "build")!;
-			const play = withTicks(ref, "play")!;
+			const participate = withTicks(ref, "participate")!;
 
 			// 1. saveGame rejects SyntaxError
 			await assert.rejects(
@@ -345,7 +345,7 @@ requestAnimationFrame(() => render([]));
 			);
 
 			// 3. Report a runtime error and verify proposeUpgrade refuses to ship a broken upgrade to the kid!
-			await play.reportErrors(
+			await participate.reportErrors(
 				{ game: gameId, errors: ["ReferenceError: Cannot access 'timeSec' before initialization"] },
 				ctx,
 			);
@@ -434,7 +434,7 @@ requestAnimationFrame(() => render([]));
 		await k.holding(kidOnly, k.pi, studio, async (ref, ctx) => {
 			await assert.rejects(
 				ref.reportProviderError!({ detail: "global spoof" }, ctx),
-				/requires configure permission/i,
+				/requires root Studio manage permission/i,
 			);
 		});
 
@@ -656,5 +656,324 @@ requestAnimationFrame(() => render([]));
 		const kAfter = overnightWindowKey("UTC", 23, new Date("2026-05-11T00:15:00Z"));
 		assert.equal(kBefore, "2026-05-10@23");
 		assert.equal(kAfter, "2026-05-10@23");
+	});
+
+	it("restricts mutating show and reportErrors on RobotKind to participate (not viewer)", async () => {
+		const kr = await kindServer({ name: arcadePlugin.name, root: ROOT, server: arcadeServer }, RobotKind, context);
+		try {
+			const r1 = await kr.host.root(async (ctx) => {
+				const ws = await ctx.get(Workspace, { workspace: kr.pi });
+				const made = await ws.makeThing!(
+					{
+						kind: RobotKind.name,
+						name: "Byte",
+						input: {
+							robot: "Byte",
+							child: "Ada",
+							age: 8,
+							language: "en",
+							spokenRobotName: "",
+							theme: "cyber",
+							voice: null,
+							listenPauseSec: 1.4,
+							dailyNewGamesLimit: null,
+							sources: [],
+							model: null,
+						},
+					},
+					ctx,
+				);
+				return made.thing as RobotId;
+			}, context);
+			const viewerUser = await kr.person("ViewerUser");
+			const partUser = await kr.person("PartUser");
+			await kr.role(kr.pi, r1, { kind: "person", person: viewerUser.person }, "viewer");
+			await kr.role(kr.pi, r1, { kind: "person", person: partUser.person }, "participant");
+
+			await kr.holding(viewerUser, kr.pi, r1, async (ref) => {
+				assert.ok(ref.gameUrl !== undefined);
+				assert.equal(ref.show, undefined, "Viewer must not receive mutating show");
+				assert.equal(ref.reportErrors, undefined, "Viewer must not receive mutating reportErrors");
+			});
+			await kr.holding(partUser, kr.pi, r1, async (ref) => {
+				assert.ok(ref.show !== undefined, "Participant must receive show");
+				assert.ok(ref.reportErrors !== undefined, "Participant must receive reportErrors");
+			});
+		} finally {
+			await kr.close();
+		}
+	});
+
+	it("enforces security & reliability fixes: blocklist redaction, root-admin gating, live stream isolation, hideGame showing, surprise close, and overnight rollback/idempotency", async () => {
+		const studio = await seededStudio();
+		const r1 = await createRobot("Ada", "Byte", 8, "cyber");
+		const r2 = await createRobot("Milo", "Nova", 11, "celestial");
+
+		const viewerUser = await k.person("ViewerUser");
+		const participantUser = await k.person("ParticipantUser");
+		const editorUser = await k.person("EditorUser");
+		const adminNoR2 = await k.person("AdminNoR2");
+		const rootAdmin = await k.person("RootAdmin");
+
+		await k.role(k.pi, studio, { kind: "person", person: viewerUser.person }, "viewer");
+		await k.role(k.pi, r1, { kind: "person", person: viewerUser.person }, "viewer");
+		await k.role(k.pi, studio, { kind: "person", person: participantUser.person }, "participant");
+		await k.role(k.pi, r1, { kind: "person", person: participantUser.person }, "participant");
+		await k.role(k.pi, studio, { kind: "person", person: editorUser.person }, "editor");
+		await k.role(k.pi, r1, { kind: "person", person: editorUser.person }, "editor");
+		// adminNoR2 has manage on Studio + admin on r1, but ZERO access on r2 (unset k.person's default workspace editor role!)
+		await k.role(k.pi, k.pi, { kind: "person", person: adminNoR2.person }, undefined);
+		await k.role(k.pi, studio, { kind: "person", person: adminNoR2.person }, "admin");
+		await k.role(k.pi, r1, { kind: "person", person: adminNoR2.person }, "admin");
+		await k.role(k.pi, studio, { kind: "person", person: rootAdmin.person }, "admin");
+		await k.role(k.pi, r1, { kind: "person", person: rootAdmin.person }, "admin");
+		await k.role(k.pi, r2, { kind: "person", person: rootAdmin.person }, "admin");
+
+		// 1. Remove canSeeAllLabs bypass: adminNoR2 sees r1 ideas ONLY on live stream (never r2!)
+		await k.holding(rootAdmin, k.pi, studio, async (ref, ctx) => {
+			await ref.updateSettings!(
+				{
+					privacyBlocklist: ["TopSecretWord"],
+					sidecars: { assetApiUrl: "http://127.0.0.1:8012/api", assetBaseUrl: "/assets" },
+				},
+				ctx,
+			);
+			await ref.addIdea!({ robot: r1, title: "Visible R1 Idea" }, ctx);
+			await ref.addIdea!({ robot: r2, title: "Hidden R2 Idea" }, ctx);
+		});
+		await k.holding(adminNoR2, k.pi, studio, async (ref, ctx) => {
+			const w = await ref.ideas!.watch(ctx);
+			try {
+				assert.ok(w.value.rows.some((i) => i.title === "Visible R1 Idea"));
+				assert.ok(
+					!w.value.rows.some((i) => i.title === "Hidden R2 Idea"),
+					"Live streams must enforce per-robot play ticks without canSeeAllLabs bypass",
+				);
+			} finally {
+				await w.stop();
+			}
+		});
+
+		// 2. Editor (configure, NOT root manage) gets redacted sensitive settings & cannot clear studio-wide alerts
+		await k.holding(rootAdmin, k.pi, studio, async (ref, ctx) => {
+			await ref.reportProviderError!({ detail: "HTTP 503 outage" }, ctx);
+		});
+		await k.holding(editorUser, k.pi, studio, async (ref, ctx) => {
+			const snap = await ref.snapshot!({}, ctx);
+			assert.deepEqual(snap.settings.privacyBlocklist, [], "Editor must not read global privacyBlocklist");
+			assert.equal(snap.settings.sidecars.assetApiUrl, "", "Editor must not read internal assetApiUrl");
+			await assert.rejects(ref.clearHealthAlert!({}, ctx), /requires root Studio manage permission/i);
+			await assert.rejects(
+				ref.reportProviderError!({ detail: "spoofed studio alert" }, ctx),
+				/requires root Studio manage permission/i,
+			);
+		});
+
+		// 3. Blocklist extraction oracle blocked for Viewer & Participant, and Audits.findings never stores raw terms
+		const leakHtml = VALID_GAME_HTML.replace("Cosmic Bounce", "TopSecretWord Quest");
+		await k.holding(viewerUser, k.pi, studio, async (ref, ctx) => {
+			const res = await ref.auditHtml!({ html: leakHtml }, ctx);
+			assert.ok(res.privacyLeaks.length > 0);
+			assert.ok(
+				!res.privacyLeaks.some((l) => l.includes("TopSecretWord")),
+				"Viewer must not be able to extract raw privacyBlocklist terms via auditHtml",
+			);
+			const exp = await ref.prepareExport!({ slug: "quest", html: leakHtml }, ctx);
+			assert.equal(exp.ok, false);
+			assert.ok(!exp.privacyLeaks.some((l) => l.includes("TopSecretWord")));
+		});
+		await k.holding(participantUser, k.pi, studio, async (ref, ctx) => {
+			const auditRow = await ref.recordAudit!({ robot: r1, gameTitle: "Quest", html: leakHtml }, ctx);
+			assert.ok(auditRow.findings.length > 0);
+			assert.ok(
+				!auditRow.findings.some((f) => f.includes("TopSecretWord")),
+				"Audits.findings must never persist raw personal blocklist terms",
+			);
+		});
+
+		// 4. `hideGame(hidden: true)` clears `showing`; `saveGame` closes active surprise; `forgeSprite` rejects size 18
+		let g1!: GameId;
+		let g2!: GameId;
+		await k.holding(rootAdmin, k.pi, studio, async (ref, ctx) => {
+			await assert.rejects(
+				ref.forgeSprite!({ kind: "autotile", size: 18 as never, material: "moss", seed: 1 }, ctx),
+			);
+			const surp = await ref.triggerSurprise!({ robot: r1, twist: "space cats" }, ctx);
+			assert.equal(surp.status, "pending");
+		});
+		await k.host.root(async (ctx) => {
+			const ref = await ctx.get(RobotKind.contract, { workspace: k.pi, thing: r1 });
+			const build = withTicks(ref, "build")!;
+			const cfg = withTicks(ref, "configure")!;
+			g1 = (await build.saveGame({ title: "Space Cats", emoji: "🐱", html: VALID_GAME_HTML }, ctx)).game;
+			g2 = (
+				await build.saveGame(
+					{ title: "Moon Hop", emoji: "🌙", html: VALID_GAME_HTML.replace("Cosmic Bounce", "Moon Hop") },
+					ctx,
+				)
+			).game;
+			await cfg.show({ game: g1 }, ctx);
+			await cfg.hideGame({ game: g1, hidden: true }, ctx);
+			const store = await ctx.get(ArcadeStore, {});
+			const rRow = (await store.robots.one.page({ robot: r1 }, 1, ctx)).items[0]!;
+			assert.equal(rRow.showing, "", "hideGame(hidden: true) must clear robots.showing");
+			const sRows = (await store.surprises.ofStudio.page({ studio }, 20, ctx)).items;
+			const catSurp = sRows.find((s) => s.twist === "space cats");
+			assert.equal(catSurp?.status, "done", "saveGame must close active surprise");
+
+			// Concurrent atomic patchRobotSettings merges non-overlapping fields cleanly
+			await Promise.all([cfg.setSettings({ age: 9 }, ctx), cfg.setSettings({ theme: "forest" }, ctx)]);
+			const afterPatch = (await store.robots.one.page({ robot: r1 }, 1, ctx)).items[0]!.settings;
+			assert.equal(afterPatch.age, 9);
+			assert.equal(afterPatch.theme, "forest");
+		}, context);
+
+		// 5. Overnight atomicity: max-1-per-robot claim, no-op proposeUpgrade rejected, watchdog guard & snapshot restore, idempotent Revert after undoGame
+		await k.host.root(async (ctx) => {
+			const store = await ctx.get(ArcadeStore, {});
+			await store.hideGame({ robot: r1, game: g1, hidden: false }, ctx);
+			await store.setAutoImprove({ robot: r1, game: g1, enabled: true, tags: ["cats"] }, ctx);
+			await store.setAutoImprove({ robot: r1, game: g2, enabled: true, tags: ["moon"] }, ctx);
+
+			const c1 = await store.claimOvernightRun({ studio, robot: r1, game: g1, windowKey: "2026-06-01@03" }, ctx);
+			assert.equal(c1.claimed, true);
+			// Second game on same robot must be refused while g1 is dispatched
+			const c2 = await store.claimOvernightRun({ studio, robot: r1, game: g2, windowKey: "2026-06-01@03" }, ctx);
+			assert.equal(c2.claimed, false);
+			assert.match(c2.reason, /already in flight/i);
+
+			// No-op proposeUpgrade (game unchanged vs overnight snapshot) MUST be rejected!
+			await assert.rejects(
+				store.proposeUpgrade(
+					{
+						studio,
+						robot: r1,
+						game: g1,
+						gameTitle: "Space Cats",
+						featureTitle: "No-op",
+						featureSummary: "Nothing changed.",
+						featureTags: ["noop"],
+					},
+					ctx,
+				),
+				/no changes detected/i,
+			);
+
+			// Partial edit then atomic failed abort restores original HTML!
+			await store.editGame(
+				{ robot: r1, game: g1, oldText: "function loop()", newText: "// partial-edit\nfunction loop()" },
+				ctx,
+			);
+			const aborted = await store.recordOvernightRun(
+				{
+					robot: r1,
+					game: g1,
+					dateKey: "2026-06-01@03",
+					outcome: "failed_error",
+					note: "aborted",
+					disarm: true,
+					onlyIfDispatched: true,
+					restoreSnapshot: true,
+				},
+				ctx,
+			);
+			assert.equal(aborted, true);
+			const restoredPage = (await store.page({ robot: r1, game: g1 }, ctx))!;
+			assert.equal(restoredPage.html, VALID_GAME_HTML, "Failed overnight run must atomically restore snapshot");
+
+			// Re-arm, claim, edit, propose, then kid runs undoGame -> decideUpgrade(keep: false) stays idempotent!
+			await store.setAutoImprove({ robot: r1, game: g1, enabled: true, tags: ["cats"] }, ctx);
+			const c3 = await store.claimOvernightRun({ studio, robot: r1, game: g1, windowKey: "2026-06-02@03" }, ctx);
+			assert.equal(c3.claimed, true);
+			await store.editGame(
+				{ robot: r1, game: g1, oldText: "function loop()", newText: "// jetpack\nfunction loop()" },
+				ctx,
+			);
+			const upg = await store.proposeUpgrade(
+				{
+					studio,
+					robot: r1,
+					game: g1,
+					gameTitle: "Space Cats",
+					featureTitle: "Jetpack",
+					featureSummary: "Adds jetpack boost.",
+					featureTags: ["jetpack"],
+				},
+				ctx,
+			);
+			// Stale watchdog firing AFTER proposeUpgrade MUST NOT clobber "succeeded" outcome!
+			const clobbered = await store.recordOvernightRun(
+				{
+					robot: r1,
+					game: g1,
+					dateKey: "2026-06-02@03",
+					outcome: "failed_error",
+					note: "stale watchdog",
+					disarm: true,
+					onlyIfDispatched: true,
+					restoreSnapshot: true,
+				},
+				ctx,
+			);
+			assert.equal(clobbered, false);
+
+			// Kid already ran undoGame back to beforeHtml -> Revert must succeed idempotently!
+			await store.undoGame({ robot: r1, game: g1 }, ctx);
+			const reverted = await store.decideUpgrade({ studio, robot: r1, upgrade: upg.upgrade, keep: false }, ctx);
+			assert.equal(reverted.status, "reverted");
+		}, context);
+
+		// 6. Respect Studio `strictSandboxGuard: false` in `store.editGame` and `proposeUpgrade`
+		await k.holding(rootAdmin, k.pi, studio, async (ref, ctx) => {
+			await ref.updateSettings!({ strictSandboxGuard: false }, ctx);
+		});
+		await k.host.root(async (ctx) => {
+			const store = await ctx.get(ArcadeStore, {});
+			await store.editGame(
+				{ robot: r1, game: g1, oldText: "function loop()", newText: "const ls = localStorage;\nfunction loop()" },
+				ctx,
+			);
+		}, context);
+		await k.holding(rootAdmin, k.pi, studio, async (ref, ctx) => {
+			const u = await ref.proposeUpgrade!(
+				{
+					robot: r1,
+					game: g1,
+					gameTitle: "Space Cats",
+					featureTitle: "Local Save",
+					featureSummary: "Allowed when strictSandboxGuard is false.",
+					featureTags: ["save"],
+				},
+				ctx,
+			);
+			assert.equal(u.status, "pending");
+		});
+
+		// 7. Reject ASCII control characters in child / robot names
+		await k.host.root(async (ctx) => {
+			const ws = await ctx.get(Workspace, { workspace: k.pi });
+			await assert.rejects(
+				ws.makeThing!(
+					{
+						kind: RobotKind.name,
+						name: "BadBot",
+						input: {
+							robot: "Bad\nBot",
+							child: "Ada",
+							age: 8,
+							language: "en",
+							spokenRobotName: "",
+							theme: "cyber",
+							voice: null,
+							listenPauseSec: 1.4,
+							dailyNewGamesLimit: null,
+							sources: [],
+							model: null,
+						},
+					},
+					ctx,
+				),
+			);
+		}, context);
 	});
 });

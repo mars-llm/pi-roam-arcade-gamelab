@@ -63,7 +63,7 @@ Arcade GameLab solves this inside [Pi Roam](https://github.com/earendil-works/pi
 
 1. **Create a lab in 30 seconds:** Open **Arcade GameLab** from Pi Home and click **New GameLab**. Enter a child name, age, language (`en`, `de`, `es`, or `ja`), robot name, and theme (`auto`, `cyber`, `celestial`, `classic`, `forest`, or `ocean`). Leave the speech fields blank to start in typing-first mode.
 2. **Build from an idea or hit Surprise me!:** Open the Child Screen (`~child`) on a tablet, Chromebook, or desktop (installable as a Progressive Web App). The child types an idea or taps **Surprise me!** to let the robot pitch and build a fresh game based on observed tastes.
-3. **Arm one overnight feature:** On any game card, the child taps **Night Extra**. During the configured overnight window, the robot adds one focused feature, snapshots the previous HTML in SQLite, verifies the new build, and disarms the toggle automatically so it never loops.
+3. **Arm one overnight feature:** Open the **Your Games** drawer and tap **Night Extra** on any game. During the configured overnight window, the robot adds one focused feature, snapshots the previous HTML in SQLite, verifies the new build, and disarms the toggle automatically so it never loops.
 4. **Try, Keep, or Revert the next morning:** When the child opens the lab, the upgrade banner lets them **Try first**, **Keep it**, or **Change back** with one tap. Reverting restores the exact pre-upgrade snapshot unless the child already made newer edits.
 5. **Share a game offline with friends:** In Parent View (`~games`), open a game menu and choose **Export offline HTML**. The server verifies privacy rules, bundles the embedded Pixel Forge runtime and assets into one standalone `.html` file, and adds a clean **Download Game** button for friends.
 
@@ -104,8 +104,8 @@ Copy `.env.example` to `.env` if you want local test or privacy-scanner override
 
 | Role | `Studio` | `Robot` (Lab) | `Speech` |
 | --- | --- | --- | --- |
-| **Viewer** | Read accessible labs, quotas, upgrades, preferences, HTML audit, and export preview | Read profile and games, play and open/close games (`show`), report errors, join voice stream | Read speech URL and token status |
-| **Participant** | Trigger `Surprise Me`, toggle `Auto-Improve`, keep/revert upgrades, record ideas/preferences/audits, report lab errors (scoped to labs with `participate` on `Robot`), forge sprites, and propose upgrades (requires `build` on `Robot`) | Play and interact in the lab (`participate`); save, edit, and undo games (`build` for robot agents and editors) | Read speech URL and token status |
+| **Viewer** | Read accessible labs, quotas, upgrades, preferences, HTML audit, and export preview | Read profile and games, play games locally (`gameUrl`), join read-only voice stream | Read speech URL and token status |
+| **Participant** | Trigger `Surprise Me`, toggle `Auto-Improve`, keep/revert upgrades, record ideas/preferences/audits, report lab errors (scoped to labs with `participate` on `Robot`), forge sprites, and propose upgrades (requires `build` on `Robot`) | Play and interact in the lab (`participate`: `show`, `reportErrors`, voice audio); save, edit, and undo games (`build` for robot agents and editors) | Read speech URL and token status |
 | **Editor** | Grant `+1` bonus slot, run overnight upgrades, apply model routing, reset lab context, and clear lab alerts (scoped to labs with `configure` on `Robot`) | Rename, hide, and delete games; configure lab settings; use ParentView and offline export | Read speech URL and token status |
 | **Admin** | All Editor permissions, plus update Studio settings, delete ideas, and read multi-lab Studio streams | All Editor permissions, plus member and role management | Configure speech URL, token, and voice previews |
 
@@ -132,12 +132,12 @@ Standalone Pi Roam plugin (`arcade.gamelab`) providing multi-lab HTML5 game crea
 
 ```text
 pi-roam-arcade-gamelab/
-├── assets/               # Release SVG logo (assets/logo.svg) and synthetic UI screenshots (assets/screenshots/)
+├── assets/               # logo.svg, libs/ (gamelab-kit.min.js), svg-arcade/, templates/, screenshots/
 ├── pixel-forge/          # C99 SIMD128 kernel, QAT-INT4 weights, MODEL_CARD.md
-├── scripts/              # build-wasm.sh, build-pixel-forge.mjs, check-privacy-hygiene.mjs
+├── scripts/              # build-wasm.sh, build-pixel-forge.mjs, check-privacy-hygiene.mjs, generate-svg-arcade.py, train-brains.mjs
 ├── server/               # Server handlers: things-lab, thing-studio, http-routes, http-utils, automation, external-assets
 ├── store/                # Chord SQLite schema (14 tables), mappers, robots-games, studio mutations
-├── test/                 # 63 unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
+├── test/                 # Unit, server, worker, audit, i18n, validator, voice, and Pixel Forge tests
 │   └── page/             # 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ├── voice/                # Client VoiceEngine, 16 kHz Butterworth barge-in DSP, PCM playback, instant reaction cache
 ├── contract.ts           # Shared Chord schemas, ticks, and constants
@@ -159,7 +159,7 @@ flowchart LR
 ```
 
 - **Entry points**: `plugin.ts` (manifest contract), `server.ts` (server facet), `store.ts` (SQLite store), `web.tsx` (React UI facet), `worker.ts` (agent tools).
-- **Data flow**: UI and worker tools call Chord things (`RobotKind`, `StudioKind`, `SpeechKind`). Server handlers enforce per-lab authorization and V8/TDZ validation before writing to SQLite (`ArcadeStore`). `GameFrame` renders games from `/x/arcade.gamelab/game/:workspace/:robot/:game` inside an opaque-origin sandboxed iframe with CSP injected into `<head>`.
+- **Data flow**: UI and worker tools call Chord things (`RobotKind`, `StudioKind`, `SpeechKind`). Server handlers enforce per-lab authorization and V8/TDZ validation before writing to SQLite (`ArcadeStore`). `GameFrame` renders games from `/x/arcade.gamelab/game/:workspace/:robot/:game` inside an opaque-origin sandboxed iframe with an HTTP `Content-Security-Policy` response header (while offline HTML exports inject a strict `<meta>` CSP into `<head>`).
 - **External interfaces**: Optional `sts-server` WebSocket bridge (`/x/arcade.gamelab/voice/...`), optional asset catalog HTTP API (`sidecars.assetApiUrl`), public Pixel Forge routes (`/x/arcade.gamelab/forge/*`), and signed dynamic PWA manifest (`/x/arcade.gamelab/manifest/:workspace/:robot`).
 
 ### Setup, Lint, and Test Commands
@@ -170,7 +170,7 @@ npm run format           # Format code with Biome
 npm run check            # TypeScript + Biome (zero warnings) + pi-roam plugin check
 npm run check:privacy    # Scan tracked files for private hosts, IPs, paths, secrets, and auto-learned store names
 npm run check:licenses   # Audit production dependency licenses
-npm test                 # Run 63 unit, server, worker, audit, voice, and Pixel Forge tests
+npm test                 # Run unit, server, worker, audit, voice, and Pixel Forge tests
 npm run test:page        # Run 3 real-Chromium Pi Roam 1.12 openPage browser tests
 ./scripts/build-wasm.sh  # Rebuild pixel-forge/*.wasm and regenerate pixel-forge-data.ts
 ```

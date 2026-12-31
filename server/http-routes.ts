@@ -18,11 +18,16 @@ import { Http, type HttpRequest, type HttpResponse } from "@earendil-works/pi-ro
 import {
 	escapeHtmlText,
 	escapeRegExp,
+	findTagEnd,
 	injectDownloadButton,
+	injectIntoHead,
 	isSafeAssetBaseUrl,
+	OFFLINE_CSP_META,
 	safeLocalAssetRel,
 	scanPrivacyLeaks,
+	skipHtmlComment,
 	slugifyGameTitle,
+	stripCspAndRefreshMeta,
 	stripMetadataForExport,
 } from "../audit.ts";
 import {
@@ -62,89 +67,283 @@ const STORAGE_SHIM_BODY =
 
 const STORAGE_SHIM_SCRIPT = `<script>(function(){${STORAGE_SHIM_BODY}})();</script>`;
 
-function relayScriptFor(origin: string, forgeDataMap: Readonly<Record<string, string>> = {}): string {
+export function relayScriptFor(origin: string, forgeDataMap: Readonly<Record<string, string>> = {}): string {
 	const safeOrigin = JSON.stringify(origin).replaceAll("<", "\\u003c");
 	// Resolve `/x/arcade.gamelab/forge/pf-*.png` directly from server-inlined data URIs inside opaque-origin
 	// (`sandbox allow-scripts`) iframes so Chrome never sends `Sec-Fetch-Site: cross-site` to Pi Roam's HTTP router
 	// (which rejects cross-site plugin fetches with 403 / ERR_BLOCKED_BY_ORB).
 	const safeForgeMap = JSON.stringify(forgeDataMap).replaceAll("<", "\\u003c").replaceAll("-->", "--\\>");
-	const forgeImgShim = `(function(){var F=${safeForgeMap};var R=function(v){if(typeof v!=="string")return v;var i=v.indexOf("${FORGE_PATH}/");if(i===-1)return v;var k=v.slice(i);return Object.prototype.hasOwnProperty.call(F,k)?F[k]:v;};var d=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,"src");if(d&&d.set){Object.defineProperty(HTMLImageElement.prototype,"src",{set:function(v){if(typeof v==="string"&&v.indexOf("${FORGE_PATH}/")!==-1){this.removeAttribute("crossorigin");v=R(v);}d.set.call(this,v);},get:d.get});}var sa=HTMLImageElement.prototype.setAttribute;if(sa){HTMLImageElement.prototype.setAttribute=function(n,v){if(typeof n==="string"&&n.toLowerCase()==="src"&&typeof v==="string"&&v.indexOf("${FORGE_PATH}/")!==-1){this.removeAttribute("crossorigin");v=R(v);}return sa.call(this,n,v);};}})();`;
+	const forgePathLower = FORGE_PATH.toLowerCase();
+	const forgeImgShim = `(function(){var F=${safeForgeMap};var P="${forgePathLower}/";var R=function(v){if(typeof v!=="string")return v;var low=v.toLowerCase();var i=low.indexOf(P);if(i===-1)return v;var k=low.slice(i).split(/[?#]/,1)[0];return Object.prototype.hasOwnProperty.call(F,k)?F[k]:v;};var d=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,"src");if(d&&d.set){Object.defineProperty(HTMLImageElement.prototype,"src",{set:function(v){if(typeof v==="string"&&v.toLowerCase().indexOf(P)!==-1){this.removeAttribute("crossorigin");v=R(v);}d.set.call(this,v);},get:d.get});}var sa=HTMLImageElement.prototype.setAttribute;if(sa){HTMLImageElement.prototype.setAttribute=function(n,v){if(typeof n==="string"&&n.toLowerCase()==="src"&&typeof v==="string"&&v.toLowerCase().indexOf(P)!==-1){this.removeAttribute("crossorigin");v=R(v);}return sa.call(this,n,v);};}})();`;
 	return `<script>(function(){${STORAGE_SHIM_BODY}${forgeImgShim}var O=${safeOrigin},q=[],t=0;function send(){t=0;if(!q.length)return;try{parent.postMessage({"${GAME_MESSAGE}":"errors",errors:q.splice(0)},O);}catch(e){}}function push(m){if(q.length<20)q.push(String(m).slice(0,2000));if(!t)t=setTimeout(send,200);}window.addEventListener("error",function(e){push((e.message||"Error")+(e.lineno?" (line "+e.lineno+")":""));});window.addEventListener("unhandledrejection",function(e){push("Unhandled promise: "+(e.reason&&e.reason.message||e.reason));});window.addEventListener("keydown",function(e){if(e.key==="Escape"){try{parent.postMessage({"${GAME_MESSAGE}":"exit"},O);}catch(_){}}});})();</script>`;
 }
-
-const OFFLINE_CSP_META =
-	"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline' data:; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none';\">";
 
 const FONT_ONLY_HOSTS = new Set(["fonts.googleapis.com", "fonts.gstatic.com"]);
 
 const APP_ICON_SVG =
 	'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160"><rect x="12" y="16" width="136" height="132" rx="28" fill="#1e1b4b" stroke="#6366f1" stroke-width="6"/><rect x="76" y="4" width="8" height="16" rx="4" fill="#6366f1"/><circle cx="80" cy="8" r="7" fill="#fbbf24"/><rect x="28" y="38" width="104" height="58" rx="16" fill="#0f172a" stroke="#312e81" stroke-width="3"/><rect x="46" y="54" width="22" height="26" rx="6" fill="#22d3ee"/><rect x="92" y="54" width="22" height="26" rx="6" fill="#22d3ee"/><rect x="52" y="59" width="6" height="6" rx="2" fill="#f8fafc"/><rect x="98" y="59" width="6" height="6" rx="2" fill="#f8fafc"/><rect x="44" y="110" width="24" height="8" rx="3" fill="#6366f1"/><rect x="52" y="102" width="8" height="24" rx="3" fill="#6366f1"/><circle cx="102" cy="114" r="7" fill="#22d3ee"/><circle cx="120" cy="108" r="7" fill="#fbbf24"/></svg>';
 
-/**
- * Linear O(N) `<head>` injector that skips HTML comments, `<title>`, `<noscript>`, `<template>`, `<script>`, and `<style>`
- * raw/RCDATA bodies so literal `<head>` text inside `<title>My <head> game</title>` can never swallow `OFFLINE_CSP_META`.
- */
-function injectIntoHead(html: string, snippet: string): string {
-	const lower = html.toLowerCase();
+const MAX_LIVE_FORGE_PNGS = 128;
+
+const STATIC_FORGE_ATTR_RE = new RegExp(
+	`(\\bsrc\\s*=\\s*)(["'])(?:https?:\\/\\/[^"'\\s<>]{1,256})?${escapeRegExp(FORGE_PATH)}\\/pf-([0-9a-f]{16})\\.png(?:[?#][^"'\\s<>]{0,256})?\\2`,
+	"gi",
+);
+const STATIC_FORGE_CSS_RE = new RegExp(
+	`(\\burl\\(\\s*)(["']?)(?:https?:\\/\\/[^"'\\s)<>]{1,256})?${escapeRegExp(FORGE_PATH)}\\/pf-([0-9a-f]{16})\\.png(?:[?#][^"'\\s)<>]{0,256})?\\2(\\s*\\))`,
+	"gi",
+);
+const FORGE_RUNTIME_SRC_RE = new RegExp(
+	`^(?:https?:\\/\\/[^"'\\s]+)?${escapeRegExp(FORGE_PATH)}\\/pixel-forge\\.min\\.js(?:\\?[^"'#]*)?(?:#[^"']*)?$`,
+	"i",
+);
+const FORGE_EXPORT_SRC_RE = new RegExp(
+	`(?:^|[^"'\\s])${escapeRegExp(FORGE_PATH)}\\/pixel-forge\\.min\\.js(?:\\?[^"'#]*)?(?:#[^"']*)?$`,
+	"i",
+);
+
+/** Escapes `</script` and `<!--` per WHATWG HTML5 script-data restrictions before inlining JS into `<script>`. */
+export function escapeInlineJs(js: string): string {
+	return js.replace(/<\/script/gi, "<\\/script").replaceAll("<!--", "<\\!--");
+}
+
+function isAsciiSpace(c: number): boolean {
+	return c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+}
+
+function isTagBoundary(c: number): boolean {
+	return Number.isNaN(c) || isAsciiSpace(c) || c === 47 || c === 62;
+}
+
+/** Quote-aware O(N) attribute reader on a single opening HTML tag (ignores `data-src` when reading `src`). */
+function readTagAttr(openTag: string, targetName: string): string | null {
+	const n = openTag.length;
+	const target = targetName.toLowerCase();
+	let i = 1;
+	// Skip tag name
+	while (
+		i < n &&
+		!isAsciiSpace(openTag.charCodeAt(i)) &&
+		openTag.charCodeAt(i) !== 47 &&
+		openTag.charCodeAt(i) !== 62
+	) {
+		i++;
+	}
+	while (i < n) {
+		while (i < n && (isAsciiSpace(openTag.charCodeAt(i)) || openTag.charCodeAt(i) === 47)) i++;
+		if (i >= n || openTag.charCodeAt(i) === 62) break;
+		const nameStart = i;
+		while (
+			i < n &&
+			!isAsciiSpace(openTag.charCodeAt(i)) &&
+			openTag.charCodeAt(i) !== 61 &&
+			openTag.charCodeAt(i) !== 47 &&
+			openTag.charCodeAt(i) !== 62
+		) {
+			i++;
+		}
+		const attrName = openTag.slice(nameStart, i).toLowerCase();
+		while (i < n && isAsciiSpace(openTag.charCodeAt(i))) i++;
+		let value: string | null = null;
+		if (i < n && openTag.charCodeAt(i) === 61) {
+			i++;
+			while (i < n && isAsciiSpace(openTag.charCodeAt(i))) i++;
+			if (i < n) {
+				const q = openTag.charCodeAt(i);
+				if (q === 34 || q === 39) {
+					const endQ = openTag.indexOf(q === 34 ? '"' : "'", i + 1);
+					if (endQ < 0) break;
+					value = openTag.slice(i + 1, endQ);
+					i = endQ + 1;
+				} else {
+					const valStart = i;
+					while (i < n && !isAsciiSpace(openTag.charCodeAt(i)) && openTag.charCodeAt(i) !== 62) i++;
+					value = openTag.slice(valStart, i);
+				}
+			}
+		}
+		if (attrName === target && value !== null) return value;
+	}
+	return null;
+}
+
+const RAW_HTML_BLOCKS = ["script", "style", "textarea", "title", "xmp"] as const;
+
+function skipRawBlock(html: string, lower: string, lt: number, exceptTag?: string): number {
 	const n = html.length;
-	const RAW_SKIP = ["title", "noscript", "template", "script", "style"];
+	for (const tag of RAW_HTML_BLOCKS) {
+		if (tag === exceptTag) continue;
+		if (!lower.startsWith(`<${tag}`, lt)) continue;
+		if (!isTagBoundary(lower.charCodeAt(lt + 1 + tag.length))) continue;
+		const openEnd = findTagEnd(html, lt);
+		if (openEnd < 0) return n;
+		const closeNeedle = `</${tag}`;
+		let search = openEnd + 1;
+		while (search < n) {
+			const closeIdx = lower.indexOf(closeNeedle, search);
+			if (closeIdx < 0) return n;
+			if (isTagBoundary(lower.charCodeAt(closeIdx + closeNeedle.length))) {
+				const closeGt = html.indexOf(">", closeIdx + closeNeedle.length);
+				return closeGt >= 0 ? closeGt + 1 : n;
+			}
+			search = closeIdx + closeNeedle.length;
+		}
+		return n;
+	}
+	return -1;
+}
+
+/**
+ * Linear O(N) quote-aware `<script src="...">\s*</script>` replacer (zero ReDoS at 512 KB).
+ * Skips HTML comments and non-script raw blocks (`<style>`, `<textarea>`, `<title>`, `<xmp>`).
+ */
+export function replaceExternalScriptTags(
+	html: string,
+	matchSrc: (src: string) => boolean,
+	buildReplacement: () => string,
+	maxBytes?: number,
+): { readonly html: string; readonly replaced: number; readonly overflowed: boolean } {
+	const n = html.length;
+	const lower = html.toLowerCase();
+	const out: string[] = [];
 	let pos = 0;
+	let last = 0;
+	let replaced = 0;
+	let cachedRepl: string | null = null;
+	let projectedBytes = maxBytes !== undefined ? Buffer.byteLength(html, "utf8") : 0;
 
 	while (pos < n) {
-		const lt = lower.indexOf("<", pos);
+		const lt = html.indexOf("<", pos);
 		if (lt < 0) break;
 		if (lower.startsWith("<!--", lt)) {
-			const endStd = lower.indexOf("-->", lt + 4);
-			const endBang = lower.indexOf("--!>", lt + 4);
-			const end = endStd >= 0 && (endBang < 0 || endStd <= endBang) ? endStd + 3 : endBang >= 0 ? endBang + 4 : -1;
+			const end = skipHtmlComment(html, lt);
 			if (end < 0) break;
 			pos = end;
 			continue;
 		}
-		if (lower.startsWith("<head", lt)) {
-			const after = lower.charCodeAt(lt + 5);
-			if (after <= 32 || after === 62 || after === 47) {
-				const gt = html.indexOf(">", lt + 5);
-				if (gt >= 0) {
-					return `${html.slice(0, gt + 1)}\n${snippet}${html.slice(gt + 1)}`;
-				}
-				break;
-			}
-		}
-		// Skip RCDATA/raw elements whose text could contain a literal `<head>` string
-		let skippedRaw = false;
-		for (const tag of RAW_SKIP) {
-			if (lower.startsWith(`<${tag}`, lt)) {
-				const after = lower.charCodeAt(lt + 1 + tag.length);
-				if (after <= 32 || after === 62 || after === 47) {
-					const openEnd = html.indexOf(">", lt + 1 + tag.length);
-					if (openEnd < 0) {
-						pos = n;
-						skippedRaw = true;
-						break;
-					}
-					const closeIdx = lower.indexOf(`</${tag}`, openEnd + 1);
-					const closeEnd = closeIdx >= 0 ? html.indexOf(">", closeIdx + 2 + tag.length) : -1;
-					pos = closeEnd >= 0 ? closeEnd + 1 : n;
-					skippedRaw = true;
+		if (lower.startsWith("<script", lt) && isTagBoundary(lower.charCodeAt(lt + 7))) {
+			const openEnd = findTagEnd(html, lt);
+			if (openEnd < 0) break;
+			let search = openEnd + 1;
+			let closeIdx = -1;
+			let closeGt = -1;
+			while (search < n) {
+				const idx = lower.indexOf("</script", search);
+				if (idx < 0) break;
+				if (isTagBoundary(lower.charCodeAt(idx + 8))) {
+					closeIdx = idx;
+					closeGt = html.indexOf(">", idx + 8);
 					break;
 				}
+				search = idx + 8;
 			}
+			if (closeIdx < 0 || closeGt < 0) break;
+			const openTag = html.slice(lt, openEnd + 1);
+			const src = readTagAttr(openTag, "src");
+			if (src !== null && matchSrc(src)) {
+				let wsOnly = true;
+				for (let k = openEnd + 1; k < closeIdx; k++) {
+					if (!isAsciiSpace(html.charCodeAt(k))) {
+						wsOnly = false;
+						break;
+					}
+				}
+				if (wsOnly) {
+					if (cachedRepl === null) cachedRepl = buildReplacement();
+					if (maxBytes !== undefined) {
+						const delta =
+							Buffer.byteLength(cachedRepl, "utf8") - Buffer.byteLength(html.slice(lt, closeGt + 1), "utf8");
+						if (projectedBytes + delta > maxBytes) {
+							return { html, replaced: 0, overflowed: true };
+						}
+						projectedBytes += delta;
+					}
+					out.push(html.slice(last, lt), cachedRepl);
+					last = closeGt + 1;
+					replaced++;
+				}
+			}
+			pos = closeGt + 1;
+			continue;
 		}
-		if (skippedRaw) continue;
-		if (lower.startsWith("<body", lt)) {
-			const after = lower.charCodeAt(lt + 5);
-			if (after <= 32 || after === 62 || after === 47) break;
+		const rawEnd = skipRawBlock(html, lower, lt, "script");
+		if (rawEnd >= 0) {
+			pos = rawEnd;
+			continue;
 		}
 		pos = lt + 1;
 	}
 
-	const doctype = /^\s*<!doctype\b[^>]{0,256}>/i.exec(html);
-	if (doctype) {
-		const insertAt = doctype[0].length;
-		return `${html.slice(0, insertAt)}\n<head>\n${snippet}\n</head>${html.slice(insertAt)}`;
+	if (replaced === 0) return { html, replaced: 0, overflowed: false };
+	out.push(html.slice(last));
+	return { html: out.join(""), replaced, overflowed: false };
+}
+
+/**
+ * Linear O(N) quote-aware inner-HTML replacer for `<title>` and `<h1>` (zero ReDoS at 512 KB).
+ * Skips HTML comments and raw blocks (`<script>`, `<style>`, `<textarea>`, `<xmp>`).
+ */
+export function replaceElementInner(
+	html: string,
+	tagName: string,
+	replaceAll: boolean,
+	transform: (inner: string) => string,
+): string {
+	const n = html.length;
+	const lower = html.toLowerCase();
+	const tagLower = tagName.toLowerCase();
+	const openNeedle = `<${tagLower}`;
+	const closeNeedle = `</${tagLower}`;
+	const out: string[] = [];
+	let pos = 0;
+	let last = 0;
+
+	while (pos < n) {
+		const lt = html.indexOf("<", pos);
+		if (lt < 0) break;
+		if (lower.startsWith("<!--", lt)) {
+			const end = skipHtmlComment(html, lt);
+			if (end < 0) break;
+			pos = end;
+			continue;
+		}
+		if (lower.startsWith(openNeedle, lt) && isTagBoundary(lower.charCodeAt(lt + openNeedle.length))) {
+			const openEnd = findTagEnd(html, lt);
+			if (openEnd < 0) break;
+			let search = openEnd + 1;
+			let closeIdx = -1;
+			let closeGt = -1;
+			while (search < n) {
+				const idx = lower.indexOf(closeNeedle, search);
+				if (idx < 0) break;
+				if (isTagBoundary(lower.charCodeAt(idx + closeNeedle.length))) {
+					closeIdx = idx;
+					closeGt = html.indexOf(">", idx + closeNeedle.length);
+					break;
+				}
+				search = idx + closeNeedle.length;
+			}
+			if (closeIdx < 0 || closeGt < 0) break;
+			const openTag = html.slice(lt, openEnd + 1);
+			const inner = html.slice(openEnd + 1, closeIdx);
+			const closeTag = html.slice(closeIdx, closeGt + 1);
+			out.push(html.slice(last, lt), openTag, transform(inner), closeTag);
+			last = closeGt + 1;
+			pos = closeGt + 1;
+			if (!replaceAll) break;
+			continue;
+		}
+		const rawEnd = skipRawBlock(html, lower, lt, tagLower);
+		if (rawEnd >= 0) {
+			pos = rawEnd;
+			continue;
+		}
+		pos = lt + 1;
 	}
-	return `<!DOCTYPE html>\n<head>\n${snippet}\n</head>\n${html}`;
+
+	if (last === 0) return html;
+	out.push(html.slice(last));
+	return out.join("");
 }
 
 const MAX_CONCURRENT_EXPORTS = 4;
@@ -242,7 +441,7 @@ export function serveHttpRoutes(host: FacetHost<PiRoamPrincipal>): void {
 	});
 }
 
-async function gamePage(request: HttpRequest, ctx: Ctx): Promise<HttpResponse> {
+export async function gamePage(request: HttpRequest, ctx: Ctx): Promise<HttpResponse> {
 	const { game } = request.params;
 	if (checkValue(GameId, game) !== undefined) return { kind: "html", status: 400, body: "" };
 	const auth = await authorizeRobotRoute(request, ctx, "play");
@@ -262,23 +461,35 @@ async function gamePage(request: HttpRequest, ctx: Ctx): Promise<HttpResponse> {
 	const forgeHashes = new Set<string>();
 	for (const m of liveHtml.matchAll(FORGE_PNG_REF_RE)) {
 		if (m[1]) forgeHashes.add(m[1].toLowerCase());
-		if (forgeHashes.size >= 32) break;
+		if (forgeHashes.size >= MAX_LIVE_FORGE_PNGS) break;
 	}
+	const forgePathLower = FORGE_PATH.toLowerCase();
 	for (const hash of forgeHashes) {
 		const b64 = await store.getForgedPng({ hash }, ctx);
 		if (b64 !== null) {
-			forgeDataMap[`${FORGE_PATH}/pf-${hash}.png`] = `data:image/png;base64,${b64}`;
+			forgeDataMap[`${forgePathLower}/pf-${hash}.png`] = `data:image/png;base64,${b64}`;
 		}
 	}
-	const forgeRuntimeScriptRe = new RegExp(
-		`<script\\b[^>]*\\bsrc=["'](?:https?:\\/\\/[^"'\\s]+)?${escapeRegExp(FORGE_PATH)}\\/pixel-forge\\.min\\.js(?:\\?[^"']*)?["'][^>]*>\\s*<\\/script>`,
-		"gi",
-	);
-	if (forgeRuntimeScriptRe.test(liveHtml)) {
-		forgeRuntimeScriptRe.lastIndex = 0;
-		const safeRuntimeJs = buildPixelForgeRuntimeJs().replaceAll("</script", "<\\/script");
-		liveHtml = liveHtml.replace(forgeRuntimeScriptRe, () => `<script>${safeRuntimeJs}</script>`);
+	if (Object.keys(forgeDataMap).length > 0) {
+		liveHtml = liveHtml.replace(STATIC_FORGE_ATTR_RE, (full, prefix: string, quote: string, hash: string) => {
+			const key = `${forgePathLower}/pf-${hash.toLowerCase()}.png`;
+			const uri = Object.hasOwn(forgeDataMap, key) ? forgeDataMap[key] : undefined;
+			return uri !== undefined ? `${prefix}${quote}${uri}${quote}` : full;
+		});
+		liveHtml = liveHtml.replace(
+			STATIC_FORGE_CSS_RE,
+			(full, prefix: string, quote: string, hash: string, suffix: string) => {
+				const key = `${forgePathLower}/pf-${hash.toLowerCase()}.png`;
+				const uri = Object.hasOwn(forgeDataMap, key) ? forgeDataMap[key] : undefined;
+				return uri !== undefined ? `${prefix}${quote}${uri}${quote}${suffix}` : full;
+			},
+		);
 	}
+	liveHtml = replaceExternalScriptTags(
+		liveHtml,
+		(src) => FORGE_RUNTIME_SRC_RE.test(src.trim()),
+		() => `<script>${escapeInlineJs(buildPixelForgeRuntimeJs())}</script>`,
+	).html;
 
 	const body = injectIntoHead(liveHtml, relayScriptFor(request.origin, forgeDataMap));
 	return {
@@ -304,7 +515,7 @@ async function gamePage(request: HttpRequest, ctx: Ctx): Promise<HttpResponse> {
  * - Embeds built-in Pixel Forge PNGs + pixel-forge.min.js + optional external assets (including CSS single-quoted URLs)
  * - Merges all child names into the privacy blocklist and fails closed on leaks or missing assets.
  */
-async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<HttpResponse> {
+export async function exportGamePage(request: HttpRequest, ctx: Ctx): Promise<HttpResponse> {
 	const { game } = request.params;
 	if (checkValue(GameId, game) !== undefined) return { kind: "error", status: 400 };
 	const auth = await authorizeRobotRoute(request, ctx, "configure");
@@ -365,19 +576,12 @@ async function runExportGamePage(
 	if (rawRename) {
 		effectiveTitle = rawRename;
 		const safeTitleHtml = escapeHtmlText(rawRename);
-		outHtml = outHtml.replace(
-			/(<title(?:\s[^>]*)?>)[\s\S]*?(?:<\/title>)/i,
-			(_m, openTag: string) => `${openTag}${safeTitleHtml}</title>`,
-		);
+		outHtml = replaceElementInner(outHtml, "title", false, () => safeTitleHtml);
 		if (page.title && page.title !== rawRename) {
 			const escapedOld = escapeHtmlText(page.title);
 			const patterns = escapedOld === page.title ? [page.title] : [escapedOld, page.title];
 			const titleRe = new RegExp(patterns.map(escapeRegExp).join("|"), "g");
-			outHtml = outHtml.replace(
-				/(<h1(?:\s[^>]*)?>)([\s\S]*?)(<\/h1>)/gi,
-				(_m, openTag: string, inner: string, closeTag: string) =>
-					`${openTag}${inner.replace(titleRe, () => safeTitleHtml)}${closeTag}`,
-			);
+			outHtml = replaceElementInner(outHtml, "h1", true, (inner) => inner.replace(titleRe, () => safeTitleHtml));
 		}
 	}
 
@@ -387,16 +591,16 @@ async function runExportGamePage(
 	const extRoot = rawExtRoot ? ((await resolveSafeOutboundUrl(rawExtRoot)) ?? "") : "";
 	if (studioSettings.sidecars.assetBaseUrl) {
 		const base = studioSettings.sidecars.assetBaseUrl.replace(/\/+$/, "");
-		outHtml = outHtml.replaceAll(`${request.origin}${base}`, "./assets");
-		// Anchor to attribute/delimiter boundaries so external URLs like https://cdn.example/assets/... stay intact.
-		const bareBaseRe = new RegExp(`(?<=["'\`(=\\s])${escapeRegExp(base)}(?=/|["'\`\\s)])`, "g");
-		outHtml = outHtml.replace(bareBaseRe, "./assets");
+		if (base) {
+			outHtml = outHtml.replaceAll(`${request.origin}${base}`, "./assets");
+			// Anchor to attribute/delimiter boundaries so external URLs like https://cdn.example/assets/... stay intact.
+			const bareBaseRe = new RegExp(`(?<=["'\`(=\\s])${escapeRegExp(base)}(?=/|["'\`\\s)])`, "g");
+			outHtml = outHtml.replace(bareBaseRe, "./assets");
+		}
 	}
 	if (rawExtRoot) outHtml = outHtml.replaceAll(rawExtRoot, "./assets");
 
-	outHtml = outHtml.replace(/<meta\b[^>]{0,2048}>/gi, (tag) =>
-		/\bhttp-equiv\s*=\s*["']?(?:Content-Security-Policy|refresh)\b/i.test(tag) ? "" : tag,
-	);
+	outHtml = stripCspAndRefreshMeta(outHtml);
 
 	let originHost = "";
 	try {
@@ -420,15 +624,12 @@ async function runExportGamePage(
 		return { kind: "json", status: 422, value: { ok: false, findings: [...preLeaks] } };
 	}
 
-	// Inline built-in pixel-forge.min.js if referenced
-	const forgeJsRe = new RegExp(
-		`<script[^>]+src=["'][^"']*${escapeRegExp(FORGE_PATH)}/pixel-forge\\.min\\.js["'][^>]*>\\s*</script>`,
-		"gi",
-	);
-	if (forgeJsRe.test(outHtml)) {
-		const safeRuntime = buildPixelForgeRuntimeJs().replace(/<\/script/gi, "<\\/script");
-		outHtml = outHtml.replace(forgeJsRe, () => `<script>${safeRuntime}</script>`);
-	}
+	// Inline built-in pixel-forge.min.js if referenced (linear O(N), accepts optional ?query/#hash)
+	outHtml = replaceExternalScriptTags(
+		outHtml,
+		(src) => FORGE_EXPORT_SRC_RE.test(src.trim()),
+		() => `<script>${escapeInlineJs(buildPixelForgeRuntimeJs())}</script>`,
+	).html;
 
 	// Embed built-in Pixel Forge PNGs from ArcadeStore AND optional external catalog assets
 	const dataList: string[] = [];
@@ -535,31 +736,29 @@ async function runExportGamePage(
 					break;
 				}
 				if (rel.toLowerCase().endsWith(".js")) {
-					const jsText = buf.toString("utf8").replace(/<\/script/gi, "<\\/script");
+					const jsText = escapeInlineJs(buf.toString("utf8"));
 					const enc = encodeURI(rel);
-					for (const variant of new Set([
-						`./assets/${rel}`,
-						`./assets/${enc}`,
-						`assets/${rel}`,
-						`assets/${enc}`,
-						`/assets/${rel}`,
-						`/assets/${enc}`,
-					])) {
-						const re = new RegExp(
-							`<script[^>]{0,512}src=["']${escapeRegExp(variant)}["'][^>]{0,512}>\\s*</script>`,
-							"gi",
-						);
-						const matches = outHtml.match(re);
-						if (!matches) continue;
-						const projected =
-							Buffer.byteLength(outHtml, "utf8") + matches.length * Buffer.byteLength(jsText, "utf8");
-						if (projected > MAX_EXPORT_HTML_BYTES) {
-							exportOverflowed = true;
-							break;
-						}
-						outHtml = outHtml.replace(re, () => `<script>${jsText}</script>`);
+					const variants = new Set(
+						[
+							`./assets/${rel}`,
+							`./assets/${enc}`,
+							`assets/${rel}`,
+							`assets/${enc}`,
+							`/assets/${rel}`,
+							`/assets/${enc}`,
+						].map((v) => v.toLowerCase()),
+					);
+					const replacedRes = replaceExternalScriptTags(
+						outHtml,
+						(src) => variants.has(src.trim().split(/[?#]/, 1)[0]!.toLowerCase()),
+						() => `<script>${jsText}</script>`,
+						MAX_EXPORT_HTML_BYTES,
+					);
+					if (replacedRes.overflowed) {
+						exportOverflowed = true;
+						break;
 					}
-					if (exportOverflowed) break;
+					outHtml = replacedRes.html;
 					continue;
 				}
 				const uri = `data:${guessMime(rel)};base64,${buf.toString("base64")}`;

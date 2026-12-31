@@ -71,9 +71,39 @@ export interface SafeOutboundResponse {
 }
 
 /**
+ * Socket-level DNS lookup hook that validates every resolved A/AAAA address against `isBlockedIpAddress`
+ * right before TCP connect, eliminating DNS-rebinding TOCTOU windows for both `http.request` and Undici `Agent`.
+ */
+export const safeLookup: typeof dnsLookupCallback = ((hostname: string, opts: unknown, cb: unknown) => {
+	const callback = (typeof opts === "function" ? opts : cb) as (
+		err: NodeJS.ErrnoException | null,
+		address?: string | { address: string; family: number }[],
+		family?: number,
+	) => void;
+	const lookupOpts = typeof opts === "object" && opts !== null ? (opts as Record<string, unknown>) : {};
+	dnsLookupCallback(hostname, { ...lookupOpts, all: true }, (err, addresses) => {
+		if (err || !Array.isArray(addresses) || addresses.length === 0) {
+			callback(err ?? Object.assign(new Error("DNS lookup failed"), { code: "ENOTFOUND" }));
+			return;
+		}
+		for (const entry of addresses) {
+			if (isBlockedIpAddress(entry.address)) {
+				callback(Object.assign(new Error("Blocked outbound IP address"), { code: "ERR_SSRF_BLOCKED" }));
+				return;
+			}
+		}
+		if (lookupOpts.all) {
+			callback(null, addresses);
+		} else {
+			callback(null, addresses[0]!.address, addresses[0]!.family);
+		}
+	});
+}) as typeof dnsLookupCallback;
+
+/**
  * Performs an SSRF-hardened HTTP(S) request using a socket-level DNS `lookup` hook that validates
  * every resolved address right before connecting (eliminates DNS-rebinding TOCTOU windows),
- * disables HTTP redirects, enforces a timeout, and caps the buffered response size.
+ * disables connection pooling (`agent: false`) and HTTP redirects, enforces a timeout, and caps buffered bytes.
  */
 export async function safeOutboundRequest(
 	rawUrl: string,
@@ -123,32 +153,6 @@ export async function safeOutboundRequest(
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 
-		const safeLookup: typeof dnsLookupCallback = ((hostname: string, opts: unknown, cb: unknown) => {
-			const callback = (typeof opts === "function" ? opts : cb) as (
-				err: NodeJS.ErrnoException | null,
-				address?: string | { address: string; family: number }[],
-				family?: number,
-			) => void;
-			const lookupOpts = typeof opts === "object" && opts !== null ? opts : {};
-			dnsLookupCallback(hostname, { ...lookupOpts, all: true }, (err, addresses) => {
-				if (err || !Array.isArray(addresses) || addresses.length === 0) {
-					callback(err ?? Object.assign(new Error("DNS lookup failed"), { code: "ENOTFOUND" }));
-					return;
-				}
-				for (const entry of addresses) {
-					if (isBlockedIpAddress(entry.address)) {
-						callback(Object.assign(new Error("Blocked outbound IP address"), { code: "ERR_SSRF_BLOCKED" }));
-						return;
-					}
-				}
-				if ((lookupOpts as { all?: boolean }).all) {
-					callback(null, addresses);
-				} else {
-					callback(null, addresses[0]!.address, addresses[0]!.family);
-				}
-			});
-		}) as typeof dnsLookupCallback;
-
 		const mod = isHttps ? https : http;
 		const req = mod.request(
 			parsed,
@@ -156,6 +160,7 @@ export async function safeOutboundRequest(
 				method: options.method ?? "GET",
 				headers: options.headers,
 				timeout: timeoutMs,
+				agent: false,
 				lookup: safeLookup,
 			},
 			(res) => {

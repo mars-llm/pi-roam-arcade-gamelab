@@ -4,14 +4,17 @@
 // online auto-retry, Escape exit relay, and deduplicated error reporting.
 
 import { reportError } from "@earendil-works/pi-roam/v1";
-import { ErrorLine, type Owned, useAction } from "@earendil-works/pi-roam/v1/web";
+import { type Access, ErrorLine, type Owned, useAction } from "@earendil-works/pi-roam/v1/web";
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
-import { GAME_MESSAGE, type GameId } from "./contract.ts";
+import { GAME_MESSAGE, type GameId, type RobotKind } from "./contract.ts";
 import styles from "./lab.module.css";
 import type { Play } from "./robot-held.ts";
 import { useLabMessages } from "./use-lab-messages.ts";
 
-type Player = Owned & Pick<Play, "gameUrl" | "reportErrors">;
+type Player = Owned &
+	Pick<Play, "gameUrl"> & {
+		readonly reportErrors?: Access<typeof RobotKind.contract, "participate">["reportErrors"];
+	};
 const ERROR_REPORT_THROTTLE_MS = 3000;
 const ERROR_REPORT_MIN_GAP_MS = 1500;
 const MAX_ERROR_REPORTS_PER_LOAD = 10;
@@ -62,10 +65,11 @@ export function GameFrame({
 		};
 	}, [player, game, revision, retrySeq]);
 
+	const timeoutMessage = useEffectEvent(() => t("kidGameLoadTimeout"));
 	useEffect(() => {
 		if (page?.kind !== "url" || frameLoaded) return;
 		const id = window.setTimeout(() => {
-			setPage({ kind: "failed", error: "Game iframe timed out while loading" });
+			setPage({ kind: "failed", error: timeoutMessage() });
 		}, IFRAME_LOAD_TIMEOUT_MS);
 		return () => window.clearTimeout(id);
 	}, [page, frameLoaded]);
@@ -97,7 +101,9 @@ export function GameFrame({
 			if (now - state.at < ERROR_REPORT_MIN_GAP_MS) return;
 			if (sig === state.sig && now - state.at < ERROR_REPORT_THROTTLE_MS) return;
 			lastErrorReport.current = { sig, at: now, count: state.count + 1 };
-			void run((ctx) => player.reportErrors({ game, errors: lines }, ctx)).then((reported) => {
+			const reportErrors = player.reportErrors;
+			if (!reportErrors) return;
+			void run((ctx) => reportErrors({ game, errors: lines }, ctx)).then((reported) => {
 				if (reported.kind === "failed") reportError("arcade.gamelab: game errors", reported.error);
 			});
 		};
@@ -139,23 +145,34 @@ export function GameFrame({
 		);
 	}
 	return (
-		<iframe
-			allow="fullscreen; autoplay; gamepad"
-			data-game={game}
-			data-revision={revision ?? ""}
-			key={`${page.url}#${revision ?? ""}-${retrySeq}`}
-			onLoad={() => {
-				setFrameLoaded(true);
-				try {
-					frame.current?.contentWindow?.focus();
-				} catch {
-					frame.current?.focus();
-				}
-			}}
-			ref={frame}
-			sandbox="allow-scripts allow-pointer-lock"
-			src={page.url}
-			title={title || t("games")}
-		/>
+		<div className={styles.gameFrameWrap}>
+			{!frameLoaded ? (
+				<output className={`${styles.gameStatusScreen} ${styles.gameStatusOverlay}`} data-game-loading="">
+					<span aria-hidden="true" className={styles.gameStatusIcon}>
+						🎮
+					</span>
+					<strong>{title || t("games")}</strong>
+					<span>{t("kidGameStarting")}</span>
+				</output>
+			) : null}
+			<iframe
+				allow="fullscreen; autoplay; gamepad"
+				data-game={game}
+				data-revision={revision ?? ""}
+				key={`${page.url}#${revision ?? ""}-${retrySeq}`}
+				onLoad={() => {
+					setFrameLoaded(true);
+					try {
+						frame.current?.contentWindow?.focus();
+					} catch {
+						frame.current?.focus();
+					}
+				}}
+				ref={frame}
+				sandbox="allow-scripts allow-pointer-lock"
+				src={page.url}
+				title={title || t("games")}
+			/>
+		</div>
 	);
 }

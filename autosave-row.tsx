@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Marsmensch <928334+Marsmensch@users.noreply.github.com>
 // Self-saving text input row (commits 800 ms after last keystroke, on Enter, or on blur).
 
+import { Button } from "@earendil-works/elanor-react";
 import type { Context } from "@earendil-works/pi-roam/v1";
 import { ErrorLine, InputRow, type Owned, useAction, ValueRow } from "@earendil-works/pi-roam/v1/web";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -114,11 +115,24 @@ export function AutosaveRow({
 				data={data}
 				description={description}
 				end={
-					<span
-						data-autosave={action.pending ? "saving" : status === "" ? "" : "saved"}
-						style={{ fontSize: "0.8em", opacity: 0.7, whiteSpace: "nowrap" }}
-					>
-						{status}
+					<span style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+						{secret && text.trim() !== "" && !action.pending ? (
+							<Button
+								data-autosave-save=""
+								density="compact"
+								hierarchy="secondary"
+								onClick={commit}
+								type="button"
+							>
+								{t("save")}
+							</Button>
+						) : null}
+						<span
+							data-autosave={action.pending ? "saving" : status === "" ? "" : "saved"}
+							style={{ fontSize: "0.8em", opacity: 0.7, whiteSpace: "nowrap" }}
+						>
+							{status}
+						</span>
 					</span>
 				}
 				label={label}

@@ -85,8 +85,13 @@ export const SurpriseId = str<SurpriseId>({ min: 1, max: 64 });
 export type AuditId = Brand<string, "arcade.gamelab.audit">;
 export const AuditId = str<AuditId>({ min: 1, max: 64 });
 
+const NO_CTRL_NONEMPTY = "^[^\\u0000-\\u001f\\u007f]+$";
+const NO_CTRL = "^[^\\u0000-\\u001f\\u007f]*$";
+
 export const Language = str({ min: 2, max: 8, pattern: "^[a-z]{2}(-[A-Za-z]{2,4})?$" });
-export const RobotName = str({ min: 1, max: 40 });
+export const ChildName = str({ min: 1, max: 60, pattern: NO_CTRL_NONEMPTY });
+export const RobotName = str({ min: 1, max: 40, pattern: NO_CTRL_NONEMPTY });
+export const SpokenRobotName = str({ max: 60, pattern: NO_CTRL });
 export const Title = str({ min: 1, max: 80 });
 export const Emoji = str({ min: 1, max: 16 });
 export const SourceHost = str({
@@ -152,6 +157,7 @@ export const ForgeArchetypeSchema = oneOf(
 	"boss",
 );
 export const ForgeActionSchema = oneOf("walk", "jump", "attack");
+export const ForgeSizeSchema = union([int({ min: 16, max: 16 }), int({ min: 24, max: 24 })]);
 
 // ============================================================================
 // LAB / ROBOT / SPEECH / GAME SCHEMAS
@@ -192,7 +198,7 @@ export const LabSettings = obj({
 	child: str({ min: 1, max: 60 }),
 	age: int({ min: 0, max: 18 }),
 	language: Language,
-	robot: RobotName,
+	robot: str({ min: 1, max: 40 }),
 	spokenRobotName: str({ max: 60 }),
 	theme: ThemePreset,
 	voice: union([VoiceChoice, nul()]),
@@ -263,13 +269,13 @@ export const Lab = arcadePlugin.workspace("lab", {
 	leaf: false,
 	make: { atLeast: { people: editor, agents: admin } },
 	input: obj({
-		child: str({ min: 1, max: 60 }),
+		child: ChildName,
 		age: opt(int({ min: 0, max: 18 })),
 		language: opt(Language),
 		theme: opt(ThemePreset),
 		model: opt(ModelChoiceOrNull),
 		robot: opt(RobotName),
-		spokenRobotName: opt(str({ max: 60 })),
+		spokenRobotName: opt(SpokenRobotName),
 		voice: opt(union([VoiceChoice, nul()])),
 		sources: opt(arr(SourceHost, { max: SOURCES_MAX })),
 		speechUrl: opt(SpeechUrl),
@@ -328,11 +334,11 @@ export const RobotKind = arcadePlugin.thing("robot", {
 		),
 		setSettings: method(
 			obj({
-				child: opt(str({ min: 1, max: 60 })),
+				child: opt(ChildName),
 				age: opt(int({ min: 0, max: 18 })),
 				language: opt(Language),
 				robot: opt(RobotName),
-				spokenRobotName: opt(str({ max: 60 })),
+				spokenRobotName: opt(SpokenRobotName),
 				theme: opt(ThemePreset),
 				voice: opt(union([VoiceChoice, nul()])),
 				listenPauseSec: opt(num({ min: 0.5, max: 4.0 })),
@@ -365,17 +371,15 @@ export const RobotKind = arcadePlugin.thing("robot", {
 				"games",
 				"more",
 				"gamesPage",
-				"show",
 				"gameUrl",
 				"voiceUrl",
 				"manifestUrl",
-				"reportErrors",
 			],
 			atLeast: viewer,
 		},
 		participate: {
 			label: messages.message("tickParticipate"),
-			gives: ["play"],
+			gives: ["play", "show", "reportErrors"],
 			atLeast: participant,
 		},
 		build: {
@@ -400,10 +404,10 @@ export const RobotKind = arcadePlugin.thing("robot", {
 	},
 	input: obj({
 		robot: RobotName,
-		child: str({ min: 1, max: 60 }),
+		child: ChildName,
 		age: int({ min: 0, max: 18 }),
 		language: Language,
-		spokenRobotName: str({ max: 60 }),
+		spokenRobotName: SpokenRobotName,
 		theme: ThemePreset,
 		voice: union([VoiceChoice, nul()]),
 		listenPauseSec: num({ min: 0.5, max: 4.0 }),
@@ -798,7 +802,7 @@ export const StudioKind = arcadePlugin.thing("studio", {
 		forgeSprite: method(
 			obj({
 				kind: ForgeKindSchema,
-				size: opt(int({ min: 16, max: 24 })),
+				size: opt(ForgeSizeSchema),
 				material: opt(ForgeMaterialSchema),
 				archetype: opt(ForgeArchetypeSchema),
 				actions: opt(arr(ForgeActionSchema, { min: 1, max: 3 })),

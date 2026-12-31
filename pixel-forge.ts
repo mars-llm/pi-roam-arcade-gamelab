@@ -15,12 +15,13 @@ import { AN_B64, AT_B64, WASM_B64 } from "./pixel-forge-data.ts";
 
 const MAX_PNG_DIM = 1024;
 const MAX_PNG_INFLATE_BYTES = 16 * 1024 * 1024;
-const FORGE_CACHE_VERSION = createHash("sha256")
-	.update(WASM_B64)
-	.update(AT_B64)
-	.update(AN_B64)
-	.digest("hex")
-	.slice(0, 8);
+const FORGE_ALGO_REV = "2";
+const MIN_AT_BYTES = 51024;
+const MIN_AN_BYTES = 58832;
+const FORGE_SOURCE_PATH_RE = new RegExp(
+	`^(?:(?:assets\\/)?(?:packs|gen)\\/|(?:${FORGE_PATH.replace(/^\/+/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\/)?pf-)[A-Za-z0-9._/@ -]+\\.png$`,
+	"i",
+);
 
 type RgbaTuple = readonly [number, number, number, number];
 type RolePalette = readonly [
@@ -210,6 +211,15 @@ export const PIXEL_FORGE_PALETTES: Readonly<Record<string, RolePalette>> = {
 	],
 };
 
+const FORGE_CACHE_VERSION = createHash("sha256")
+	.update(FORGE_ALGO_REV)
+	.update(WASM_B64)
+	.update(AT_B64)
+	.update(AN_B64)
+	.update(JSON.stringify(PIXEL_FORGE_PALETTES))
+	.digest("hex")
+	.slice(0, 10);
+
 interface ForgeWasmExports {
 	infer_autotile(inpPtr: number, wPtr: number, scratchPtr: number, outPtr: number): void;
 	infer_anim_frame(
@@ -245,10 +255,18 @@ function getWasmRuntime(): Promise<WasmRuntime> {
 			) {
 				throw new Error("pixel-forge: invalid WASM binary header");
 			}
-			if (atBytes.subarray(0, 4).toString("ascii") !== "AT40" || atBytes.byteLength > OFF_AN_W - OFF_AT_W) {
+			if (
+				atBytes.subarray(0, 4).toString("ascii") !== "AT40" ||
+				atBytes.byteLength < MIN_AT_BYTES ||
+				atBytes.byteLength > OFF_AN_W - OFF_AT_W
+			) {
 				throw new Error(`pixel-forge: invalid AT40 weight payload (${atBytes.byteLength} bytes)`);
 			}
-			if (anBytes.subarray(0, 4).toString("ascii") !== "AN40" || anBytes.byteLength > OFF_INP - OFF_AN_W) {
+			if (
+				anBytes.subarray(0, 4).toString("ascii") !== "AN40" ||
+				anBytes.byteLength < MIN_AN_BYTES ||
+				anBytes.byteLength > OFF_INP - OFF_AN_W
+			) {
 				throw new Error(`pixel-forge: invalid AN40 weight payload (${anBytes.byteLength} bytes)`);
 			}
 			const memory = new WebAssembly.Memory({ initial: 4, maximum: 4 });
@@ -306,7 +324,10 @@ function parseHexRgba(hex: string): RgbaTuple | null {
 }
 
 function resolvePalette(name?: string, customColors?: readonly string[]): RolePalette {
-	const base = (name && PIXEL_FORGE_PALETTES[name]) || PIXEL_FORGE_PALETTES.hero_orange;
+	const base =
+		name && Object.hasOwn(PIXEL_FORGE_PALETTES, name)
+			? PIXEL_FORGE_PALETTES[name]!
+			: PIXEL_FORGE_PALETTES.hero_orange!;
 	if (!customColors || customColors.length === 0) return base;
 	const out: RgbaTuple[] = [...base];
 	for (let i = 0; i < Math.min(7, customColors.length); i++) {
@@ -861,8 +882,18 @@ function pngChunk(type: string, data: Uint8Array): Buffer {
 
 /** Encodes an RGBA pixel buffer into a spec-compliant transparent 32-bit PNG (0 external deps). */
 export function encodeRgbaPng(width: number, height: number, rgba: Uint8Array): Buffer {
+	if (
+		!Number.isInteger(width) ||
+		!Number.isInteger(height) ||
+		width <= 0 ||
+		height <= 0 ||
+		width > MAX_PNG_DIM ||
+		height > MAX_PNG_DIM
+	) {
+		throw new RangeError(`pixel-forge: invalid PNG dimensions (${width}x${height}, max ${MAX_PNG_DIM})`);
+	}
 	const needed = width * height * 4;
-	if (width <= 0 || height <= 0 || rgba.length < needed) {
+	if (rgba.length < needed) {
 		throw new RangeError(`pixel-forge: rgba buffer too small (${rgba.length} < ${needed})`);
 	}
 	const ihdr = Buffer.alloc(13);
@@ -951,10 +982,14 @@ export function decodePngRgba(png: Buffer): {
 	const bpp =
 		colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 || colorType === 3 ? 1 : 0;
 	if (bpp === 0) throw new Error(`pixel-forge: unsupported PNG colorType ${colorType}`);
-	const inflated = inflateSync(Buffer.concat(idatParts), { maxOutputLength: MAX_PNG_INFLATE_BYTES });
 	const stride = width * bpp;
-	if (inflated.length < height * (stride + 1)) {
-		throw new Error(`pixel-forge: truncated PNG IDAT payload (${inflated.length} < ${height * (stride + 1)})`);
+	const expectedBytes = height * (stride + 1);
+	if (expectedBytes > MAX_PNG_INFLATE_BYTES) {
+		throw new Error(`pixel-forge: PNG image exceeds inflate limit (${expectedBytes} > ${MAX_PNG_INFLATE_BYTES})`);
+	}
+	const inflated = inflateSync(Buffer.concat(idatParts), { maxOutputLength: expectedBytes });
+	if (inflated.length < expectedBytes) {
+		throw new Error(`pixel-forge: truncated PNG IDAT payload (${inflated.length} < ${expectedBytes})`);
 	}
 	const recon = new Uint8Array(height * stride);
 	for (let y = 0; y < height; y++) {
@@ -978,9 +1013,9 @@ export function decodePngRgba(png: Buffer): {
 	const rgba = new Uint8Array(width * height * 4);
 	const rgbKey =
 		colorType === 2 && trns !== null && trns.length >= 6
-			? [trns.readUInt16BE(0) & 0xff, trns.readUInt16BE(2) & 0xff, trns.readUInt16BE(4) & 0xff]
+			? [trns.readUInt16BE(0), trns.readUInt16BE(2), trns.readUInt16BE(4)]
 			: null;
-	const grayKey = colorType === 0 && trns !== null && trns.length >= 2 ? trns.readUInt16BE(0) & 0xff : null;
+	const grayKey = colorType === 0 && trns !== null && trns.length >= 2 ? trns.readUInt16BE(0) : null;
 	for (let i = 0; i < width * height; i++) {
 		const o = i * 4;
 		if (colorType === 6) {
@@ -1070,7 +1105,7 @@ export async function forgePixelAsset(
 	let quantizeSrcBuf: Buffer | null = null;
 	let quantizeSrcHash: string | null = null;
 	if (req.kind === "quantize") {
-		if (!sourcePath || sourcePath.includes("..") || !/^(?:packs|gen|pf-)[A-Za-z0-9._/@ -]+\.png$/i.test(sourcePath)) {
+		if (!sourcePath || sourcePath.includes("..") || !FORGE_SOURCE_PATH_RE.test(sourcePath)) {
 			throw new Error("pixel-forge: sourcePath must be a valid local PNG path");
 		}
 		quantizeSrcBuf = options.readSourcePng ? await options.readSourcePng(sourcePath) : null;
@@ -1225,10 +1260,33 @@ const WASM_B64="${WASM_B64}";
 const AT_B64="${AT_B64}";
 const AN_B64="${AN_B64}";
 const OFF_AT=0,OFF_AN=53248,OFF_INP=118784,OFF_IDLE=118912,OFF_SCR=119296,OFF_OUT=152064;
-const MAT={brick:0,stone:1,moss:2,wood:3,metal:4,basalt:5};
-const ACT={walk:0,jump:1,attack:2};
+const MAT=Object.freeze({brick:0,stone:1,moss:2,wood:3,metal:4,basalt:5});
+const ACT=Object.freeze({walk:0,jump:1,attack:2});
 const MASKS=[[1,0,1,0],[1,0,0,0],[1,0,0,1],[0,0,1,0],[0,0,0,0],[0,0,0,1],[0,1,1,0],[0,1,0,0],[0,1,0,1]];
-const PALETTES=${JSON.stringify(PIXEL_FORGE_PALETTES)};
+const hasOwn=Object.hasOwn||((o,k)=>Object.prototype.hasOwnProperty.call(o,k));
+const PALETTES=(function(p){for(const k of Object.keys(p)){for(const c of p[k])Object.freeze(c);Object.freeze(p[k]);}return Object.freeze(p);})(${JSON.stringify(PIXEL_FORGE_PALETTES)});
+function parseHex(s){
+if(typeof s!=="string")return null;
+const c=s.trim().replace(/^#/,"");
+if(!/^[0-9a-fA-F]{6}$/.test(c))return null;
+return[Number.parseInt(c.slice(0,2),16),Number.parseInt(c.slice(2,4),16),Number.parseInt(c.slice(4,6),16),255];
+}
+function resolvePal(p,fb){
+const base=hasOwn(PALETTES,fb)?PALETTES[fb]:PALETTES.hero_orange;
+if(typeof p==="string")return hasOwn(PALETTES,p)?PALETTES[p]:base;
+if(Array.isArray(p)){
+const out=base.map((c)=>c.slice());
+const hasStr=p.some((x)=>typeof x==="string");
+const off=hasStr&&p.length<=7?1:0;
+for(let i=0;i<p.length&&i+off<8;i++){
+const e=p[i];
+if(typeof e==="string"){const h=parseHex(e);if(h)out[i+off]=h;}
+else if(Array.isArray(e)&&e.length>=3){out[i+off]=[e[0]|0,e[1]|0,e[2]|0,e.length>=4?e[3]|0:255];}
+}
+return out;
+}
+return base;
+}
 function b64u8(s){
 if(typeof Buffer==="function"){const b=Buffer.from(s,"base64");return new Uint8Array(b.buffer,b.byteOffset,b.byteLength);}
 const bin=atob(s),out=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out;
@@ -1258,6 +1316,7 @@ return out;
 }
 function scale16to24(s){const d=new Uint8Array(576);for(let r=0;r<24;r++){const sr=Math.min(15,(r*16/24)|0);for(let c=0;c<24;c++)d[r*24+c]=s[sr*16+Math.min(15,(c*16/24)|0)];}return d;}
 function warpOod(idle,sz,act,ph){
+ph=(ph|0)&3;
 let yT=sz,yB=-1,xS=0,xC=0,xR=0;
 for(let r=0;r<sz;r++)for(let c=0;c<sz;c++)if(idle[r*sz+c]>1){if(r<yT)yT=r;if(r>yB)yB=r;if(c>xR)xR=c;xS+=c;xC++;}
 if(!xC)return idle.slice();
@@ -1296,18 +1355,21 @@ const ex=instance.exports;
 return {
 palettes:PALETTES,
 autotile(opts){
-const o=opts||{},sz=o.size===24?24:16,mat=MAT[o.material||"moss"]|0,pal=Array.isArray(o.palette)?o.palette:(PALETTES[o.palette||"overworld_moss"]||PALETTES.overworld_moss);
+const o=opts||{},sz=o.size===24?24:16,mat=(typeof o.material==="string"&&hasOwn(MAT,o.material))?MAT[o.material]:MAT.moss,pal=resolvePal(o.palette,"overworld_moss");
 const z=z16(o.seed==null?1985:o.seed),io=OFF_INP>>2,raw=[];
 for(let k=0;k<9;k++){f32.fill(0,io,io+32);f32.set(z,io);const m=MASKS[k];f32[io+16]=m[0];f32[io+17]=m[1];f32[io+18]=m[2];f32[io+19]=m[3];f32[io+20+mat]=1;ex.infer_autotile(OFF_INP,OFF_AT,OFF_SCR,OFF_OUT);raw.push(u8.slice(OFF_OUT,OFF_OUT+256));}
 const g16=guardTile(raw,16),grids=sz===24?guardTile(g16.map(scale16to24),24):g16,packed=packRgba(grids,sz,pal);
 return{grids,width:packed.width,height:packed.height,rgba:packed.rgba,frameSize:sz,canvas:toCanvas(packed)};
 },
 animate(idle,opts){
-if(!idle||(idle.length!==256&&idle.length!==576))throw new RangeError("pixel-forge: idle must be length 256 (16x16) or 576 (24x24)");
-const o=opts||{},sz=idle.length===576?24:16,acts=o.actions||["walk","jump","attack"],pal=Array.isArray(o.palette)?o.palette:(PALETTES[o.palette||"hero_orange"]||PALETTES.hero_orange);
-const grids=[idle.slice()],useWasm=sz===16&&o.mode!=="ood";
-if(useWasm){u8.fill(0,OFF_IDLE,OFF_IDLE+256);u8.set(idle,OFF_IDLE);for(const a of acts){const ai=ACT[a]|0;for(let p=0;p<4;p++){ex.infer_anim_frame(OFF_IDLE,ai,p,OFF_AN,OFF_SCR,OFF_OUT);grids.push(guardSprite(u8.slice(OFF_OUT,OFF_OUT+256),16,a,p));}}}
-else{for(const a of acts)for(let p=0;p<4;p++)grids.push(warpOod(idle,sz,a,p));}
+if(!idle||!(ArrayBuffer.isView(idle)||Array.isArray(idle))||(idle.length!==256&&idle.length!==576))throw new RangeError("pixel-forge: idle must be a TypedArray or Array of length 256 (16x16) or 576 (24x24)");
+const o=opts||{},sz=idle.length===576?24:16,idleU8=idle instanceof Uint8Array?idle.slice():Uint8Array.from(idle);
+const rawActs=Array.isArray(o.actions)?o.actions:["walk","jump","attack"];
+const acts=rawActs.filter((a)=>typeof a==="string"&&hasOwn(ACT,a)).slice(0,16);
+const pal=resolvePal(o.palette,"hero_orange");
+const grids=[idleU8],useWasm=sz===16&&o.mode!=="ood";
+if(useWasm){u8.fill(0,OFF_IDLE,OFF_IDLE+256);u8.set(idleU8,OFF_IDLE);for(const a of acts){const ai=ACT[a];for(let p=0;p<4;p++){ex.infer_anim_frame(OFF_IDLE,ai,p,OFF_AN,OFF_SCR,OFF_OUT);grids.push(guardSprite(u8.slice(OFF_OUT,OFF_OUT+256),16,a,p));}}}
+else{for(const a of acts)for(let p=0;p<4;p++)grids.push(warpOod(idleU8,sz,a,p));}
 const packed=packRgba(grids,sz,pal);
 return{grids,width:packed.width,height:packed.height,rgba:packed.rgba,frameSize:sz,canvas:toCanvas(packed)};
 }

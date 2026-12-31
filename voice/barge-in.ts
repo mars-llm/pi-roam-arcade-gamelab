@@ -16,10 +16,12 @@ export const MAX_LEVEL = 0.018;
 const FLOOR_DECAY_SEC = 0.3;
 const FLOOR_ATTACK_SEC = 8.0;
 const REF_RATE = 16000;
+const PREROLL_MS = 300;
 const PLAYBACK_HISTORY_SEC = 4;
 const MIN_DELAY_MS = 0;
 const MAX_DELAY_MS = 420;
-const COARSE_STEP_SAMPLES = 32; // 2 ms at 16 kHz, refined to 1-sample resolution
+const COARSE_DECIM = 4; // 4-sample low-pass decimation (0.25 ms lag stride at 16 kHz)
+const COARSE_TOP_K = 3;
 const MIN_SIGNAL_ENERGY = 1e-7;
 
 /** Computes the adaptive RMS trigger level from the current noise floor estimate. */
@@ -67,6 +69,38 @@ function frameRms(samples: Float32Array): number {
 	return Math.sqrt(sum / samples.length);
 }
 
+function pcmToFloat32IfActive(pcm: Int16Array): Float32Array | undefined {
+	if (pcm.length === 0) return undefined;
+	let active = false;
+	for (let i = 0; i < pcm.length; i++) {
+		if (pcm[i] !== 0) {
+			active = true;
+			break;
+		}
+	}
+	if (!active) return undefined;
+	const out = new Float32Array(pcm.length);
+	for (let i = 0; i < pcm.length; i++) out[i] = pcm[i]! / 32768;
+	return out;
+}
+
+/** Stateless linear fallback when a caller passes non-16 kHz Float32 input with an empty/zero `pcm` stub. */
+function linearResampleTo16k(input: Float32Array, sampleRate: number): Float32Array {
+	if (input.length === 0 || sampleRate <= 0) return new Float32Array(0);
+	const step = sampleRate / REF_RATE;
+	const outLen = Math.max(1, Math.floor((input.length - 1) / step) + 1);
+	const out = new Float32Array(outLen);
+	for (let i = 0; i < outLen; i++) {
+		const pos = i * step;
+		const idx = Math.floor(pos);
+		const frac = pos - idx;
+		const s0 = input[idx] ?? 0;
+		const s1 = input[Math.min(input.length - 1, idx + 1)] ?? s0;
+		out[i] = s0 + (s1 - s0) * frac;
+	}
+	return out;
+}
+
 /**
  * Buffers microphone audio while the robot speaks or works, and triggers live streaming
  * once consecutive frames exceed both the adaptive noise floor and echo-residual threshold.
@@ -79,9 +113,10 @@ export class BargeInDetector {
 	#prerollCount = 0;
 
 	readonly #refRing = new Float32Array(REF_RATE * PLAYBACK_HISTORY_SEC);
+	readonly #refLpRing = new Float32Array(REF_RATE * PLAYBACK_HISTORY_SEC);
 	readonly #refResampler = new Pcm16kResampler();
-	readonly #micResampler = new Pcm16kResampler();
 	#refTotal = 0;
+	#pushedSinceLastMic = false;
 
 	#streaming = false;
 	#hitStreak = 0;
@@ -89,7 +124,7 @@ export class BargeInDetector {
 	readonly #stats = new Map<boolean, WindowStats>();
 
 	constructor(targetSampleRate: number, residualThreshold = 0.62, triggerFrames = 5) {
-		this.#prerollRing = new Int16Array(Math.max(1, targetSampleRate));
+		this.#prerollRing = new Int16Array(Math.max(1, Math.round((targetSampleRate * PREROLL_MS) / 1000)));
 		this.#residualThreshold = residualThreshold;
 		this.#triggerFrames = triggerFrames;
 	}
@@ -133,20 +168,31 @@ export class BargeInDetector {
 		return phase === "listening" || phase === "hearing";
 	}
 
+	#pushRefSample(sample: number): void {
+		const cap = this.#refRing.length;
+		const idx = this.#refTotal % cap;
+		this.#refRing[idx] = sample;
+		let sum = sample;
+		const avail = Math.min(COARSE_DECIM - 1, this.#refTotal);
+		for (let j = 1; j <= avail; j++) {
+			sum += this.#refRing[(this.#refTotal - j) % cap]!;
+		}
+		this.#refLpRing[idx] = sum / COARSE_DECIM;
+		this.#refTotal++;
+	}
+
 	handlePlaybackAudio(samples: Float32Array, sampleRate: number): void {
 		if (sampleRate <= 0 || samples.length === 0) return;
-		const cap = this.#refRing.length;
+		this.#pushedSinceLastMic = true;
 		if (sampleRate === REF_RATE) {
 			for (let i = 0; i < samples.length; i++) {
-				this.#refRing[this.#refTotal % cap] = samples[i]!;
-				this.#refTotal++;
+				this.#pushRefSample(samples[i]!);
 			}
 			return;
 		}
 		const down = this.#refResampler.push(samples, sampleRate);
 		for (let i = 0; i < down.length; i++) {
-			this.#refRing[this.#refTotal % cap] = down[i]! / 32768;
-			this.#refTotal++;
+			this.#pushRefSample(down[i]! / 32768);
 		}
 	}
 
@@ -164,16 +210,20 @@ export class BargeInDetector {
 			this.#pushPreroll(pcm);
 		}
 		const rms = frameRms(input);
-		const threshold = speechLevel(this.#noiseFloor ?? rms);
-		this.#updateNoiseFloor(rms, input.length / Math.max(1, sampleRate));
+		const floorForThreshold = this.#noiseFloor ?? (ttsSpeaking ? MIN_LEVEL / MARGIN : rms);
+		const threshold = speechLevel(floorForThreshold);
+		// Freeze noise floor adaptation during active TTS so robot playback never pumps threshold up.
+		if (!ttsSpeaking) {
+			this.#updateNoiseFloor(rms, input.length / Math.max(1, sampleRate));
+		}
 
-		// Keep reference ring wall-clock contiguous across silent gaps between utterances.
-		if (!ttsSpeaking && this.#refTotal > 0) {
+		// Keep reference ring wall-clock contiguous across silent gaps ONLY when playback tap is inactive.
+		const tapActive = this.#pushedSinceLastMic;
+		this.#pushedSinceLastMic = false;
+		if (!ttsSpeaking && !tapActive && this.#refTotal > 0) {
 			const padSamples = Math.max(1, Math.round((input.length * REF_RATE) / Math.max(1, sampleRate)));
-			const cap = this.#refRing.length;
 			for (let i = 0; i < padSamples; i++) {
-				this.#refRing[this.#refTotal % cap] = 0;
-				this.#refTotal++;
+				this.#pushRefSample(0);
 			}
 		}
 
@@ -184,14 +234,12 @@ export class BargeInDetector {
 				residualRatio = 1;
 			} else {
 				const mic16k =
-					sampleRate === REF_RATE
+					pcmToFloat32IfActive(pcm) ??
+					(sampleRate === REF_RATE
 						? input
-						: (() => {
-								const down = this.#micResampler.push(input, sampleRate);
-								const out = new Float32Array(down.length);
-								for (let i = 0; i < down.length; i++) out[i] = down[i]! / 32768;
-								return out;
-							})();
+						: rms >= MIN_LEVEL * 0.5
+							? linearResampleTo16k(input, sampleRate)
+							: new Float32Array(0));
 				residualRatio = this.#computeEchoResidual(mic16k, ttsSpeaking);
 			}
 		}
@@ -228,6 +276,7 @@ export class BargeInDetector {
 		for (let i = 0; i < len; i++) {
 			out[i] = this.#prerollRing[(start + i) % cap]!;
 		}
+		this.#prerollCount = 0;
 		return out;
 	}
 
@@ -264,10 +313,17 @@ export class BargeInDetector {
 		if (n === 0) return 0;
 		// Fail closed during active TTS if playback reference history is not yet warm.
 		if (this.#refTotal < n) return ttsSpeaking ? 0 : 1;
+
+		// Remove DC offset so microphone bias never corrupts cross-correlation.
+		let micMean = 0;
+		for (let i = 0; i < n; i++) micMean += mic16k[i]!;
+		micMean /= n;
+		const mic = new Float32Array(n);
 		let micMeanSq = 0;
 		for (let i = 0; i < n; i++) {
-			const s = mic16k[i]!;
-			micMeanSq += s * s;
+			const centered = mic16k[i]! - micMean;
+			mic[i] = centered;
+			micMeanSq += centered * centered;
 		}
 		micMeanSq /= n;
 		if (micMeanSq < MIN_SIGNAL_ENERGY) return 0;
@@ -279,41 +335,104 @@ export class BargeInDetector {
 
 		const evalLag = (lag: number): { corr: number; residual: number } => {
 			const base = this.#refTotal - lag - n;
-			let refMeanSq = 0;
+			let refSum = 0;
+			let refSumSq = 0;
 			let cross = 0;
 			for (let i = 0; i < n; i++) {
 				const idx = base + i;
 				const r = idx >= 0 && idx < this.#refTotal ? this.#refRing[idx % cap]! : 0;
-				refMeanSq += r * r;
-				cross += mic16k[i]! * r;
+				refSum += r;
+				refSumSq += r * r;
+				cross += mic[i]! * r;
 			}
-			refMeanSq /= n;
+			const refMean = refSum / n;
+			const refVar = refSumSq / n - refMean * refMean;
 			cross /= n;
-			if (refMeanSq < MIN_SIGNAL_ENERGY) return { corr: 0, residual: 1 };
-			const corr = Math.abs(cross) / Math.sqrt(refMeanSq * micMeanSq);
-			const projected = (cross * cross) / refMeanSq;
+			if (refVar < MIN_SIGNAL_ENERGY) return { corr: 0, residual: 1 };
+			const corr = Math.abs(cross) / Math.sqrt(refVar * micMeanSq);
+			const projected = (cross * cross) / refVar;
 			return { corr, residual: Math.max(0, micMeanSq - projected) / micMeanSq };
 		};
 
-		let bestLag = minLag;
-		let maxCorr = 0;
-		let bestResidual = 1;
-		for (let lag = minLag; lag <= maxLag; lag += COARSE_STEP_SAMPLES) {
-			const { corr, residual } = evalLag(lag);
-			if (corr > maxCorr) {
-				maxCorr = corr;
-				bestResidual = residual;
-				bestLag = lag;
+		// Decimated 4-sample low-pass coarse search (stride = 4 samples = 0.25 ms) never misses broadband speech peaks.
+		const nLp = Math.floor(n / COARSE_DECIM);
+		const topLags: { lag: number; corr: number }[] = [];
+		const pushCandidate = (lag: number, corr: number) => {
+			if (corr <= 0) return;
+			for (const entry of topLags) {
+				if (Math.abs(entry.lag - lag) <= COARSE_DECIM * 2) {
+					if (corr > entry.corr) {
+						entry.lag = lag;
+						entry.corr = corr;
+					}
+					return;
+				}
+			}
+			if (topLags.length < COARSE_TOP_K) {
+				topLags.push({ lag, corr });
+				return;
+			}
+			let minIdx = 0;
+			for (let i = 1; i < topLags.length; i++) {
+				if (topLags[i]!.corr < topLags[minIdx]!.corr) minIdx = i;
+			}
+			if (corr > topLags[minIdx]!.corr) topLags[minIdx] = { lag, corr };
+		};
+
+		let useLpCoarse = nLp >= 4;
+		let micLp: Float32Array | undefined;
+		let micLpMeanSq = 0;
+		if (useLpCoarse) {
+			micLp = new Float32Array(nLp);
+			for (let k = 0; k < nLp; k++) {
+				const base = k * COARSE_DECIM;
+				const v = (mic[base]! + mic[base + 1]! + mic[base + 2]! + mic[base + 3]!) / COARSE_DECIM;
+				micLp[k] = v;
+				micLpMeanSq += v * v;
+			}
+			micLpMeanSq /= nLp;
+			if (micLpMeanSq < Math.max(MIN_SIGNAL_ENERGY, micMeanSq * 0.05)) useLpCoarse = false;
+		}
+
+		if (useLpCoarse && micLp) {
+			const offsetEnd = COARSE_DECIM - 1;
+			for (let lag = minLag; lag <= maxLag; lag += COARSE_DECIM) {
+				const base = this.#refTotal - lag - n + offsetEnd;
+				let refSumSq = 0;
+				let cross = 0;
+				for (let k = 0; k < nLp; k++) {
+					const idx = base + k * COARSE_DECIM;
+					const r = idx >= 0 && idx < this.#refTotal ? this.#refLpRing[idx % cap]! : 0;
+					refSumSq += r * r;
+					cross += micLp[k]! * r;
+				}
+				const refMeanSq = refSumSq / nLp;
+				if (refMeanSq < MIN_SIGNAL_ENERGY) continue;
+				const corr = Math.abs(cross / nLp) / Math.sqrt(refMeanSq * micLpMeanSq);
+				pushCandidate(lag, corr);
+			}
+		} else {
+			// Fallback for very short frames or pure high-frequency tones near 4 kHz null: full-rate stride 4.
+			for (let lag = minLag; lag <= maxLag; lag += COARSE_DECIM) {
+				const { corr } = evalLag(lag);
+				pushCandidate(lag, corr);
 			}
 		}
-		// Fine 1-sample refinement around the best coarse lag (sub-millisecond alignment at 16 kHz).
-		const fineStart = Math.max(minLag, bestLag - COARSE_STEP_SAMPLES);
-		const fineEnd = Math.min(maxLag, bestLag + COARSE_STEP_SAMPLES);
-		for (let lag = fineStart; lag <= fineEnd; lag++) {
-			const { corr, residual } = evalLag(lag);
-			if (corr > maxCorr) {
-				maxCorr = corr;
-				bestResidual = residual;
+
+		if (topLags.length === 0) topLags.push({ lag: minLag, corr: 0 });
+
+		// Fine 1-sample full-rate refinement around the top coarse peaks (sub-millisecond alignment at 16 kHz).
+		let maxCorr = 0;
+		let bestResidual = 1;
+		for (const cand of topLags) {
+			const fineStart = Math.max(minLag, cand.lag - COARSE_DECIM);
+			const fineEnd = Math.min(maxLag, cand.lag + COARSE_DECIM);
+			for (let lag = fineStart; lag <= fineEnd; lag++) {
+				const { corr, residual } = evalLag(lag);
+				if (corr > maxCorr) {
+					maxCorr = corr;
+					bestResidual = residual;
+				}
 			}
 		}
 		return bestResidual;
@@ -394,8 +513,10 @@ export class Pcm16kResampler {
 		const merged = new Float32Array(this.#carry.length + filtered.length);
 		merged.set(this.#carry, 0);
 		merged.set(filtered, this.#carry.length);
+		if (merged.length === 0) return new Int16Array(0);
 
-		const outCount = Math.max(0, Math.floor((merged.length - this.#phase) / step));
+		const avail = merged.length - 1 - this.#phase;
+		const outCount = avail < 0 ? 0 : Math.floor(avail / step) + 1;
 		const pcm = new Int16Array(outCount);
 		for (let i = 0; i < outCount; i++) {
 			const pos = this.#phase + i * step;

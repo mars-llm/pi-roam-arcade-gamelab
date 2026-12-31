@@ -5,12 +5,14 @@
 import {
 	allow,
 	type Ctx,
+	callerKeyOf,
 	constant,
 	contribute,
 	deny,
 	type FacetHost,
 	invalid,
 	type KindName,
+	PI_WORKSPACE,
 	type PiRoamPrincipal,
 	type SessionId,
 	type ThingId,
@@ -20,7 +22,7 @@ import {
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { InstructionsKind } from "@earendil-works/pi-roam/v1/prompt";
-import { makeWorkspace, Things, thingServer, workspaceServer } from "@earendil-works/pi-roam/v1/server";
+import { Gives, makeWorkspace, Things, thingServer, workspaceServer } from "@earendil-works/pi-roam/v1/server";
 import { Secrets } from "@earendil-works/pi-roam/v1/server/secrets";
 import { SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
 import { SessionDefaultsKind, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
@@ -35,13 +37,11 @@ import {
 	type GameRow,
 	Lab,
 	LabApp,
-	type LabSettings,
 	MANIFEST_PATH,
 	ROOM_PATH,
 	RobotKind,
 	SpeechAttempts,
 	SpeechKind,
-	type VoiceProfile,
 } from "../contract.ts";
 import { normalizeLocale, translateFor } from "../messages.ts";
 import { arcadePlugin } from "../plugin.ts";
@@ -56,7 +56,7 @@ import {
 	searchExternalAssets,
 	verifyExternalAssetRefs,
 } from "./external-assets.ts";
-import { defined, signedUrl } from "./http-utils.ts";
+import { signedUrl } from "./http-utils.ts";
 
 const GAMES_PAGE = 50;
 const STAGED_MS = 10 * 60_000;
@@ -125,6 +125,7 @@ async function hideFromAbove(workspace: WorkspaceId, kind: KindName, ctx: Ctx): 
 
 export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 	const staged = new Map<string, Staged>();
+	const speechTokenLocks = new Map<string, Promise<void>>();
 
 	const deleteStaged = (key: string) => {
 		const entry = staged.get(key);
@@ -245,8 +246,12 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 			if (robot === undefined || robot.session !== "") return;
 			const lab = await ctx.get(Workspace, { workspace });
 			const children = await lab.children.watch(ctx);
-			const earlier = children.value.rows.find((row) => row.kind === SessionWorkspace.name);
-			await children.stop();
+			let earlier: (typeof children.value.rows)[number] | undefined;
+			try {
+				earlier = children.value.rows.find((row) => row.kind === SessionWorkspace.name);
+			} finally {
+				await children.stop();
+			}
 			const session =
 				earlier?.workspace ??
 				(
@@ -269,13 +274,15 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 	});
 
 	thingServer(host, RobotKind, {
-		implement: ({ thing, workspace, granted, self }) => {
+		implement: ({ thing, workspace, caller, granted, self }) => {
 			const store = self.get(ArcadeStore, {});
 			const configures = granted.has("configure");
 			const row = () => self.liveQuery(store.robots.one, { robot: thing }, { first: 1 });
 			const voiceProfileRow = () => self.liveQuery(store.voiceProfiles.one, { robot: thing }, { first: 1 });
 			const allSpeeches = () => self.liveQuery(store.speeches.all, {}, { first: 100 });
-			const allRobots = () => self.liveQuery(store.robots.all, {}, { first: 100 });
+			const piInfo = self.get(Workspace, { workspace: PI_WORKSPACE }).info;
+			const wsGives =
+				caller.kind !== "server" ? self.get(Gives, { workspace, callerKey: callerKeyOf(caller) }) : null;
 			let list: ReturnType<typeof gamesList> | undefined;
 			const gamesList = () => self.list("games", [[store.games.ofRobot, { robot: thing }]], { first: 100 });
 
@@ -286,16 +293,6 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 			};
 
 			let shows = 0;
-			const settingsNow = async (ctx: Ctx): Promise<LabSettings> => {
-				const found = (await store.robots.one.page({ robot: thing }, 1, ctx)).items[0];
-				if (found === undefined) throw invalid("args", `arcade.gamelab: no robot ${thing}`);
-				return found.settings;
-			};
-
-			const voiceProfileNow = async (ctx: Ctx): Promise<VoiceProfile> => {
-				const found = (await store.voiceProfiles.one.page({ robot: thing }, 1, ctx)).items[0];
-				return found?.profile ?? DEFAULT_VOICE_PROFILE;
-			};
 
 			return {
 				settings: () => self.derive([row()], ([{ rows }]) => rows[0]?.settings ?? FALLBACK_ROBOT_SETTINGS),
@@ -309,20 +306,25 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 					self.derive([row()], ([{ rows }]) =>
 						rows[0] === undefined || rows[0].showing === "" ? null : (rows[0].showing as GameId),
 					),
-				// Reactive check using plain liveQueries (Chord forbids plain state reading followed ThingsList.list).
+				// Reactive check matching `speechAt()` workspace ancestry & non-hidden visibility via `Gives` / `PI_WORKSPACE`.
 				speechReady: () =>
-					self.derive([allSpeeches(), allRobots()], ([speechesPage, robotsPage]) => {
-						const local = speechesPage.rows.find(
-							(s) => s.workspace === workspace && s.url !== "" && s.token !== "",
-						);
-						if (local !== undefined) return true;
-						const otherLabWorkspaces = new Set(
-							robotsPage.rows.filter((r) => r.workspace !== workspace).map((r) => r.workspace),
-						);
-						return speechesPage.rows.some(
-							(s) => s.url !== "" && s.token !== "" && !otherLabWorkspaces.has(s.workspace),
-						);
-					}),
+					wsGives !== null
+						? self.derive([allSpeeches(), wsGives.answers], ([speechesPage, answers]) =>
+								speechesPage.rows.some(
+									(s) =>
+										s.url !== "" &&
+										s.token !== "" &&
+										(s.workspace === workspace || answers[s.speech]?.ticks.includes("read") === true),
+								),
+							)
+						: self.derive([allSpeeches(), piInfo], ([speechesPage, pi]) =>
+								speechesPage.rows.some(
+									(s) =>
+										s.url !== "" &&
+										s.token !== "" &&
+										(s.workspace === workspace || s.workspace === pi.workspace),
+								),
+							),
 				games: () => {
 					list = gamesList();
 					return self.derive([list.value], ([{ rows, moreAfter }]) => ({
@@ -453,13 +455,11 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 					return listExternalAssetPacks(settings.sidecars.assetApiUrl, args);
 				},
 				setSettings: async (changes, ctx) => {
-					const settings = { ...(await settingsNow(ctx)), ...defined(changes) };
-					await store.setSettings({ robot: thing, settings }, ctx);
+					await store.patchRobotSettings({ robot: thing, patch: changes }, ctx);
 					return null;
 				},
 				setVoiceProfile: async (changes, ctx) => {
-					const profile = { ...(await voiceProfileNow(ctx)), ...defined(changes) };
-					await store.setVoiceProfile({ robot: thing, profile }, ctx);
+					await store.patchVoiceProfile({ robot: thing, patch: changes }, ctx);
 					return null;
 				},
 				renameGame: async ({ game, title, emoji }, ctx) => {
@@ -522,6 +522,14 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 					return null;
 				},
 				setToken: async ({ token }, ctx) => {
+					const prev = speechTokenLocks.get(thing) ?? Promise.resolve();
+					let release!: () => void;
+					const gate = new Promise<void>((resolve) => {
+						release = resolve;
+					});
+					const queued = prev.then(() => gate);
+					speechTokenLocks.set(thing, queued);
+					await prev;
 					const value = new TextEncoder().encode(token);
 					try {
 						const found = (await store.speeches.one.page({ speech: thing }, 1, ctx)).items[0];
@@ -534,6 +542,8 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 							);
 					} finally {
 						value.fill(0);
+						release();
+						if (speechTokenLocks.get(thing) === queued) speechTokenLocks.delete(thing);
 					}
 					return null;
 				},

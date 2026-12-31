@@ -3,6 +3,9 @@
 // Optional WebSocket voice room bridge (`WS <ROOM_PATH>/<workspace>/<robot>` -> `sts-server /room`).
 // Only active when a speech service URL + token are configured for the lab; otherwise closes cleanly with 1013.
 
+import http, { type IncomingMessage } from "node:http";
+import https from "node:https";
+import type { Socket } from "node:net";
 import {
 	type Ctx,
 	checkValue,
@@ -15,11 +18,11 @@ import {
 import { abortWhenLost, Http, type HttpRequest, People } from "@earendil-works/pi-roam/v1/server";
 import { ROOM_PATH, RobotId, RobotKind } from "./contract.ts";
 import { arcadePlugin } from "./plugin.ts";
-import { resolveSafeOutboundUrl } from "./server/http-utils.ts";
+import { resolveSafeOutboundUrl, safeLookup } from "./server/http-utils.ts";
 import { speechAt, withToken } from "./speech.ts";
 
 const OWNER_COMMANDS = new Set(["reset", "vad", "config", "speak", "cancel"]);
-const GUEST_COMMANDS = new Set(["reset", "vad"]);
+const GUEST_COMMANDS = new Set<string>();
 const PERMANENT_UPSTREAM_CODES = new Set([1008, 4401, 4403]);
 const MAX_PAYLOAD = 64 * 1024;
 const MAX_UPSTREAM_FRAME = 512 * 1024;
@@ -28,16 +31,170 @@ const MAX_EARLY_MSGS = 16;
 const MAX_EARLY_BYTES = 64 * 1024;
 const MAX_CONNS_PER_PERSON = 4;
 const MAX_CONNS_PER_ROBOT = 6;
+const MAX_GUEST_CONNS_PER_ROBOT = 4;
 const CONNECT_TIMEOUT_MS = 10_000;
+const PING_INTERVAL_MS = 30_000;
+const MAX_CLOSE_REASON_BYTES = 123;
 
 const activeByPerson = new Map<string, number>();
-const activeByRobot = new Map<string, number>();
+const activeByRobotOwner = new Map<string, number>();
+const activeByRobotGuest = new Map<string, number>();
 
 function bumpCount(map: Map<string, number>, key: string, delta: number): number {
 	const next = (map.get(key) ?? 0) + delta;
 	if (next <= 0) map.delete(key);
 	else map.set(key, next);
 	return Math.max(0, next);
+}
+
+/** Truncates a WebSocket close reason to <= 123 UTF-8 bytes without splitting multi-byte code points. */
+export function truncateCloseReason(reason: string, maxBytes = MAX_CLOSE_REASON_BYTES): string {
+	if (!reason) return "";
+	const buf = Buffer.from(reason, "utf8");
+	if (buf.byteLength <= maxBytes) return reason;
+	let end = maxBytes;
+	while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
+	return buf.subarray(0, end).toString("utf8");
+}
+
+function safeCloseClient(socket: BridgeSocket, code = 1000, reason = ""): void {
+	const safeCode =
+		Number.isInteger(code) &&
+		(code === 1000 ||
+			code === 1001 ||
+			code === 1008 ||
+			code === 1011 ||
+			code === 1013 ||
+			(code >= 3000 && code <= 4999))
+			? code
+			: 1011;
+	const safeReason = truncateCloseReason(reason);
+	try {
+		socket.close(safeCode, safeReason);
+	} catch {
+		try {
+			socket.close(safeCode);
+		} catch {}
+	}
+}
+
+type WsDispatchOptions = {
+	readonly path: string;
+	readonly origin: string | URL;
+	readonly method?: string;
+	readonly headers?: Record<string, string | string[] | undefined>;
+	readonly upgrade?: string;
+};
+
+type WsDispatchController = {
+	readonly aborted: boolean;
+	paused: boolean;
+	rawHeaders: Buffer[];
+	pause(): void;
+	resume(): void;
+	abort(reason?: unknown): void;
+};
+
+type WsDispatchHandler = {
+	onRequestStart?(controller: WsDispatchController): void;
+	onRequestUpgrade?(
+		controller: WsDispatchController,
+		statusCode: number,
+		headers: IncomingMessage["headers"],
+		socket: Socket,
+	): boolean | undefined;
+	onResponseError?(controller: WsDispatchController, error: Error): void;
+	// Undici v6 fallback methods
+	onUpgrade?(statusCode: number, rawHeaders: Buffer[], socket: Socket): void;
+	onError?(error: Error): void;
+};
+
+/**
+ * Pure-Node WebSocket dispatcher binding socket-level SSRF DNS validation (`safeLookup`),
+ * non-pooled connections (`agent: false`), and zero redirects (`maxRedirections: 0`).
+ */
+export function createSafeWsDispatcher(lookupFn = safeLookup): {
+	dispatch(opts: WsDispatchOptions, handler: WsDispatchHandler): boolean;
+} {
+	return {
+		dispatch(opts: WsDispatchOptions, handler: WsDispatchHandler): boolean {
+			let aborted = false;
+			let reqRef: http.ClientRequest | null = null;
+			const controller: WsDispatchController = {
+				get aborted() {
+					return aborted;
+				},
+				paused: false,
+				rawHeaders: [],
+				pause() {},
+				resume() {},
+				abort(reason?: unknown) {
+					aborted = true;
+					reqRef?.destroy(reason instanceof Error ? reason : new Error("WebSocket upgrade aborted"));
+				},
+			};
+			handler.onRequestStart?.(controller);
+
+			let settled = false;
+			const fail = (err: Error) => {
+				if (settled) return;
+				settled = true;
+				if (handler.onResponseError) handler.onResponseError(controller, err);
+				else handler.onError?.(err);
+			};
+
+			let target: URL;
+			try {
+				target = new URL(opts.path, opts.origin);
+			} catch {
+				fail(new Error("Invalid WebSocket upstream URL"));
+				return false;
+			}
+			if (target.protocol !== "http:" && target.protocol !== "https:") {
+				fail(new Error("Unsupported WebSocket upstream protocol"));
+				return false;
+			}
+			const mod = target.protocol === "https:" ? https : http;
+			const reqHeaders: Record<string, string | string[] | undefined> = {};
+			for (const [k, v] of Object.entries(opts.headers ?? {})) {
+				const lower = k.toLowerCase();
+				if (lower === "connection" || lower === "upgrade") continue;
+				reqHeaders[k] = v;
+			}
+			reqHeaders.Connection = "Upgrade";
+			reqHeaders.Upgrade = opts.upgrade ?? "websocket";
+			const req = mod.request(target, {
+				method: opts.method ?? "GET",
+				headers: reqHeaders,
+				agent: false,
+				lookup: lookupFn,
+			});
+			reqRef = req;
+
+			req.on("upgrade", (res: IncomingMessage, sock: Socket, head: Buffer) => {
+				if (settled) {
+					sock.destroy();
+					return;
+				}
+				settled = true;
+				if (head.length > 0) sock.unshift(head);
+				controller.rawHeaders = res.rawHeaders.map((h) => Buffer.from(h));
+				if (handler.onRequestUpgrade) {
+					handler.onRequestUpgrade(controller, res.statusCode ?? 101, res.headers, sock);
+				} else {
+					handler.onUpgrade?.(res.statusCode ?? 101, controller.rawHeaders, sock);
+				}
+			});
+			// Reject all non-upgrade responses (including 3xx redirects -> strict maxRedirections: 0).
+			req.on("response", (res: IncomingMessage) => {
+				res.destroy();
+				fail(new Error(`Unexpected HTTP status ${res.statusCode ?? 0}`));
+			});
+			req.on("error", (err: Error) => fail(err));
+			req.end();
+			return true;
+		},
+	};
 }
 
 export function serveVoice(host: Parameters<typeof contribute>[0]): void {
@@ -66,11 +223,17 @@ type BridgeSocket = {
 	readonly readyState: number;
 	readonly OPEN: number;
 	readonly bufferedAmount?: number;
+	readonly ping?: () => void;
+	readonly terminate?: () => void;
 	send(data: string | Uint8Array, options?: { readonly binary?: boolean }): void;
 	close(code?: number, reason?: string): void;
 	on(event: "message", cb: (data: Buffer | ArrayBuffer | Buffer[], binary: boolean) => void): void;
 	on(event: "close" | "error", cb: () => void): void;
 };
+
+type EarlyFrame =
+	| { readonly binary: true; readonly data: Uint8Array<ArrayBuffer> }
+	| { readonly binary: false; readonly data: string; readonly type: string };
 
 async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Promise<void> {
 	const { workspace, robot } = request.params;
@@ -80,35 +243,33 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 		checkValue(RobotId, robot) !== undefined ||
 		principal?.kind !== "person"
 	) {
-		socket.close(1008, "Not a robot");
+		safeCloseClient(socket, 1008, "Not a robot");
 		return;
 	}
 	const personKey = principal.person;
 	const robotKey = robot as string;
-	if (
-		(activeByPerson.get(personKey) ?? 0) >= MAX_CONNS_PER_PERSON ||
-		(activeByRobot.get(robotKey) ?? 0) >= MAX_CONNS_PER_ROBOT
-	) {
-		socket.close(1008, "Too many active voice connections");
-		return;
-	}
-	bumpCount(activeByPerson, personKey, 1);
-	bumpCount(activeByRobot, robotKey, 1);
-	let releasedQuota = false;
-	const releaseQuota = () => {
-		if (releasedQuota) return;
-		releasedQuota = true;
-		bumpCount(activeByPerson, personKey, -1);
-		bumpCount(activeByRobot, robotKey, -1);
-	};
 
-	// Track premature disconnects AND buffer early commands/audio during async setup awaits so nothing drops or leaks.
+	// Track premature disconnects and buffer early messages until auth + upstream connect complete.
 	let clientClosedEarly = false;
-	const early: (string | Uint8Array<ArrayBuffer>)[] = [];
-	let earlyBytes = 0;
+	let alive = true;
+	let roleResolved = false;
+	let canParticipate = false;
 	let allowedCommands: ReadonlySet<string> = OWNER_COMMANDS;
+	const early: EarlyFrame[] = [];
+	let earlyBytes = 0;
 	let upstream: WebSocket | null = null;
 	let safeSendUpstream: ((payload: string | Uint8Array<ArrayBuffer>) => void) | null = null;
+	let quotaAcquired = false;
+	let releasedQuota = false;
+	let quotaRobotMap: Map<string, number> = activeByRobotOwner;
+
+	const releaseQuota = () => {
+		if (!quotaAcquired || releasedQuota) return;
+		releasedQuota = true;
+		bumpCount(activeByPerson, personKey, -1);
+		bumpCount(quotaRobotMap, robotKey, -1);
+	};
+
 	socket.on("close", () => {
 		clientClosedEarly = true;
 		releaseQuota();
@@ -117,14 +278,27 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 		clientClosedEarly = true;
 		releaseQuota();
 	});
+	if (typeof socket.ping === "function") {
+		(socket as unknown as { on(event: string, cb: () => void): void }).on("pong", () => {
+			alive = true;
+		});
+	}
 	socket.on("message", (data: Buffer | ArrayBuffer | Buffer[], binary: boolean) => {
+		alive = true;
+		if (roleResolved && !canParticipate) return;
 		const buf = normalizeFrame(data);
 		if (binary) {
-			const frame = Uint8Array.from(buf);
-			if (upstream !== null && upstream.readyState === WebSocket.OPEN && safeSendUpstream !== null) {
+			const frame = new Uint8Array(buf);
+			if (
+				roleResolved &&
+				canParticipate &&
+				upstream !== null &&
+				upstream.readyState === WebSocket.OPEN &&
+				safeSendUpstream !== null
+			) {
 				safeSendUpstream(frame);
 			} else if (early.length < MAX_EARLY_MSGS && earlyBytes + frame.byteLength <= MAX_EARLY_BYTES) {
-				early.push(frame);
+				early.push({ binary: true, data: frame });
 				earlyBytes += frame.byteLength;
 			}
 			return;
@@ -137,14 +311,15 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 			return;
 		}
 		if (typeof type !== "string" || !allowedCommands.has(type)) return;
-		if (upstream !== null && upstream.readyState === WebSocket.OPEN && safeSendUpstream !== null) {
+		if (roleResolved && upstream !== null && upstream.readyState === WebSocket.OPEN && safeSendUpstream !== null) {
 			safeSendUpstream(text);
 		} else if (early.length < MAX_EARLY_MSGS && earlyBytes + text.length <= MAX_EARLY_BYTES) {
-			early.push(text);
+			early.push({ binary: false, data: text, type });
 			earlyBytes += text.length;
 		}
 	});
 
+	// Verify `play` ticks BEFORE incrementing connection quotas so unauthorized callers cannot exhaust slots.
 	let ref: Awaited<ReturnType<typeof ctx.get<typeof RobotKind.contract>>>;
 	let speech: Awaited<ReturnType<typeof speechAt>>;
 	let safeSpeechUrl: string | null;
@@ -152,137 +327,203 @@ async function bridge(socket: BridgeSocket, request: HttpRequest, ctx: Ctx): Pro
 	try {
 		ref = await ctx.get(RobotKind.contract, { workspace: workspace as WorkspaceId, thing: robot as RobotId });
 		if (withTicks(ref, "play") === undefined) {
-			releaseQuota();
-			socket.close(1008, "Not available");
+			safeCloseClient(socket, 1008, "Not available");
 			return;
 		}
+		canParticipate = withTicks(ref, "participate") !== undefined;
+		roleResolved = true;
+		allowedCommands = canParticipate ? OWNER_COMMANDS : GUEST_COMMANDS;
+		if (!canParticipate) {
+			early.length = 0;
+			earlyBytes = 0;
+		}
+		if (clientClosedEarly) return;
+
+		quotaRobotMap = canParticipate ? activeByRobotOwner : activeByRobotGuest;
+		const maxForRole = canParticipate ? MAX_CONNS_PER_ROBOT : MAX_GUEST_CONNS_PER_ROBOT;
+		if (
+			(activeByPerson.get(personKey) ?? 0) >= MAX_CONNS_PER_PERSON ||
+			(quotaRobotMap.get(robotKey) ?? 0) >= maxForRole
+		) {
+			// Return transient 1013 (not permanent 1008) so clients recover cleanly after brief reconnect overlaps.
+			safeCloseClient(socket, 1013, "Too many active voice connections");
+			return;
+		}
+		bumpCount(activeByPerson, personKey, 1);
+		bumpCount(quotaRobotMap, robotKey, 1);
+		quotaAcquired = true;
+
 		speech = await speechAt(workspace as WorkspaceId, ctx);
 		if (speech === undefined) {
 			releaseQuota();
-			socket.close(1013, "Speech service not configured");
+			safeCloseClient(socket, 1013, "Speech service not configured");
 			return;
 		}
 		safeSpeechUrl = await resolveSafeOutboundUrl(speech.url);
 		if (!safeSpeechUrl) {
 			releaseQuota();
-			socket.close(4403, "Invalid speech service URL");
+			safeCloseClient(socket, 4403, "Invalid speech service URL");
 			return;
 		}
 		name = await personName(ctx, principal.person);
 	} catch {
 		releaseQuota();
-		try {
-			socket.close(1011, "Speech setup failed");
-		} catch {}
-		return;
-	}
-	if (clientClosedEarly) return;
-
-	// Derive room role strictly from actual ticks (`participate` -> owner so kids can speak/cancel in their own lab; read-only viewers -> guest).
-	const canParticipate = withTicks(ref, "participate") !== undefined;
-	const role = canParticipate ? "owner" : "guest";
-	allowedCommands = canParticipate ? OWNER_COMMANDS : GUEST_COMMANDS;
-	const safeHeaderName = encodeURIComponent(Array.from(name).slice(0, 64).join(""));
-	try {
-		upstream = await withToken(
-			speech,
-			ctx,
-			async (token) =>
-				new WebSocket(`${safeSpeechUrl!.replace(/^http/, "ws")}/room`, {
-					headers: {
-						Authorization: `Bearer ${token}`,
-						"X-Room": roomOf(robot!),
-						"X-Participant-Id": principal.person.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "person",
-						"X-Participant-Name": safeHeaderName,
-						"X-Participant-Role": role,
-					},
-				} as unknown as string[]),
-		);
-	} catch {
-		releaseQuota();
-		socket.close(1011, "Speech service unavailable");
+		safeCloseClient(socket, 1011, "Speech setup failed");
 		return;
 	}
 	if (clientClosedEarly) {
-		try {
-			upstream.close();
-		} catch {}
 		releaseQuota();
 		return;
 	}
 
-	const liveUpstream = upstream;
-	liveUpstream.binaryType = "arraybuffer";
+	const role = canParticipate ? "owner" : "guest";
+	const safeHeaderName = encodeURIComponent(Array.from(name).slice(0, 64).join(""));
+	const upstreamUrl = `${safeSpeechUrl.replace(/^http/, "ws")}/room`;
+	const roomHeader = roomOf(robotKey);
+
 	let closed = false;
+	let earlyFlushed = false;
 	const lost = new AbortController();
-	const connectTimer = setTimeout(() => {
-		if (liveUpstream.readyState === WebSocket.CONNECTING) close(1011, "Speech service timeout");
-	}, CONNECT_TIMEOUT_MS);
-	connectTimer.unref?.();
+	let connectTimer: ReturnType<typeof setTimeout> | undefined;
+	let pingTimer: ReturnType<typeof setInterval> | undefined;
 
 	const close = (code = 1000, reason = "") => {
 		if (closed) return;
 		closed = true;
 		clearTimeout(connectTimer);
+		clearInterval(pingTimer);
 		lost.abort();
 		releaseQuota();
+		safeCloseClient(socket, code, reason);
 		try {
-			socket.close(code, reason);
-		} catch {}
-		try {
-			liveUpstream.close();
+			upstream?.close();
 		} catch {}
 	};
-	safeSendUpstream = (payload: string | Uint8Array<ArrayBuffer>) => {
-		if (liveUpstream.readyState !== WebSocket.OPEN) return;
-		// Backpressure guard: drop binary audio frames if upstream send buffer exceeds 256 KB
-		if (typeof payload !== "string" && liveUpstream.bufferedAmount > MAX_BUFFERED_BYTES) return;
-		try {
-			liveUpstream.send(payload);
-		} catch {
-			close(1011, "Speech service write failed");
+
+	const flushEarly = () => {
+		if (earlyFlushed || !canParticipate) {
+			early.length = 0;
+			earlyBytes = 0;
+			return;
 		}
-	};
-	liveUpstream.addEventListener("open", () => {
-		clearTimeout(connectTimer);
+		earlyFlushed = true;
 		for (const item of early.splice(0)) {
-			if (typeof item === "string") {
-				try {
-					const t = (JSON.parse(item) as { type?: unknown }).type;
-					if (typeof t !== "string" || !allowedCommands.has(t)) continue;
-				} catch {
-					continue;
-				}
+			if (item.binary) {
+				safeSendUpstream?.(item.data);
+			} else if (allowedCommands.has(item.type)) {
+				safeSendUpstream?.(item.data);
 			}
-			safeSendUpstream?.(item);
 		}
 		earlyBytes = 0;
-	});
-	liveUpstream.addEventListener("message", (event) => {
-		if (socket.readyState !== socket.OPEN) return;
-		try {
-			if (typeof event.data === "string") {
-				// Never drop JSON control events (transcript, speaking_done, error) on audio backpressure!
-				if (event.data.length > MAX_UPSTREAM_FRAME) return;
-				socket.send(event.data);
-			} else {
-				if ((socket.bufferedAmount ?? 0) > MAX_BUFFERED_BYTES) return;
-				const raw = event.data as ArrayBuffer;
-				if (raw.byteLength > MAX_UPSTREAM_FRAME) return;
-				socket.send(new Uint8Array(raw), { binary: true });
+	};
+
+	const attachUpstream = (ws: WebSocket) => {
+		upstream = ws;
+		ws.binaryType = "arraybuffer";
+		safeSendUpstream = (payload: string | Uint8Array<ArrayBuffer>) => {
+			if (ws.readyState !== WebSocket.OPEN) return;
+			// Backpressure guard: drop binary audio frames if upstream send buffer exceeds 256 KB.
+			if (typeof payload !== "string" && ws.bufferedAmount > MAX_BUFFERED_BYTES) return;
+			try {
+				ws.send(payload);
+			} catch {
+				close(1011, "Speech service write failed");
 			}
-		} catch {
-			close();
+		};
+		ws.addEventListener("open", () => {
+			clearTimeout(connectTimer);
+			flushEarly();
+		});
+		ws.addEventListener("message", (event) => {
+			if (socket.readyState !== socket.OPEN) return;
+			try {
+				if (typeof event.data === "string") {
+					// Never drop JSON control events (transcript, speaking_done, error) on audio backpressure!
+					if (event.data.length > MAX_UPSTREAM_FRAME) return;
+					socket.send(event.data);
+				} else {
+					if ((socket.bufferedAmount ?? 0) > MAX_BUFFERED_BYTES) return;
+					const raw = event.data as ArrayBuffer;
+					if (raw.byteLength > MAX_UPSTREAM_FRAME) return;
+					socket.send(new Uint8Array(raw), { binary: true });
+				}
+			} catch {
+				close();
+			}
+		});
+		ws.addEventListener("close", (event) => {
+			const code = PERMANENT_UPSTREAM_CODES.has(event.code) ? event.code : 1011;
+			close(code, event.reason || "Speech service closed");
+		});
+		ws.addEventListener("error", () => close(1011, "Speech service failed"));
+	};
+
+	connectTimer = setTimeout(() => {
+		if (upstream === null || upstream.readyState === WebSocket.CONNECTING) {
+			close(1011, "Speech service timeout");
 		}
-	});
-	liveUpstream.addEventListener("close", (event) => {
-		const code = PERMANENT_UPSTREAM_CODES.has(event.code) ? event.code : 1011;
-		close(code, event.reason || "Speech service closed");
-	});
-	liveUpstream.addEventListener("error", () => close(1011, "Speech service failed"));
+	}, CONNECT_TIMEOUT_MS);
+	connectTimer.unref?.();
+
+	if (typeof socket.ping === "function") {
+		pingTimer = setInterval(() => {
+			if (closed) return;
+			if (!alive) {
+				close(1001, "Client ping timeout");
+				try {
+					socket.terminate?.();
+				} catch {}
+				return;
+			}
+			alive = false;
+			try {
+				socket.ping?.();
+			} catch {
+				close(1011, "Client ping failed");
+			}
+		}, PING_INTERVAL_MS);
+		pingTimer.unref?.();
+	}
+
 	socket.on("close", () => close());
 	socket.on("error", () => close());
 	lost.signal.addEventListener("abort", () => close(1008, "Access ended"), { once: true });
+
+	let liveUpstream: WebSocket;
+	try {
+		liveUpstream = await withToken(speech, ctx, async (token) => {
+			// Attach binaryType and all listeners synchronously immediately after `new WebSocket(...)`
+			// so localhost `open`/`welcome`/`close`/`error` events during `withSecret` cleanup are never lost.
+			const ws = new WebSocket(upstreamUrl, {
+				headers: {
+					Authorization: `Bearer ${token}`,
+					"X-Room": roomHeader,
+					"X-Participant-Id": principal.person.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "person",
+					"X-Participant-Name": safeHeaderName,
+					"X-Participant-Role": role,
+				},
+				dispatcher: createSafeWsDispatcher(safeLookup),
+			} as unknown as string[]);
+			attachUpstream(ws);
+			return ws;
+		});
+	} catch {
+		close(1011, "Speech service unavailable");
+		return;
+	}
+
+	// Reconcile readyState & client disconnects that raced during `withToken` cleanup.
+	if (clientClosedEarly || closed) {
+		close();
+		return;
+	}
+	if (liveUpstream.readyState === WebSocket.OPEN) {
+		clearTimeout(connectTimer);
+		flushEarly();
+	} else if (liveUpstream.readyState === WebSocket.CLOSING || liveUpstream.readyState === WebSocket.CLOSED) {
+		close(1011, "Speech service closed");
+		return;
+	}
 	abortWhenLost(ref, "voiceUrl", lost, ctx);
 }
 

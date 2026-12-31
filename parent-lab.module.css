@@ -168,7 +168,6 @@
 }
 
 .cardName {
-	padding-inline-end: var(--semantic-dimension-size-small);
 	font: var(--semantic-typography-ui-primary);
 	font-weight: 600;
 	overflow: hidden;
@@ -176,20 +175,34 @@
 	white-space: nowrap;
 }
 
+.cardFooter {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	padding: 0 var(--semantic-dimension-space-padding-xx-small) var(--semantic-dimension-space-padding-xx-small)
+		var(--semantic-dimension-space-padding-small);
+}
+
 .cardMeta {
+	flex: 1;
+	min-inline-size: 0;
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;
 	gap: var(--semantic-dimension-space-gap-x-small);
-	padding-inline-end: var(--semantic-dimension-size-small);
 	color: var(--semantic-color-text-secondary);
 	font: var(--semantic-typography-ui-secondary);
 }
 
 .cardMore {
-	position: absolute;
-	inset-block-end: var(--semantic-dimension-space-padding-xx-small);
-	inset-inline-end: var(--semantic-dimension-space-padding-xx-small);
+	flex: 0 0 auto;
+}
+
+.loadMoreRow {
+	display: flex;
+	justify-content: center;
+	padding-block-start: var(--semantic-dimension-space-padding-x-small);
 }
 
 .robot {

@@ -16,6 +16,8 @@ clang --target=wasm32 -O3 -msimd128 -nostdlib \
   -Wl,--import-table \
   -Wl,--initial-memory=262144 \
   -Wl,--max-memory=262144 \
+  -Wl,--global-base=163840 \
+  -Wl,-z,stack-size=32768 \
   -o "${OUT}" "${SRC}"
 
 echo "Built ${OUT} ($(wc -c < "${OUT}" | tr -d ' ') bytes)"

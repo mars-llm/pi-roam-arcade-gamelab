@@ -12,7 +12,9 @@ import {
 	json,
 	method,
 	nul,
+	num,
 	obj,
+	opt,
 	queries,
 	str,
 	union,
@@ -23,6 +25,7 @@ import {
 	type AuditGrade,
 	type AuditId,
 	AuditRow,
+	ChildName,
 	DailyQuotaRow,
 	ErrorLine,
 	GameId,
@@ -31,21 +34,35 @@ import {
 	IdeaRow,
 	IdeaStatus,
 	LabSettings,
+	Language,
+	ModelRoutingConfig,
 	OvernightOutcome,
 	PipelineSettings,
 	PreferenceRow,
 	ProviderHealth,
 	QuotaCheckResult,
 	RobotId,
+	RobotName,
+	ScheduleConfig,
+	SidecarConfig,
+	SOURCES_MAX,
+	SourceHost,
+	SpokenRobotName,
+	SttEngineChoice,
 	StudioId,
 	StudioSnapshot,
 	SurpriseId,
 	SurpriseRow,
 	SurpriseStatus,
+	ThemePreset,
+	TtsPronunciationRule,
+	TtsQualityPreset,
 	UpgradeId,
 	UpgradeRow,
 	type UpgradeStatus,
+	VoiceChoice,
 	VoiceProfile,
+	VoiceResponseSpeed,
 } from "../contract.ts";
 import { arcadePlugin } from "../plugin.ts";
 
@@ -144,7 +161,37 @@ export const ArcadeStore = arcadePlugin.local("store", {
 		setSession: method(obj({ robot: RobotId, session: str() })),
 		setShowing: method(obj({ robot: RobotId, showing: str() })),
 		setSettings: method(obj({ robot: RobotId, settings: LabSettings })),
+		patchRobotSettings: method(
+			obj({
+				robot: RobotId,
+				patch: obj({
+					child: opt(ChildName),
+					age: opt(int({ min: 0, max: 18 })),
+					language: opt(Language),
+					robot: opt(RobotName),
+					spokenRobotName: opt(SpokenRobotName),
+					theme: opt(ThemePreset),
+					voice: opt(union([VoiceChoice, nul()])),
+					listenPauseSec: opt(num({ min: 0.5, max: 4.0 })),
+					dailyNewGamesLimit: opt(union([int({ min: 0, max: 50 }), nul()])),
+					sources: opt(arr(SourceHost, { max: SOURCES_MAX })),
+				}),
+			}),
+			LabSettings,
+		),
 		setVoiceProfile: method(obj({ robot: RobotId, profile: VoiceProfile })),
+		patchVoiceProfile: method(
+			obj({
+				robot: RobotId,
+				patch: obj({
+					responseSpeed: opt(VoiceResponseSpeed),
+					sttEngine: opt(SttEngineChoice),
+					ttsQuality: opt(TtsQualityPreset),
+					instantReactions: opt(bool()),
+				}),
+			}),
+			VoiceProfile,
+		),
 		clearRobot: method(obj({ robot: RobotId })),
 		saveGame: method(
 			obj({
@@ -180,6 +227,27 @@ export const ArcadeStore = arcadePlugin.local("store", {
 		putStudio: method(obj({ studio: StudioId })),
 		clearStudio: method(obj({ studio: StudioId })),
 		updateStudioSettings: method(obj({ studio: StudioId, settings: PipelineSettings }), PipelineSettings),
+		patchStudioSettings: method(
+			obj({
+				studio: StudioId,
+				patch: obj({
+					defaultDailyNewGamesLimit: opt(int({ min: 0, max: 50 })),
+					strictSandboxGuard: opt(bool()),
+					enforcePerformanceBudget: opt(bool()),
+					oneQuestionRule: opt(bool()),
+					autoPolishChecklist: opt(bool()),
+					strictPrivacyFilter: opt(bool()),
+					includeDownloadButton: opt(bool()),
+					maxHtmlKb: opt(int({ min: 32, max: 512 })),
+					privacyBlocklist: opt(arr(str({ min: 1, max: 64 }), { max: 100 })),
+					schedule: opt(ScheduleConfig),
+					modelRouting: opt(ModelRoutingConfig),
+					sidecars: opt(SidecarConfig),
+					ttsDictionary: opt(arr(TtsPronunciationRule, { max: 100 })),
+				}),
+			}),
+			PipelineSettings,
+		),
 		snapshot: method(obj({ studio: StudioId }), StudioSnapshot),
 		allChildNames: method(obj({}), arr(str())),
 		checkDailyQuota: method(obj({ studio: StudioId, robot: RobotId }), QuotaCheckResult),
@@ -196,7 +264,22 @@ export const ArcadeStore = arcadePlugin.local("store", {
 		),
 		setAutoImprove: method(obj({ robot: RobotId, game: GameId, enabled: bool(), tags: arr(str()) }), GameRow),
 		recordOvernightRun: method(
-			obj({ robot: RobotId, game: GameId, dateKey: str(), outcome: OvernightOutcome, note: str(), disarm: bool() }),
+			obj({
+				robot: RobotId,
+				game: GameId,
+				dateKey: str(),
+				outcome: OvernightOutcome,
+				note: str(),
+				disarm: bool(),
+				onlyIfDispatched: opt(bool()),
+				restoreSnapshot: opt(bool()),
+				keepSnapshot: opt(bool()),
+			}),
+			bool(),
+		),
+		staleOvernightRuns: method(
+			obj({ maxAgeMs: int() }),
+			arr(obj({ robot: RobotId, game: GameId, dateKey: str(), lastRunAt: EpochMs })),
 		),
 		claimOvernightRun: method(
 			obj({ studio: StudioId, robot: RobotId, game: GameId, windowKey: str() }),
@@ -262,7 +345,7 @@ export const ArcadeStore = arcadePlugin.local("store", {
 });
 
 // ============================================================================
-// SQLITE TABLES (13 tables — existing 12 tables frozen for zero-migration compatibility)
+// SQLITE TABLES (14 tables — all existing tables frozen for zero-migration compatibility)
 // ============================================================================
 
 export const Robots = arcadePlugin.table("robots", {

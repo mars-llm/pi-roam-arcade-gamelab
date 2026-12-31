@@ -141,8 +141,8 @@ export function KidStatusBanners({
 		if (count === 0) setUpgradeOpen(false);
 	}, [upgradeIdx, count]);
 
-	if (!magic.available) return null;
 	const {
+		available,
 		younger,
 		liveAlert,
 		isBuildingSurprise,
@@ -153,12 +153,12 @@ export function KidStatusBanners({
 		actionError,
 	} = magic;
 	const busy = Boolean(buildActive || voiceActive);
-	const showTwist = !younger && magic.twistOpen && !isBuildingSurprise && !limitReached && !creditsDepleted;
-	const showLimitBanner = limitReached && !creditsDepleted && !busy;
-	const showSurprisePill = isBuildingSurprise && activeSurprise !== undefined && !buildActive;
-	const currentUpgrade = busy
-		? undefined
-		: pendingUpgrades[Math.min(upgradeIdx, Math.max(0, pendingUpgrades.length - 1))];
+	const showTwist =
+		available && !younger && magic.twistOpen && !isBuildingSurprise && !limitReached && !creditsDepleted;
+	const showLimitBanner = available && limitReached && !creditsDepleted && !busy;
+	const showSurprisePill = available && isBuildingSurprise && activeSurprise !== undefined && !buildActive;
+	const currentUpgrade =
+		!available || busy ? undefined : pendingUpgrades[Math.min(upgradeIdx, Math.max(0, pendingUpgrades.length - 1))];
 	if (!liveAlert && !showTwist && !showLimitBanner && !showSurprisePill && !actionError && !currentUpgrade)
 		return null;
 
@@ -327,7 +327,6 @@ export function KidNightUpgradeButton({
 	robot,
 	game,
 	settings,
-	variant,
 	onToggled,
 	onError,
 }: {
@@ -335,7 +334,6 @@ export function KidNightUpgradeButton({
 	readonly robot: RobotId;
 	readonly game: GameRow;
 	readonly settings: LabSettings;
-	readonly variant: "card" | "drawer";
 	readonly onToggled?: (title: string, nowEnabled: boolean) => void;
 	readonly onError?: (msg: string) => void;
 }) {
@@ -358,11 +356,7 @@ export function KidNightUpgradeButton({
 		<button
 			aria-label={`${text} — ${game.title}`}
 			aria-pressed={enabled}
-			className={
-				variant === "card"
-					? `${styles.cardImproveBtn} ${enabled ? styles.cardImproveOn : ""}`
-					: `${styles.drawerImproveBtn} ${enabled ? styles.cardImproveOn : ""}`
-			}
+			className={`${styles.drawerImproveBtn} ${enabled ? styles.cardImproveOn : ""}`}
 			data-arcade-kid-improve={game.game}
 			data-enabled={enabled ? "true" : "false"}
 			disabled={action.pending}

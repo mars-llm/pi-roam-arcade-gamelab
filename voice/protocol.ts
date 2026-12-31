@@ -100,6 +100,6 @@ export function parseRoomFrame(raw: Uint8Array): DecodedAudioFrame | undefined {
 	return {
 		kind,
 		id: chars.join(""),
-		pcm: raw.slice(pcmOffset),
+		pcm: raw.subarray(pcmOffset),
 	};
 }

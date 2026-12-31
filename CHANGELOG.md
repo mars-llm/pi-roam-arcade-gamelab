@@ -10,6 +10,12 @@ This file records notable changes to Arcade GameLab (`arcade.gamelab`).
 - Audit-driven self-healing Overnight Auto-Improve (`server/automation.ts`) that runs `analyzeGameHtml` and checks recorded runtime errors before dispatching upgrades so detected issues are fixed first.
 - Native 4x4 animated character sheet (`*-sheet-4x4.png`) dimension probing and bounded 5-minute `HEAD` verification caching in `server/external-assets.ts`.
 
+### Fixed
+
+- Frontend UX, accessibility, and 4-language i18n polish: clear stale build cards when robot replies begin, add explicit Save action on secret token inputs, wire `moreAfter` pagination and non-overlapping card actions in `ParentView`, replace `ignoringPopRef` with monotonic history guard IDs, keep `GameFrame` loading overlay visible until `iframe.onLoad` with localized timeout errors, add focus trapping and modal roles on kid dialogs, fix EN/DE/ES singular pluralization and JA Night Extra copy, switch infinite CSS animations to composited transforms, and remove 20 unused i18n entries.
+- Pixel Forge hardening (`pixel-forge.ts`, `scripts/build-pixel-forge.mjs`, `scripts/build-wasm.sh`): include algorithm revision and palette hash in `FORGE_CACHE_VERSION`, freeze Mode 3 `PALETTES`, guard `MAT`/`ACT`/`PALETTES` with `Object.hasOwn`, cap Mode 3 action lists, normalize hex-string custom palettes, enforce WASM weight minimum byte lengths, bound PNG inflate output to exact scanline size, and fix 16-bit `tRNS` color-key comparison.
+- Packaging, CI, and documentation: exclude `assets/screenshots/` from npm package `files`, pin `gitleaks` SHA-256 verification in CI, align `THIRD_PARTY_NOTICES.md` with `LICENSE` and bundled asset licenses, exclude `.env*`/`.state`/`coverage` in `test/page/plugin-copy.ts`, and update `README.md` and `CONTRIBUTING.md`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added
