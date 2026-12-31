@@ -651,6 +651,7 @@ describe("http-routes.ts live & export handlers", () => {
 						studio,
 						settings: {
 							...defaultStudioSettings(),
+							privacyBlocklist: ["Leo"],
 							sidecars: {
 								assetApiUrl: `http://127.0.0.1:${port}/api`,
 								assetBaseUrl: "/",

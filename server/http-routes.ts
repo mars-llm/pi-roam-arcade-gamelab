@@ -625,10 +625,16 @@ async function runExportGamePage(
 	}
 
 	// Inline built-in pixel-forge.min.js if referenced (linear O(N), accepts optional ?query/#hash)
+	let forgeInlineScript = "";
 	outHtml = replaceExternalScriptTags(
 		outHtml,
 		(src) => FORGE_EXPORT_SRC_RE.test(src.trim()),
-		() => `<script>${escapeInlineJs(buildPixelForgeRuntimeJs())}</script>`,
+		() => {
+			if (!forgeInlineScript) {
+				forgeInlineScript = `<script>${escapeInlineJs(buildPixelForgeRuntimeJs())}</script>`;
+			}
+			return forgeInlineScript;
+		},
 	).html;
 
 	// Embed built-in Pixel Forge PNGs from ArcadeStore AND optional external catalog assets
@@ -834,9 +840,11 @@ async function runExportGamePage(
 	}
 	outHtml = injectIntoHead(outHtml, headPayload);
 
-	// Final privacy guard on the assembled output (base64 data URIs are stripped inside scanPrivacyLeaks)
+	// Final privacy guard on assembled output (exclude our own deterministic WASM+weights Pixel Forge bundle
+	// so random 3-letter sequences inside base64 neural weights never trigger false-positive child-name blocks).
 	if (studioSettings.strictPrivacyFilter) {
-		const finalLeaks = scanPrivacyLeaks(outHtml, exportBlocklist);
+		const scanTarget = forgeInlineScript ? outHtml.replaceAll(forgeInlineScript, "") : outHtml;
+		const finalLeaks = scanPrivacyLeaks(scanTarget, exportBlocklist);
 		if (finalLeaks.length > 0) {
 			return { kind: "json", status: 422, value: { ok: false, findings: [...finalLeaks] } };
 		}
