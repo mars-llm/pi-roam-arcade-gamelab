@@ -14,9 +14,9 @@ import {
 	ThingsList,
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
-import type { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
+import type { ConversationKey, ModelChoice } from "@earendil-works/pi-roam/v1/harness";
 import { ServerRuntime } from "@earendil-works/pi-roam/v1/server";
-import { AgentKind, type AgentThingId, SessionControl } from "@earendil-works/pi-roam/v1/sessions";
+import { AgentConversation, AgentKind, type AgentThingId, SessionControl } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	analyzeGameHtml,
 	classifyModelError,
@@ -96,6 +96,7 @@ async function inspectSessionAgent(
 	ctx: Ctx,
 ): Promise<{
 	readonly agentThing: AgentThingId | null;
+	readonly mainConversation: ConversationKey | null;
 	readonly runKind: string;
 	readonly lastActivityAt: number;
 	readonly errorDetail: string;
@@ -112,9 +113,10 @@ async function inspectSessionAgent(
 		}
 		const primaryAgent = agentThings[0] ?? null;
 		if (primaryAgent === null) {
-			return { agentThing: null, runKind: "missing", lastActivityAt: 0, errorDetail: "" };
+			return { agentThing: null, mainConversation: null, runKind: "missing", lastActivityAt: 0, errorDetail: "" };
 		}
 		let anyBusy = false;
+		let primaryMainConversation: ConversationKey | null = null;
 		let primaryRunKind = "unknown";
 		let maxActivityAt = 0;
 		let errorDetail = "";
@@ -142,6 +144,7 @@ async function inspectSessionAgent(
 			}
 			if (i === 0) {
 				const mainConv = rows.find((c) => c.conversation === mainKey) ?? rows[0];
+				primaryMainConversation = mainKey ?? mainConv?.conversation ?? null;
 				primaryRunKind = mainConv?.run?.kind ?? "unknown";
 				if (mainConv?.run?.kind === "failed") {
 					errorDetail = mainConv.run.detail ?? mainConv.run.reason;
@@ -157,6 +160,7 @@ async function inspectSessionAgent(
 
 		return {
 			agentThing: primaryAgent,
+			mainConversation: primaryMainConversation,
 			runKind: anyBusy ? "busy" : primaryRunKind,
 			lastActivityAt: maxActivityAt,
 			errorDetail,
@@ -636,18 +640,41 @@ async function runResetLabContexts(
 				continue;
 			}
 			const gamesCount = (await store.gameMeta.ofRobot.page({ robot: r.robot }, 200, ctx)).items.length;
+			const instructions = `Keep only active game themes, child preferences, and the fact that ${gamesCount} games are stored safely in ArcadeStore for ${safeRobotName}. Drop old build transcripts and verbose tool outputs.`;
 			const summary = `[Arcade GameLab Zero-Loss Daily Fresh Context] Start a clean conversation context for ${safeRobotName} (${gamesCount} games stored safely in ArcadeStore).`;
 			await runtime.value.host.root(async (root) => {
-				const ctrl = await root.get(SessionControl, { session: r.session as SessionId });
-				await ctrl.send(
-					{
-						text: summary,
-						author: { kind: "plugin", plugin: arcadePlugin.name, name: "Arcade Context Reset" },
-						whenBusy: "followUp",
-						requestId: `reset-${Date.now()}-${r.robot}-${crypto.randomUUID().slice(0, 6)}`,
-					},
-					root,
-				);
+				let compacted = false;
+				if (info.mainConversation !== null) {
+					const conv = await root.get(AgentConversation, {
+						session: r.session as SessionId,
+						conversation: info.mainConversation,
+					});
+					if (conv.compact) {
+						try {
+							await conv.compact({ instructions }, root);
+							compacted = true;
+						} catch (err) {
+							const msg = err instanceof Error ? err.message : String(err);
+							if (/nothing to compact|already running/i.test(msg)) {
+								compacted = true;
+							} else {
+								throw err;
+							}
+						}
+					}
+				}
+				if (!compacted) {
+					const ctrl = await root.get(SessionControl, { session: r.session as SessionId });
+					await ctrl.send(
+						{
+							text: summary,
+							author: { kind: "plugin", plugin: arcadePlugin.name, name: "Arcade Context Reset" },
+							whenBusy: "followUp",
+							requestId: `reset-${Date.now()}-${r.robot}-${crypto.randomUUID().slice(0, 6)}`,
+						},
+						root,
+					);
+				}
 			}, ctx);
 			reset.push(safeChild);
 			resetRobotIds.push(r.robot);
