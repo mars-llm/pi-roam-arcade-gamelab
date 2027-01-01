@@ -763,6 +763,7 @@ export class VoiceEngine {
 		clearTimeout(this.#turnExpiryTimer);
 		this.#turnExpiryTimer = undefined;
 		clearTimeout(this.#heardTimer);
+		this.#heardTimer = undefined;
 		clearTimeout(this.#errorTimer);
 		clearTimeout(this.#fillerTimer);
 		clearTimeout(this.#followUpOpenTimer);
@@ -1291,7 +1292,12 @@ export class VoiceEngine {
 			}
 			if (!this.#displaySkipped.has(ans.key) && ans.text.trim()) {
 				const clean = stripMarkdownForDisplay(ans.text);
-				if (clean) this.lastReplyText = clean.length > 340 ? `…${clean.slice(-337)}` : clean;
+				if (clean) {
+					const nextReply = clean.length > 340 ? `…${clean.slice(-337)}` : clean;
+					const isNewReply = nextReply !== this.lastReplyText || !this.#skipAnswers.has(ans.key);
+					this.lastReplyText = nextReply;
+					if (isNewReply) this.#clearHeard();
+				}
 			}
 			if (this.#skipAnswers.has(ans.key)) continue;
 			const dedupKey = normalizeDedupText(ans.text);
@@ -1391,6 +1397,7 @@ export class VoiceEngine {
 	#onTtsStart(id: string, sampleRate: number): void {
 		if (!this.#speechOutputEnabled || !this.#isLeaderTab || this.#isUtteranceSilenced(id)) return;
 		clearTimeout(this.#fillerTimer);
+		this.#clearHeard();
 		this.#trackInflight(id);
 		this.#utteranceRates.set(id, sampleRate);
 		this.saying = this.#sentenceLabels.get(id) ?? this.saying;
@@ -1666,10 +1673,17 @@ export class VoiceEngine {
 			: [];
 	}
 
+	#clearHeard(): void {
+		clearTimeout(this.#heardTimer);
+		this.#heardTimer = undefined;
+		this.heard = undefined;
+	}
+
 	#showHeard(text: string): void {
 		this.heard = text;
 		clearTimeout(this.#heardTimer);
 		this.#heardTimer = setTimeout(() => {
+			this.#heardTimer = undefined;
 			this.heard = undefined;
 			this.#refreshPhase();
 		}, HEARD_DISPLAY_MS);

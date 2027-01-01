@@ -515,4 +515,92 @@ describe("script-validator.ts & server-validator.ts", () => {
 			"Nested class expression inside `extends (...)` must preserve outer class expression state",
 		);
 	});
+
+	it("blocks #91 H1 foreign IP/scope-barrier bypasses and all H2 JS lexer TDZ bypasses", () => {
+		// H1 Repro 1a & 1b: TDZ inside HTML scripts revealed after IP end-tag unwind and scope-barrier preservation
+		const repro1a = `<!doctype html><html><body><svg><desc></svg><![CDATA[><script>const a = b; const b = 1;</script>]]></body></html>`;
+		assert.ok(detectHtmlScriptDefects(repro1a).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		const repro1b = `<!doctype html><html><body><div><table><tr><td><svg><g></div><title><script>const a = b; const b = 1;</script></title></svg></td></tr></table></div></body></html>`;
+		assert.ok(detectHtmlScriptDefects(repro1b).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		// H2 Repros in tokenizeJs -> detectTdzDefects
+		const tdzCases: readonly { readonly label: string; readonly code: string }[] = [
+			{
+				label: "spread typeof regex",
+				code: `const a = [...typeof /[/*]/]; const x = lateVar; const lateVar = 1; // */`,
+			},
+			{
+				label: "spread function expression division",
+				code: `const o = { ...function() {} / (lateVar) / 1 }; const lateVar = 1;`,
+			},
+			{
+				label: "arrow expression function division",
+				code: `[1].map(() => function() {} / (lateVar) / 1); const lateVar = 1;`,
+			},
+			{
+				label: "arrow expression class division",
+				code: `[1].map(() => class {} / (lateVar) / 1); const lateVar = 1;`,
+			},
+			{
+				label: "for-of destructuring default inside bracket",
+				code: `for (let [a = 1] of /[/*]/.exec("*") ?? []) { const x = lateVar; const lateVar = 1; } // */`,
+			},
+			{
+				label: "async string method await regex",
+				code: `const o = { async "m"() { await /[/*]/.exec("*"); } }; const x = lateVar; const lateVar = 1; // */`,
+			},
+			{
+				label: "async numeric method await regex",
+				code: `const o = { async 0() { await /[/*]/.exec("*"); } }; const x = lateVar; const lateVar = 1; // */`,
+			},
+			{
+				label: "async private method await regex",
+				code: `class C { async #m() { await /[/*]/.exec("*"); } } const x = lateVar; const lateVar = 1; // */`,
+			},
+			{
+				label: "async escaped method await regex",
+				code: `const o = { async \\u006d() { await /[/*]/.exec("*"); } }; const x = lateVar; const lateVar = 1; // */`,
+			},
+			{
+				label: "async escaped single-param arrow await regex",
+				code: `const f = async \\u0078 => await /[/*]/.exec("*"); const x = lateVar; const lateVar = 1; // */`,
+			},
+			{
+				label: "async outer class generator computed key await regex",
+				code: `async function outer() { class C { *[await /[/*]/.exec("*")]() {} } } const x = lateVar; const lateVar = 1; // */`,
+			},
+			{
+				label: "ternary colon exits async expression arrow",
+				code: `const await = 1; const f = true ? async () => 1 : await / (lateVar) / 1; const lateVar = 1;`,
+			},
+			{
+				label: "sync string method inside outer async resets inAsync",
+				code: `const await = 1; async function outer() { const o = { "m"() { const x = await / (lateVar) / 1; const lateVar = 1; } }; }`,
+			},
+			{
+				label: "sync numeric method inside outer async resets inAsync",
+				code: `const await = 1; async function outer() { const o = { 0() { const x = await / (lateVar) / 1; const lateVar = 1; } }; }`,
+			},
+			{
+				label: "sync escaped method inside outer async resets inAsync",
+				code: `const await = 1; async function outer() { const o = { \\u006d() { const x = await / (lateVar) / 1; const lateVar = 1; } }; }`,
+			},
+			{
+				label: "sync private method inside outer async resets inAsync",
+				code: `const await = 1; async function outer() { class C { #m() { const x = await / (lateVar) / 1; const lateVar = 1; } } }`,
+			},
+			{
+				label: "async arrow containing ternary preserves inAsync after inner colon",
+				code: `const f = async (c) => c ? 1 : await /[/*]/.exec("*"); const x = lateVar; const lateVar = 1; // */`,
+			},
+		];
+
+		for (const { label, code } of tdzCases) {
+			assert.ok(
+				detectTdzDefects(code).some((d) => d.kind === "tdz" && d.message.includes('"lateVar"')),
+				`detectTdzDefects must catch TDZ for: ${label}`,
+			);
+		}
+	});
 });

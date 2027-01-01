@@ -2386,6 +2386,239 @@ describe("voice/playback.ts, voice/instant-cache.ts & voice.ts helpers", () => {
 			if (prevNavDesc) Object.defineProperty(globalThis, "navigator", prevNavDesc);
 		}
 	});
+
+	it("clears heard timer on new quiet/typing reply and on #onTtsStart in voice mode (#89 MEDIUM #1)", async () => {
+		const scheduledSources: Array<{ onended: (() => void) | null }> = [];
+		class HeardAudioContext {
+			state: AudioContextState = "running";
+			onstatechange: (() => void) | null = null;
+			currentTime = 0;
+			destination = { connect() {}, disconnect() {} };
+			async resume() {}
+			async close() {
+				this.state = "closed";
+			}
+			createGain() {
+				return {
+					gain: { value: 1, cancelScheduledValues() {}, setValueAtTime() {}, linearRampToValueAtTime() {} },
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createBiquadFilter() {
+				return { type: "highpass", frequency: { value: 0 }, connect() {}, disconnect() {} };
+			}
+			createDynamicsCompressor() {
+				return {
+					threshold: { value: 0 },
+					knee: { value: 0 },
+					ratio: { value: 0 },
+					attack: { value: 0 },
+					release: { value: 0 },
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createScriptProcessor() {
+				return { onaudioprocess: null, connect() {}, disconnect() {} };
+			}
+			createBuffer(_ch: number, frames: number, rate: number) {
+				const data = new Float32Array(frames);
+				return { sampleRate: rate, length: frames, duration: frames / rate, getChannelData: () => data };
+			}
+			createBufferSource() {
+				const src = {
+					buffer: null as unknown,
+					onended: null as (() => void) | null,
+					connect() {},
+					disconnect() {},
+					start() {},
+					stop() {},
+				};
+				scheduledSources.push(src);
+				return src;
+			}
+		}
+
+		class HeardWebSocket {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readonly OPEN = 1;
+			readyState = 1;
+			binaryType = "arraybuffer";
+			sent: string[] = [];
+			onopen: (() => void) | null = null;
+			onmessage: ((ev: { data: unknown }) => void) | null = null;
+			onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+			onerror: (() => void) | null = null;
+			constructor() {
+				sockets.push(this);
+				queueMicrotask(() => {
+					if (this.readyState === 1) this.onopen?.();
+				});
+			}
+			send(data: string): void {
+				this.sent.push(data);
+			}
+			close(): void {
+				this.readyState = 3;
+			}
+			emit(msg: unknown): void {
+				this.onmessage?.({ data: JSON.stringify(msg) });
+			}
+			emitBinary(frame: Uint8Array): void {
+				this.onmessage?.({ data: frame.slice().buffer });
+			}
+		}
+
+		const sockets: HeardWebSocket[] = [];
+		const prevWs = globalThis.WebSocket;
+		const prevLoc = (globalThis as { location?: unknown }).location;
+		const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+		(globalThis as { WebSocket: unknown }).WebSocket = HeardWebSocket;
+		(globalThis as { location: unknown }).location = { origin: "https://example.test" };
+		(globalThis as { AudioContext: unknown }).AudioContext = HeardAudioContext;
+
+		const drainAsync = () => new Promise<void>((r) => setTimeout(r, 15));
+		const makeChat = () => {
+			let value: ConversationView = { docs: {}, entries: [] } as unknown as ConversationView;
+			let emit: ((msg: { kind: "value"; value: ConversationView }) => Promise<void> | void) | undefined;
+			let nextId = 0;
+			return {
+				chat: {
+					view: {
+						get value() {
+							return value;
+						},
+						watch: async () => ({
+							value,
+							start(cb: (msg: { kind: "value"; value: ConversationView }) => Promise<void> | void) {
+								emit = cb;
+							},
+							stop: async () => {},
+						}),
+					},
+					run: async <T>(fn: (ctx: Ctx) => Promise<T>) => ({
+						kind: "ok" as const,
+						value: await fn(BACKGROUND_CONTEXT as unknown as Ctx),
+					}),
+					send: async () => {},
+					stop: async () => ({ restored: [] }),
+				},
+				emitBusy: async () => {
+					value = { ...value, docs: { "pi.live": { run: { id: "r1" } } } } as unknown as ConversationView;
+					await emit?.({ kind: "value", value });
+				},
+				emitAnswer: async (text: string) => {
+					nextId += 1;
+					value = {
+						docs: {},
+						entries: [
+							...value.entries,
+							{
+								id: nextId,
+								model: [{ role: "assistant", timestamp: 2000 + nextId, content: [{ type: "text", text }] }],
+							},
+						],
+					} as unknown as ConversationView;
+					await emit?.({ kind: "value", value });
+				},
+			};
+		};
+
+		const quietChat = makeChat();
+		const quietEngine = new VoiceEngine(
+			{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-quiet" },
+			() => quietChat.chat as unknown as ReturnType<ConstructorParameters<typeof VoiceEngine>[1]>,
+			() => ({ engine: "supertonic", voice: "v1", speed: 1, language: "en" }),
+			() => {},
+			() => true,
+		);
+
+		const voiceChat = makeChat();
+		const voiceEngine = new VoiceEngine(
+			{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-voice" },
+			() => voiceChat.chat as unknown as ReturnType<ConstructorParameters<typeof VoiceEngine>[1]>,
+			() => ({ engine: "supertonic", voice: "v1", speed: 1, language: "en" }),
+			() => {},
+			() => true,
+		);
+
+		try {
+			// Repro A (Quiet/Typing mode): fast reply immediately clears unexpired 5s `heard` so `lastReplyText` is shown
+			quietEngine.setSpeechOutputEnabled(false);
+			quietEngine.startTextOnly();
+			await drainAsync();
+			quietEngine.clearReplyText("Hi");
+			assert.equal(quietEngine.heard, "Hi");
+			assert.equal(quietEngine.lastReplyText, undefined);
+
+			await quietChat.emitAnswer("Hi! What game shall we build?");
+			await drainAsync();
+			assert.equal(quietEngine.lastReplyText, "Hi! What game shall we build?");
+			assert.equal(quietEngine.heard, undefined, "new reply in quiet/typing mode must clear heard immediately");
+
+			// Repro B (Voice mode, short < 5s TTS reply): `#onTtsStart` clears `heard` so post-TTS never flashes back
+			voiceEngine.startSpeakerOnly();
+			await drainAsync();
+			const ws = sockets.at(-1)!;
+
+			// Deliver first turn reply so conversation has an existing completed answer
+			await voiceChat.emitAnswer("Ready to play!");
+			await drainAsync();
+			assert.equal(voiceEngine.lastReplyText, "Ready to play!");
+
+			// Child speaks "Ready?" -> `#showHeard("Ready?")`; thinking update with only old reply must NOT wipe `heard`
+			ws.emit({ type: "final", text: "Ready?" });
+			assert.equal(voiceEngine.heard, "Ready?");
+			await voiceChat.emitBusy();
+			await drainAsync();
+			assert.equal(
+				voiceEngine.heard,
+				"Ready?",
+				"stale completed reply must not clear heard while robot is thinking",
+			);
+
+			// Assistant sends short reply "Yes!", then TTS starts even if `heard` was re-shown right before tts_start
+			ws.sent.length = 0;
+			await voiceChat.emitAnswer("Yes!");
+			await drainAsync();
+			const speakMsg = ws.sent
+				.map((s) => JSON.parse(s) as { type?: string; id?: string })
+				.find((m) => m.type === "speak");
+			assert.ok(speakMsg?.id, "voice engine must send speak command");
+
+			// Explicitly verify `#onTtsStart` itself clears an active `heard` banner
+			voiceEngine.clearReplyText("Ready?");
+			assert.equal(voiceEngine.heard, "Ready?");
+			ws.emit({ type: "tts_start", id: speakMsg.id, engine: "supertonic", voice: "v1", sampleRate: 24000 });
+			assert.equal(voiceEngine.heard, undefined, "#onTtsStart must clear active heard immediately");
+			assert.equal(voiceEngine.saying, "Yes!");
+			assert.equal(voiceEngine.phase, "speaking");
+
+			// Push a valid AGENT_AUDIO PCM frame + finish stream well within 5s -> `saying` clears and `heard` stays undefined (no flash-back)
+			const idBytes = [...Buffer.from(speakMsg.id, "ascii")];
+			const headerLen = 2 + idBytes.length;
+			const pad = headerLen & 1 ? [0] : [];
+			const pcmFrame = new Uint8Array([AGENT_AUDIO, idBytes.length, ...idBytes, ...pad, ...new Uint8Array(960)]);
+			ws.emitBinary(pcmFrame);
+			ws.emit({ type: "tts_done", id: speakMsg.id, cancelled: false });
+			await drainAsync();
+			assert.ok(scheduledSources.length >= 1, "PCM frame must schedule audio playback");
+			for (const src of scheduledSources) src.onended?.();
+			await drainAsync();
+			assert.equal(voiceEngine.saying, undefined);
+			assert.equal(voiceEngine.heard, undefined, "post-TTS end must never flash back to unexpired heard text");
+		} finally {
+			quietEngine.stop();
+			voiceEngine.stop();
+			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
+			(globalThis as { location?: unknown }).location = prevLoc;
+			(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+		}
+	});
 });
 
 describe("lab-route.ts", () => {

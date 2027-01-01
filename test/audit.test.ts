@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { deflateSync } from "node:zlib";
 import type { EpochMs } from "@earendil-works/pi-roam/v1";
 import {
 	analyzeGameHtml,
@@ -1012,5 +1013,240 @@ describe("audit.ts", () => {
 
 		const benignParamGif = `<img src='data:image/gif;charset=utf-8;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'>`;
 		assert.deepEqual(scanPrivacyLeaks(benignParamGif, ["SecretChildName"]), []);
+	});
+
+	it("blocks #91 H1 IP end-tags/scope barriers, H2 JS lexer bypasses, and M1 omitted-MIME/escaped URIs", () => {
+		const settings = defaultStudioSettings();
+
+		// H1 Repro 1a: Integration-point end tags (`<svg><desc></svg>`, `<title>`, `<foreignObject>`, `<math><mi></math>`, `</p>`, `</br>`, `</div>`)
+		const repro1a = `<!doctype html><html><body><svg><desc></svg><![CDATA[><script>eval('1');fetch('https://example.com');localStorage.setItem('a','b');ctx.filter='blur(8px)';const a=b;const b=1;</script><meta http-equiv="refresh" content="0;url=https://evil.test">]]><canvas id="c"></canvas><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		const repro1aJs = extractJsForAudit(repro1a, true);
+		assert.ok(repro1aJs.includes("eval("));
+		assert.ok(repro1aJs.includes("fetch("));
+		assert.ok(repro1aJs.includes("localStorage"));
+		assert.ok(extractJsForAudit(repro1a, false).includes("ctx.filter"));
+		assert.ok(!stripCspAndRefreshMeta(repro1a).includes("refresh"));
+		const repro1aRes = analyzeGameHtml(repro1a, settings);
+		assert.ok(repro1aRes.findings.some((f) => f.includes("eval")));
+		assert.ok(repro1aRes.findings.some((f) => f.includes("network")));
+		assert.ok(repro1aRes.findings.some((f) => f.includes("localStorage")));
+		assert.ok(repro1aRes.findings.some((f) => f.includes("blur")));
+		assert.ok(repro1aRes.findings.some((f) => f.includes("refresh")));
+		assert.ok(repro1aRes.findings.some((f) => f.includes("CDATA")));
+		assert.ok(repro1aRes.findings.some((f) => f.includes("Temporal Dead Zone")));
+		assert.ok(validateGameHtmlOnServer(repro1a)?.includes("eval"));
+		assert.equal(prepareExportHtml(repro1a, "repro1a", settings).ok, false);
+
+		for (const prefix of [
+			"<svg><title></svg>",
+			"<svg><foreignObject></svg>",
+			"<math><mi></math>",
+			"<math><mtext></math>",
+			"<svg><desc></p>",
+			"<svg><desc></br>",
+			"<div><svg><desc></div>",
+		]) {
+			const variant = `<!doctype html><html><body>${prefix}<![CDATA[><script>eval('1');</script><meta http-equiv="refresh" content="0;url=https://evil.test">]]></body></html>`;
+			assert.ok(extractJsForAudit(variant, true).includes("eval("), `must unwind foreign IP for ${prefix}`);
+			assert.ok(!stripCspAndRefreshMeta(variant).includes("refresh"), `must strip refresh for ${prefix}`);
+		}
+
+		// Foreign `<svg><script><desc></script>` / `</svg>` / `</p>` unwinding inside findScriptEnd
+		for (const closer of ["</script>", "</svg>", "</p>"]) {
+			const foreignIpClose = `<!doctype html><html><body><svg><script><desc>${closer}<script>eval('1');</script></svg></body></html>`;
+			assert.ok(
+				extractJsForAudit(foreignIpClose, true).includes("eval("),
+				`findScriptEnd must unwind IP on ${closer}`,
+			);
+		}
+
+		// Belt-and-suspenders: raw `<![CDATA[` in HTML is rejected; string literal & HTML comment mentions do NOT false-positive
+		const rawCdataOnly = `<!doctype html><html><body><svg><![CDATA[hello]]></svg><canvas id="c"></canvas><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(rawCdataOnly, settings).findings.some((f) => f.includes("CDATA")));
+		assert.ok(validateGameHtmlOnServer(rawCdataOnly)?.includes("CDATA"));
+		assert.equal(prepareExportHtml(rawCdataOnly, "cdata", settings).ok, false);
+
+		const safeCdataMention = `<!doctype html><html><body><!-- <![CDATA[ comment ]]> --><canvas id="c"></canvas><script>const txt = "<![CDATA[ok]]>"; requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.deepEqual(analyzeGameHtml(safeCdataMention, settings).findings, []);
+
+		// H1 Repro 1b: HTML5 §13.2.4.2 scope barriers (`table`/`td`/`th`/`caption`/`marquee`/`object`/`applet`/`template`)
+		const repro1b = `<!doctype html><html><body><div><table><tr><td><svg><g></div><title><script>eval('1');fetch('https://example.com');localStorage.setItem('a','b');ctx.filter='blur(8px)';const a=b;const b=1;</script><iframe src="https://evil.test"></iframe><meta http-equiv="refresh" content="0;url=https://evil.test"></title></svg></td></tr></table></div><canvas id="c"></canvas><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		const repro1bJs = extractJsForAudit(repro1b, true);
+		assert.ok(repro1bJs.includes("eval("));
+		assert.ok(repro1bJs.includes("fetch("));
+		assert.ok(repro1bJs.includes("localStorage"));
+		assert.ok(extractJsForAudit(repro1b, false).includes("ctx.filter"));
+		assert.ok(!stripCspAndRefreshMeta(repro1b).includes("refresh"));
+		const repro1bRes = analyzeGameHtml(repro1b, settings);
+		assert.ok(repro1bRes.findings.some((f) => f.includes("eval")));
+		assert.ok(repro1bRes.findings.some((f) => f.includes("network")));
+		assert.ok(repro1bRes.findings.some((f) => f.includes("localStorage")));
+		assert.ok(repro1bRes.findings.some((f) => f.includes("blur")));
+		assert.ok(repro1bRes.findings.some((f) => f.includes("<iframe>")));
+		assert.ok(repro1bRes.findings.some((f) => f.includes("refresh")));
+		assert.ok(repro1bRes.findings.some((f) => f.includes("Temporal Dead Zone")));
+		assert.ok(validateGameHtmlOnServer(repro1b)?.includes("eval"));
+		assert.equal(prepareExportHtml(repro1b, "repro1b", settings).ok, false);
+
+		// Repro 1b foreign-script variant + template/marquee barriers + deep-stack barrier preservation
+		const repro1bForeignScript = `<!doctype html><html><body><div><table><tr><td><svg><g></div><script>/*&#x2a;/ eval('1'); //*/</script></svg></td></tr></table></div></body></html>`;
+		assert.ok(extractJsForAudit(repro1bForeignScript, true).includes("eval("));
+		const repro1bForeignRes = analyzeGameHtml(repro1bForeignScript, settings);
+		assert.ok(repro1bForeignRes.findings.some((f) => f.includes("eval")));
+		assert.ok(repro1bForeignRes.findings.some((f) => f.includes("foreign content")));
+
+		for (const barrier of ["template", "marquee", "caption"]) {
+			const barrierHtml = `<!doctype html><html><body><div><${barrier}><svg><g></div><title><script>eval('1');</script></title></svg></${barrier}></div></body></html>`;
+			assert.ok(
+				extractJsForAudit(barrierHtml, true).includes("eval("),
+				`${barrier} must block </div> foreign breakout`,
+			);
+		}
+
+		const deepBarrierHtml = `<!doctype html><html><body>${"<div>".repeat(600)}<table><tr><td><svg><g></div><title><script>eval('1');</script></title></svg></td></tr></table></body></html>`;
+		assert.ok(extractJsForAudit(deepBarrierHtml, true).includes("eval("));
+
+		// H2 (all 12 JS lexer bypass repros + reverse sync cases)
+		const h2SpreadTypeof = `<script>const a = [...typeof /[/*]/]; ctx.filter = "blur(8px)"; eval("1"); fetch("https://example.com"); localStorage.setItem("a", "b"); // */</script>`;
+		assert.ok(extractJsForAudit(h2SpreadTypeof, true).includes("eval("));
+		assert.ok(extractJsForAudit(h2SpreadTypeof, false).includes("ctx.filter"));
+		const h2SpreadFindings = analyzeGameHtml(h2SpreadTypeof, settings).findings;
+		assert.ok(h2SpreadFindings.some((f) => f.includes("eval")));
+		assert.ok(h2SpreadFindings.some((f) => f.includes("blur")));
+		assert.ok(h2SpreadFindings.some((f) => f.includes("localStorage")));
+
+		const h2SpreadFn = `<script>const o = { ...function() {} / (eval("1")) / 1 };</script>`;
+		assert.ok(extractJsForAudit(h2SpreadFn, true).includes("eval("));
+
+		const h2ArrowFn = `<script>const f = () => function() {} / (eval("1"), fetch("https://example.com"), localStorage.setItem("a", "b")) / 1;</script>`;
+		assert.ok(extractJsForAudit(h2ArrowFn, true).includes("eval("));
+		assert.ok(analyzeGameHtml(h2ArrowFn, settings).findings.some((f) => f.includes("localStorage")));
+
+		const h2ArrowClass = `<script>const f = () => class {} / (eval("1")) / 1;</script>`;
+		assert.ok(extractJsForAudit(h2ArrowClass, true).includes("eval("));
+
+		const h2ForDestruct = `<script>for (let [a = 1] of /[/*]/.exec("*") ?? []) { ctx.filter = "blur(8px)"; eval("1"); fetch("https://example.com"); localStorage.setItem("a", "b"); } // */</script>`;
+		assert.ok(extractJsForAudit(h2ForDestruct, true).includes("eval("));
+		assert.ok(extractJsForAudit(h2ForDestruct, false).includes("ctx.filter"));
+		assert.ok(analyzeGameHtml(h2ForDestruct, settings).findings.some((f) => f.includes("localStorage")));
+
+		const h2AsyncStrMethod = `<script>const o = { async "m"() { await /[/*]/.exec("*"); eval("1"); fetch("https://example.com"); localStorage.setItem("a", "b"); } }; // */</script>`;
+		assert.ok(extractJsForAudit(h2AsyncStrMethod, true).includes("eval("));
+		assert.ok(analyzeGameHtml(h2AsyncStrMethod, settings).findings.some((f) => f.includes("localStorage")));
+
+		const h2AsyncNumMethod = `<script>const o = { async 0() { await /[/*]/.exec("*"); eval("1"); } }; // */</script>`;
+		assert.ok(extractJsForAudit(h2AsyncNumMethod, true).includes("eval("));
+
+		const h2AsyncPrivateMethod = `<script>class C { async #m() { await /[/*]/.exec("*"); eval("1"); } } // */</script>`;
+		assert.ok(extractJsForAudit(h2AsyncPrivateMethod, true).includes("eval("));
+
+		const h2AsyncEscapedMethod = `<script>const o = { async \\u006d() { await /[/*]/.exec("*"); eval("1"); } }; // */</script>`;
+		assert.ok(extractJsForAudit(h2AsyncEscapedMethod, true).includes("eval("));
+
+		const h2AsyncEscapedArrow = `<script>const f = async \\u0078 => await /[/*]/.exec("*"); eval("1"); // */</script>`;
+		assert.ok(extractJsForAudit(h2AsyncEscapedArrow, true).includes("eval("));
+
+		const h2ClassGenComputedKey = `<script>async function outer() { class C { *[await /[/*]/.exec("*")]() {} } eval("1"); } // */</script>`;
+		assert.ok(extractJsForAudit(h2ClassGenComputedKey, true).includes("eval("));
+
+		const h2TernaryColonExit = `<script>const await = 1; const f = true ? async () => 1 : await / (eval("1"), fetch("https://example.com"), localStorage.setItem("a", "b")) / 1;</script>`;
+		assert.ok(extractJsForAudit(h2TernaryColonExit, true).includes("eval("));
+		assert.ok(analyzeGameHtml(h2TernaryColonExit, settings).findings.some((f) => f.includes("localStorage")));
+
+		// Reverse: sync string/num/escaped/private methods inside outer async function must reset inAsync=false
+		for (const syncMethod of [
+			`const await = 1; async function outer() { const o = { "m"() { await / (eval("1")) / 1; } }; }`,
+			`const await = 1; async function outer() { const o = { 0() { await / (eval("1")) / 1; } }; }`,
+			`const await = 1; async function outer() { const o = { \\u006d() { await / (eval("1")) / 1; } }; }`,
+			`const await = 1; async function outer() { class C { #m() { await / (eval("1")) / 1; } } }`,
+			`const await = 1; async function outer() { class C { x = 1 * [await / (eval("1")) / 1]; } }`,
+		]) {
+			assert.ok(
+				extractJsForAudit(`<script>${syncMethod}</script>`, true).includes("eval("),
+				`sync reset: ${syncMethod}`,
+			);
+		}
+
+		// Async arrow containing a ternary keeps inAsync=true after the inner `:`
+		const h2AsyncArrowTernaryBody = `<script>const f = async (c) => c ? 1 : await /[/*]/.exec("*"); eval("1"); // */</script>`;
+		assert.ok(extractJsForAudit(h2AsyncArrowTernaryBody, true).includes("eval("));
+
+		// M1: RFC 2397 omitted-MIME `data:;base64,...` & post-escape-decode textual/PNG data URIs
+		const omittedMimeB64 = `<a href="data:;base64,U2VjcmV0Q2hpbGROYW1l">x</a>`;
+		assert.ok(scanPrivacyLeaks(omittedMimeB64, ["SecretChildName"]).some((l) => l.includes("SecretChildName")));
+
+		const omittedMimeUrlEnc = `<a href="data:;charset=utf-8,Secret%20Child%20Name">x</a>`;
+		assert.ok(scanPrivacyLeaks(omittedMimeUrlEnc, ["Secret Child Name"]).length > 0);
+
+		const htmlEntitySvgB64 = `<img src="&#x64;ata:image/svg+xml;base64,PHN2Zz5TZWNyZXRDaGlsZE5hbWU8L3N2Zz4=">`;
+		assert.ok(scanPrivacyLeaks(htmlEntitySvgB64, ["SecretChildName"]).some((l) => l.includes("SecretChildName")));
+
+		const jsEscapedSvgB64 = `<script>img.src="\\x64ata:image/svg+xml;base64,PHN2Zz5TZWNyZXRDaGlsZE5hbWU8L3N2Zz4=";</script>`;
+		assert.ok(scanPrivacyLeaks(jsEscapedSvgB64, ["SecretChildName"]).some((l) => l.includes("SecretChildName")));
+
+		const htmlEntityOmittedMimeB64 = `<a href="&#x64;ata:;base64,U2VjcmV0Q2hpbGROYW1l">x</a>`;
+		assert.ok(
+			scanPrivacyLeaks(htmlEntityOmittedMimeB64, ["SecretChildName"]).some((l) => l.includes("SecretChildName")),
+		);
+
+		const pngSig2 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const mkChunk2 = (type: string, data: Buffer) => {
+			const len = Buffer.alloc(4);
+			len.writeUInt32BE(data.byteLength, 0);
+			return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
+		};
+		const ihdr2 = Buffer.alloc(13);
+		ihdr2.writeUInt32BE(8, 0);
+		ihdr2.writeUInt32BE(8, 4);
+
+		const pngTextB64 = Buffer.concat([
+			pngSig2,
+			mkChunk2("IHDR", ihdr2),
+			mkChunk2("tEXt", Buffer.from("Author\0SecretChildName", "latin1")),
+			mkChunk2("IEND", Buffer.alloc(0)),
+		]).toString("base64");
+		assert.ok(
+			scanPrivacyLeaks(`<img src="&#x64;ata:image/png;base64,${pngTextB64}">`, ["SecretChildName"]).some((l) =>
+				l.includes("SecretChildName"),
+			),
+		);
+
+		const ztxtData = Buffer.concat([
+			Buffer.from("Comment", "latin1"),
+			Buffer.from([0, 0]),
+			deflateSync(Buffer.from("SecretChildName")),
+		]);
+		const pngZtxtB64 = Buffer.concat([
+			pngSig2,
+			mkChunk2("IHDR", ihdr2),
+			mkChunk2("zTXt", ztxtData),
+			mkChunk2("IEND", Buffer.alloc(0)),
+		]).toString("base64");
+		assert.ok(
+			scanPrivacyLeaks(`<img src="data:image/png;base64,${pngZtxtB64}">`, ["SecretChildName"]).some((l) =>
+				l.includes("SecretChildName"),
+			),
+		);
+		assert.ok(
+			scanPrivacyLeaks(`<img src="&#x64;ata:image/png;base64,${pngZtxtB64}">`, ["SecretChildName"]).some((l) =>
+				l.includes("SecretChildName"),
+			),
+		);
+
+		const compressedItxtData = Buffer.concat([
+			Buffer.from("Description", "latin1"),
+			Buffer.from([0, 1, 0]),
+			Buffer.from("en", "latin1"),
+			Buffer.from([0, 0]),
+			deflateSync(Buffer.from("SecretChildName", "utf8")),
+		]);
+		const pngCompressedItxtB64 = Buffer.concat([
+			pngSig2,
+			mkChunk2("IHDR", ihdr2),
+			mkChunk2("iTXt", compressedItxtData),
+			mkChunk2("IEND", Buffer.alloc(0)),
+		]).toString("base64");
+		const escapedItxtHtml = `<img src="&#x64;ata:image/png;base64,${pngCompressedItxtB64}">`;
+		assert.ok(scanPrivacyLeaks(escapedItxtHtml, ["SecretChildName"]).some((l) => l.includes("SecretChildName")));
 	});
 });
