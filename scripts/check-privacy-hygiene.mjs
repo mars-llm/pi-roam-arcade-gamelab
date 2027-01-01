@@ -66,7 +66,10 @@ const staticRuleCount = FORBIDDEN.length;
 const dynamicTerms = new Set();
 
 function normalizeForScan(value) {
-	return value.normalize("NFKC").replace(/(?:\p{Cf}|\u00ad|\u034f)/gu, "");
+	return value
+		.replace(/(?:\p{Cf}|\u00ad|\u034f)/gu, "")
+		.normalize("NFKC")
+		.replace(/(?:\p{Cf}|\u00ad|\u034f)/gu, "");
 }
 
 function addDynamicTerm(raw) {

@@ -644,6 +644,7 @@ export class VoiceEngine {
 		if (this.#running && this.#micStream) return;
 		const upgrading = this.#running && !this.#micStream;
 		const gen = upgrading ? this.#lifecycleGen : ++this.#lifecycleGen;
+		const wasPermanentlyClosed = this.#permanentlyClosed;
 		this.#permanentlyClosed = false;
 		if (!upgrading) {
 			clearTimeout(this.#reconnectTimer);
@@ -702,6 +703,12 @@ export class VoiceEngine {
 			if (upgrading) {
 				this.#teardownMicrophone(micCtx);
 				this.#muted = true;
+				this.#permanentlyClosed = wasPermanentlyClosed;
+				if (!wasPermanentlyClosed && !this.#socket && !this.#textOnly && this.#speechOutputEnabled) {
+					clearTimeout(this.#reconnectTimer);
+					this.#reconnectTimer = undefined;
+					this.#connectRoom();
+				}
 				this.#showError(errorText(err));
 				return;
 			}
@@ -1677,20 +1684,20 @@ export class VoiceEngine {
 		const typingOnly = this.#textOnly || (!this.#speechOutputEnabled && this.#muted && !this.#socket);
 		const next: VoicePhase = this.#permanentlyClosed
 			? "error"
-			: !typingOnly && this.#socket?.readyState !== WebSocket.OPEN
-				? "connecting"
-				: this.#playback.speaking
-					? "speaking"
-					: this.#userSpeaking
-						? "hearing"
-						: this.#inflightTts.size > 0
-							? "preparing"
-							: this.#remoteTalkers.size > 0
-								? "talking"
-								: this.#busy
-									? this.#working
-										? "working"
-										: "thinking"
+			: this.#playback.speaking
+				? "speaking"
+				: this.#userSpeaking
+					? "hearing"
+					: this.#inflightTts.size > 0
+						? "preparing"
+						: this.#remoteTalkers.size > 0
+							? "talking"
+							: this.#busy
+								? this.#working
+									? "working"
+									: "thinking"
+								: !typingOnly && this.#socket?.readyState !== WebSocket.OPEN
+									? "connecting"
 									: "listening";
 
 		if (

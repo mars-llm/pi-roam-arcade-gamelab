@@ -33,6 +33,7 @@ import {
 	type StoreHelpers,
 	type StoreSelf,
 	type StoreTables,
+	sha256Hex,
 	stringList,
 } from "./mappers.ts";
 import { DailyQuotas, Games, Surprises } from "./schema.ts";
@@ -159,6 +160,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 				html,
 				tags,
 				enforceQuota,
+				clearOvernightSnapshot,
 			}: {
 				robot: RobotId;
 				game: GameId | null;
@@ -167,6 +169,7 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 				html: string;
 				tags: readonly string[];
 				enforceQuota: boolean;
+				clearOvernightSnapshot?: boolean;
 			},
 			ctx: Ctx,
 		) =>
@@ -342,6 +345,29 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 					return made;
 				}
 				const row = await mustGame(tx, robot, game);
+				let refreshedOvernightSnap = false;
+				if (row.lastRunOutcome !== "dispatched") {
+					const shouldClear =
+						clearOvernightSnapshot !== false ||
+						row.lastRunOutcome === "idle" ||
+						row.lastRunOutcome === "succeeded";
+					if (shouldClear) {
+						tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+					} else {
+						const snap = await tx.get(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+						if (snap !== undefined) {
+							tx.put(upgradeSnapshots, {
+								robot,
+								game,
+								slot: OVERNIGHT_SNAPSHOT_SLOT,
+								beforeHtml: snap.beforeHtml,
+								afterHash: sha256Hex(html),
+								createdAt: snap.createdAt,
+							});
+							refreshedOvernightSnap = true;
+						}
+					}
+				}
 				tx.update(
 					games,
 					{ robot, game },
@@ -353,18 +379,28 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 						size: byteSize,
 						undo: true,
 						updatedAt,
+						...(refreshedOvernightSnap ? { lastRunAt: updatedAt } : {}),
 						errors: { lines: [] },
 						...(tags.length > 0 ? { tags: { items: [...tags] } } : {}),
 					},
 				);
-				if (row.lastRunOutcome !== "dispatched") {
-					tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
-				}
 				return game;
 			}, ctx),
 
 		editGame: (
-			{ robot, game, oldText, newText }: { robot: RobotId; game: GameId; oldText: string; newText: string },
+			{
+				robot,
+				game,
+				oldText,
+				newText,
+				clearOvernightSnapshot,
+			}: {
+				robot: RobotId;
+				game: GameId;
+				oldText: string;
+				newText: string;
+				clearOvernightSnapshot?: boolean;
+			},
 			ctx: Ctx,
 		) =>
 			self.tx(async (tx) => {
@@ -381,6 +417,30 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 					enforcePerformanceBudget: settings.enforcePerformanceBudget,
 				});
 				if (rejected !== null) throw invalid("args", rejected);
+				const updatedAt = await nextAt(tx, robot);
+				let refreshedOvernightSnap = false;
+				if (row.lastRunOutcome !== "dispatched") {
+					const shouldClear =
+						clearOvernightSnapshot !== false ||
+						row.lastRunOutcome === "idle" ||
+						row.lastRunOutcome === "succeeded";
+					if (shouldClear) {
+						tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+					} else {
+						const snap = await tx.get(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+						if (snap !== undefined) {
+							tx.put(upgradeSnapshots, {
+								robot,
+								game,
+								slot: OVERNIGHT_SNAPSHOT_SLOT,
+								beforeHtml: snap.beforeHtml,
+								afterHash: sha256Hex(html),
+								createdAt: snap.createdAt,
+							});
+							refreshedOvernightSnap = true;
+						}
+					}
+				}
 				tx.update(
 					games,
 					{ robot, game },
@@ -389,13 +449,11 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 						previous: row.html,
 						size: byteSize,
 						undo: true,
-						updatedAt: await nextAt(tx, robot),
+						updatedAt,
+						...(refreshedOvernightSnap ? { lastRunAt: updatedAt } : {}),
 						errors: { lines: [] },
 					},
 				);
-				if (row.lastRunOutcome !== "dispatched") {
-					tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
-				}
 				return byteSize;
 			}, ctx),
 

@@ -1838,6 +1838,239 @@ describe("voice/playback.ts, voice/instant-cache.ts & voice.ts helpers", () => {
 			globalThis.clearTimeout = origClearTimeout;
 		}
 	});
+
+	it("never lets connecting WS mask active speaking/working phases or wipe saying, and preserves permanent-close error on denied mic upgrade", async () => {
+		const createdSockets: Array<{
+			readyState: number;
+			emitClose: (code: number, reason?: string) => void;
+		}> = [];
+		class ConnectingAudioContext {
+			state: AudioContextState = "running";
+			onstatechange: (() => void) | null = null;
+			currentTime = 0;
+			destination = { connect() {}, disconnect() {} };
+			async resume() {
+				this.state = "running";
+			}
+			async close() {
+				this.state = "closed";
+			}
+			createBufferSource() {
+				return {
+					buffer: null as unknown,
+					onended: null as (() => void) | null,
+					connect() {},
+					disconnect() {},
+					start() {},
+					stop() {},
+				};
+			}
+			createOscillator() {
+				return {
+					type: "sine",
+					frequency: { setValueAtTime() {} },
+					onended: null,
+					connect() {},
+					disconnect() {},
+					start() {},
+					stop() {},
+				};
+			}
+			createGain() {
+				return {
+					gain: {
+						value: 1,
+						cancelScheduledValues() {},
+						setValueAtTime() {},
+						linearRampToValueAtTime() {},
+						exponentialRampToValueAtTime() {},
+					},
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createBiquadFilter() {
+				return { type: "highpass", frequency: { value: 0 }, connect() {}, disconnect() {} };
+			}
+			createDynamicsCompressor() {
+				return {
+					threshold: { value: 0 },
+					knee: { value: 0 },
+					ratio: { value: 0 },
+					attack: { value: 0 },
+					release: { value: 0 },
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createScriptProcessor() {
+				return { onaudioprocess: null, connect() {}, disconnect() {} };
+			}
+		}
+
+		class ConnectingWebSocket {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readonly OPEN = 1;
+			readyState = 0;
+			binaryType = "arraybuffer";
+			onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+			onopen: (() => void) | null = null;
+			onmessage: ((ev: { data: unknown }) => void) | null = null;
+			onerror: (() => void) | null = null;
+			constructor() {
+				createdSockets.push({
+					readyState: this.readyState,
+					emitClose: (code, reason = "") => {
+						this.readyState = 3;
+						this.onclose?.({ code, reason });
+					},
+				});
+			}
+			send() {}
+			close() {
+				this.readyState = 3;
+			}
+		}
+
+		const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+		const prevWs = globalThis.WebSocket;
+		const prevLoc = (globalThis as { location?: unknown }).location;
+		const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+		(globalThis as { AudioContext: unknown }).AudioContext = ConnectingAudioContext;
+		(globalThis as { WebSocket: unknown }).WebSocket = ConnectingWebSocket;
+		(globalThis as { location: unknown }).location = { origin: "https://example.test" };
+		Object.defineProperty(globalThis, "navigator", {
+			configurable: true,
+			value: {
+				mediaDevices: {
+					getUserMedia: async () => {
+						throw new DOMException("Permission denied", "NotAllowedError");
+					},
+					addEventListener() {},
+					removeEventListener() {},
+				},
+			},
+		});
+		try {
+			let viewValue: ConversationView = { docs: {}, entries: [] } as unknown as ConversationView;
+			let emitView: ((msg: { kind: "value"; value: ConversationView }) => Promise<void> | void) | undefined;
+			const fakeChat = {
+				view: {
+					get value() {
+						return viewValue;
+					},
+					watch: async () => ({
+						value: viewValue,
+						start(cb: (msg: { kind: "value"; value: ConversationView }) => Promise<void> | void) {
+							emitView = cb;
+						},
+						stop: async () => {},
+					}),
+				},
+				run: async <T>(fn: (ctx: Ctx) => Promise<T>) => ({
+					kind: "ok" as const,
+					value: await fn(BACKGROUND_CONTEXT as unknown as Ctx),
+				}),
+				send: async () => {},
+				stop: async () => ({ restored: [] }),
+			};
+			const fakeInstant = {
+				pick: async () => ({
+					phrase: { text: "Building your game!" },
+					buffer: { duration: 1 } as unknown as AudioBuffer,
+				}),
+				dropDecoded: () => {},
+				warm: () => {},
+				dispose: () => {},
+			} as unknown as InstantVoiceCache;
+
+			const engine = new VoiceEngine(
+				{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-phase" },
+				() => fakeChat as unknown as ReturnType<ConstructorParameters<typeof VoiceEngine>[1]>,
+				() => ({ engine: "supertonic", voice: "v1", speed: 1, language: "en", instantReactions: true }),
+				() => {},
+				() => true,
+				fakeInstant,
+			);
+			const drainAsync = () => new Promise<void>((r) => setTimeout(r, 10));
+
+			try {
+				// MEDIUM #1a: Local instant reaction plays while WS is still CONNECTING -> phase must be "speaking" & saying preserved!
+				engine.playTypedReaction("Make a dinosaur jumper");
+				await drainAsync();
+				assert.equal(engine.phase, "speaking", "connecting WS must not mask active local reaction playback");
+				assert.equal(engine.saying, "Building your game!", "connecting WS must not wipe engine.saying");
+
+				// Stop local playback and simulate Chord busy/working while WS is still CONNECTING
+				engine.interrupt();
+				viewValue = {
+					docs: { "pi.live": { run: { kind: "busy" }, tools: [{ name: "saveGame" }] } },
+					entries: [],
+				} as unknown as ConversationView;
+				await emitView?.({ kind: "value", value: viewValue });
+				assert.equal(engine.phase, "working", "connecting WS must not mask active working state");
+
+				viewValue = {
+					docs: { "pi.live": { run: { kind: "busy" }, tools: [] } },
+					entries: [],
+				} as unknown as ConversationView;
+				await emitView?.({ kind: "value", value: viewValue });
+				assert.equal(engine.phase, "thinking", "connecting WS must not mask active thinking state");
+
+				// When idle with WS still CONNECTING, phase returns cleanly to "connecting"
+				viewValue = { docs: {}, entries: [] } as unknown as ConversationView;
+				await emitView?.({ kind: "value", value: viewValue });
+				assert.equal(engine.phase, "connecting");
+
+				// LOW #1: Permanent close (4403) followed by mic-denied upgrade must keep phase === "error" (not shift to "connecting")
+				assert.ok(createdSockets.length >= 1);
+				createdSockets.at(-1)!.emitClose(4403, "Forbidden");
+				assert.equal(engine.phase, "error");
+				const socketsBeforeUpgrade = createdSockets.length;
+				await engine.start();
+				assert.equal(engine.phase, "error", "denied mic upgrade after permanent close must preserve error phase");
+				assert.equal(createdSockets.length, socketsBeforeUpgrade, "must not reconnect after permanent close");
+			} finally {
+				engine.stop();
+			}
+		} finally {
+			(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
+			(globalThis as { location: unknown }).location = prevLoc;
+			if (prevNavDesc) Object.defineProperty(globalThis, "navigator", prevNavDesc);
+		}
+	});
+
+	it("returns early from bridge() when client socket is already closing or closed (LOW #2)", async () => {
+		class ClosedBridgeSocket extends EventEmitter {
+			readonly OPEN = 1;
+			readyState = 3;
+			send() {}
+			close() {}
+		}
+		let authCalled = false;
+		let speechCalled = false;
+		await bridge(
+			new ClosedBridgeSocket(),
+			{ params: { workspace: "ws-closed", robot: "r-closed" } } as unknown as HttpRequest,
+			{ principal: { kind: "person", person: "p-closed" } } as unknown as Ctx,
+			{
+				authorize: async () => {
+					authCalled = true;
+					return null;
+				},
+				speechAt: async () => {
+					speechCalled = true;
+					return undefined;
+				},
+			},
+		);
+		assert.equal(authCalled, false, "bridge must exit before authorize when socket is not OPEN");
+		assert.equal(speechCalled, false, "bridge must exit before speechAt when socket is not OPEN");
+	});
 });
 
 describe("lab-route.ts", () => {

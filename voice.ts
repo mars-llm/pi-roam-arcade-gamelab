@@ -257,6 +257,7 @@ export async function bridge(
 	ctx: Ctx,
 	deps: BridgeDeps = {},
 ): Promise<void> {
+	if (socket.readyState !== socket.OPEN) return;
 	const findSpeech = deps.speechAt ?? speechAt;
 	const runWithToken = deps.withToken ?? withToken;
 	const resolveOutbound = deps.resolveSafeOutboundUrl ?? resolveSafeOutboundUrl;
@@ -375,7 +376,7 @@ export async function bridge(
 			early.length = 0;
 			earlyBytes = 0;
 		}
-		if (clientClosedEarly) return;
+		if (clientClosedEarly || socket.readyState !== socket.OPEN) return;
 
 		quotaRobotMap = canParticipate ? activeByRobotOwner : activeByRobotGuest;
 		const maxForRole = canParticipate ? MAX_CONNS_PER_ROBOT : MAX_GUEST_CONNS_PER_ROBOT;

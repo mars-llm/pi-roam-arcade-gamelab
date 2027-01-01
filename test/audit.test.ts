@@ -22,8 +22,10 @@ import {
 	scanPrivacyLeaks,
 	skipHtmlComment,
 	slugifyGameTitle,
+	stripCspAndRefreshMeta,
 	stripMetadataForExport,
 	studioClock,
+	toAsciiLower,
 	validateOutboundServiceUrl,
 } from "../audit.ts";
 import { defaultStudioSettings, type PreferenceRow, type RobotId, type StudioId } from "../contract.ts";
@@ -699,5 +701,146 @@ describe("audit.ts", () => {
 		const tplBlur = `<!doctype html><html><body><canvas id="c"></canvas><script>${"// pad\n".repeat(250)}function draw(ctx){ctx.filter = \`blur(4px)\`; requestAnimationFrame(()=>draw(ctx));}</script></body></html>`;
 		assert.ok(analyzeGameHtml(tplBlur, settings).findings.some((f) => f.includes("blur")));
 		assert.ok(validateGameHtmlOnServer(tplBlur)?.includes("blur"));
+	});
+
+	it("blocks H1 U+0130 index shifts, H2 uppercase hex entities, H3 SVG/MathML foreign content, H4 member-access keywords, and M1 data-URI PII erasure", () => {
+		const settings = defaultStudioSettings();
+
+		// H1: toAsciiLower preserves 1:1 UTF-16 length even with U+0130 `İ` (and surrogate pairs)
+		const dottedI = "\u0130";
+		assert.equal(toAsciiLower(`${dottedI}AbC🎮Z`).length, `${dottedI}AbC🎮Z`.length);
+		assert.equal(toAsciiLower(`${dottedI}AbC🎮Z`), `${dottedI}abc🎮z`);
+
+		const dottedScript = `${dottedI}<script>eval('1');fetch('https://example.com');localStorage.setItem('a','b');</script>`;
+		assert.ok(extractJsForAudit(dottedScript, true).includes("eval("));
+		assert.ok(analyzeGameHtml(dottedScript, settings).findings.some((f) => f.includes("eval")));
+		assert.ok(analyzeGameHtml(dottedScript, settings).findings.some((f) => f.includes("localStorage")));
+
+		const dottedMeta = `${dottedI.repeat(6)}<meta http-equiv="refresh" content="0;url=https://example.com">`;
+		assert.ok(analyzeGameHtml(dottedMeta, settings).findings.some((f) => f.includes("refresh")));
+		assert.ok(!stripCspAndRefreshMeta(dottedMeta).includes("refresh"));
+		assert.ok(!stripMetadataForExport(dottedMeta).includes("refresh"));
+		const expDottedMeta = prepareExportHtml(dottedMeta, "game", settings);
+		assert.equal(expDottedMeta.ok, true);
+		assert.ok(!expDottedMeta.html.includes("refresh"));
+
+		const dottedComment = `${dottedI}<!-- private comment --><p>ok</p>`;
+		assert.ok(!stripMetadataForExport(dottedComment).includes("private comment"));
+
+		// H2: Uppercase hex entities (`&#X...;` and `A-F` digits) decode across privacy, meta refresh, script type, and on*
+		assert.ok(scanPrivacyLeaks("<p>Secret&#x4E;ame</p>", ["SecretName"]).length > 0);
+		assert.ok(scanPrivacyLeaks("<p>alice&#x40;example&#x2E;com</p>", []).length > 0);
+		assert.ok(scanPrivacyLeaks("<p>host&#x2E;ts&#x2E;net</p>", []).length > 0);
+		assert.ok(scanPrivacyLeaks("<p>Secret&#X4E;ame</p>", ["SecretName"]).length > 0);
+
+		const hexMetaRefresh = `<!doctype html><html><head><meta http-equiv="&#X72;efresh" content="0;url=https://example.com"></head><body><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(hexMetaRefresh, settings).findings.some((f) => f.includes("refresh")));
+		assert.ok(!stripCspAndRefreshMeta(hexMetaRefresh).includes("&#X72;efresh"));
+		const expHexMeta = prepareExportHtml(hexMetaRefresh, "game", settings);
+		assert.equal(expHexMeta.ok, true);
+		assert.ok(!expHexMeta.html.includes("&#X72;efresh"));
+
+		const hexScriptType = `<!doctype html><html><body><script type="&#X74;ext/&#x6A;avascript">eval('1');fetch('https://example.com');</script></body></html>`;
+		assert.ok(extractJsForAudit(hexScriptType, true).includes("eval("));
+		assert.ok(analyzeGameHtml(hexScriptType, settings).findings.some((f) => f.includes("eval")));
+
+		const hexOnError = `<!doctype html><html><body><img src=x onerror="eval&#X28;1&#X29;;document&#x2E;cookie"><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(hexOnError, settings).findings.some((f) => f.includes("eval")));
+		assert.ok(analyzeGameHtml(hexOnError, settings).findings.some((f) => f.includes("document.cookie")));
+
+		// H3: <svg>/<math> foreign content (<title>, <style>, <![CDATA[...]]>, breakout tags, self-closing <script />)
+		const svgTitleMeta = `<!doctype html><html><body><svg><title><meta http-equiv="refresh" content="0;url=https://example.com"></title></svg><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(svgTitleMeta, settings).findings.some((f) => f.includes("refresh")));
+		assert.ok(!stripCspAndRefreshMeta(svgTitleMeta).includes("refresh"));
+		const expSvgMeta = prepareExportHtml(svgTitleMeta, "game", settings);
+		assert.equal(expSvgMeta.ok, true);
+		assert.ok(!expSvgMeta.html.includes("refresh"));
+
+		const svgTitleScript = `<!doctype html><html><body><svg><title><script>eval('1');fetch('https://example.com');localStorage.setItem('a','b');</script></title></svg></body></html>`;
+		assert.ok(extractJsForAudit(svgTitleScript, true).includes("eval("));
+		assert.ok(analyzeGameHtml(svgTitleScript, settings).findings.some((f) => f.includes("eval")));
+		assert.ok(analyzeGameHtml(svgTitleScript, settings).findings.some((f) => f.includes("localStorage")));
+
+		const svgTitleIframe = `<!doctype html><html><body><svg><title><iframe src="https://example.com"></iframe></title></svg><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(svgTitleIframe, settings).findings.some((f) => f.includes("<iframe>")));
+
+		const svgCdataMeta = `<!doctype html><html><body><svg><![CDATA[ ><a title=" ]]><meta http-equiv="refresh" content="0;url=https://example.com"> "></svg><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(svgCdataMeta, settings).findings.some((f) => f.includes("refresh")));
+		assert.ok(!stripCspAndRefreshMeta(svgCdataMeta).includes("refresh"));
+
+		const svgCdataScript = `<!doctype html><html><body><svg><![CDATA[ ><a title=" ]]><script>eval('1');fetch('https://example.com')</script> "></svg></body></html>`;
+		assert.ok(extractJsForAudit(svgCdataScript, true).includes("eval("));
+		assert.ok(analyzeGameHtml(svgCdataScript, settings).findings.some((f) => f.includes("eval")));
+
+		// H3 breakout: `<p>` breaks out of `<svg>` back to HTML so `<![CDATA[ >` ends at `>` and reveals `<meta>`!
+		const svgBreakoutCdata = `<!doctype html><html><body><svg><p><![CDATA[ ><meta http-equiv="refresh" content="0;url=https://example.com"> ]]></svg><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(svgBreakoutCdata, settings).findings.some((f) => f.includes("refresh")));
+
+		// H3 self-closing SVG `<script />` does not swallow following `<script>`
+		const svgSelfCloseScript = `<!doctype html><html><body><svg><script src="x" /><script>eval('1')</script></svg></body></html>`;
+		assert.ok(extractJsForAudit(svgSelfCloseScript, true).includes("eval("));
+
+		// H3 MathML `<annotation-xml>` without HTML encoding keeps foreign Data state for `<title>`
+		const mathTitleMeta = `<!doctype html><html><body><math><annotation-xml><title><meta http-equiv="refresh" content="0;url=https://example.com"></title></annotation-xml></math><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(mathTitleMeta, settings).findings.some((f) => f.includes("refresh")));
+
+		// H4: Member-access keywords (`o.in`, `o.return`, `o.if(1)`, `o?.return`) must NOT desync stripJsComments
+		const propInBlock = `<script>const o = { in: 1 };\no.in\n{} /[/*]/; ctx.filter = "blur(8px)"; eval("1"); fetch("https://example.com"); // */</script>`;
+		const propInFindings = analyzeGameHtml(propInBlock, settings).findings;
+		assert.ok(propInFindings.some((f) => f.includes("eval")));
+		assert.ok(propInFindings.some((f) => f.includes("network")));
+		assert.ok(propInFindings.some((f) => f.includes("blur")));
+
+		const propReturnDiv = `<script>const o = { return: 1 }; o.return / (eval("1"), fetch("https://example.com"), localStorage.setItem("a", "b")) / 1;</script>`;
+		assert.ok(extractJsForAudit(propReturnDiv, true).includes("eval("));
+		assert.ok(analyzeGameHtml(propReturnDiv, settings).findings.some((f) => f.includes("localStorage")));
+
+		const propIfDiv = `<script>const o = { if: () => 1 }; o.if(1) / (eval("1"), fetch("https://example.com")) / 1;</script>`;
+		assert.ok(extractJsForAudit(propIfDiv, true).includes("eval("));
+		assert.ok(analyzeGameHtml(propIfDiv, settings).findings.some((f) => f.includes("network")));
+
+		const optChainReturn = `<script>const o = { return: 1 }; o?.return / (eval("1")) / 1;</script>`;
+		assert.ok(extractJsForAudit(optChainReturn, true).includes("eval("));
+
+		// M1: Leading whitespace / `\f` after `base64,` AND zero PII erasure in quoted gif / text / truncated PNG strings
+		const leadSpaceSvg = `<img src="data:image/svg+xml;base64, ${Buffer.from("<svg>SecretName</svg>").toString("base64")}">`;
+		assert.ok(scanPrivacyLeaks(leadSpaceSvg, ["SecretName"]).length > 0);
+		const formFeedSvg = `<img src="data:image/svg+xml;base64,\f${Buffer.from("<svg>SecretName</svg>")
+			.toString("base64")
+			.replace(/(.{8})/g, "$1\f")}">`;
+		assert.ok(scanPrivacyLeaks(formFeedSvg, ["SecretName"]).length > 0);
+
+		const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const mkChunk = (type: string, data: Buffer) => {
+			const len = Buffer.alloc(4);
+			len.writeUInt32BE(data.byteLength, 0);
+			return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
+		};
+		const ihdr = Buffer.alloc(13);
+		ihdr.writeUInt32BE(8, 0);
+		ihdr.writeUInt32BE(8, 4);
+		const leakPngB64 = Buffer.concat([
+			sig,
+			mkChunk("IHDR", ihdr),
+			mkChunk("tEXt", Buffer.from("Author\0SecretName", "latin1")),
+			mkChunk("IEND", Buffer.alloc(0)),
+		]).toString("base64");
+		assert.ok(scanPrivacyLeaks(`<img src="data:image/png;base64,\n${leakPngB64}">`, ["SecretName"]).length > 0);
+
+		const fakeHomePath = ["", "Users", "alice", "x"].join("/");
+		const gifProse = `<script>const s = "data:image/gif;base64,R0lGODlh Hello SecretChildName ${fakeHomePath}";</script>`;
+		const gifLeaks = scanPrivacyLeaks(gifProse, ["SecretChildName"]);
+		assert.ok(gifLeaks.some((l) => l.includes("SecretChildName")));
+		assert.ok(gifLeaks.some((l) => l.includes("filesystem path")));
+
+		const textProse = `<script>const s = "data:text/plain;base64,QQ Hello SecretChildName";</script>`;
+		assert.ok(scanPrivacyLeaks(textProse, ["SecretChildName"]).length > 0);
+
+		const truncPngProse = `<script>const s = "data:image/png;base64,iVBORw0KGgoA Hello SecretChildName";</script>`;
+		assert.ok(scanPrivacyLeaks(truncPngProse, ["SecretChildName"]).length > 0);
+
+		// Legitimate contiguous GIF base64 remains redacted (zero false positives)
+		const cleanGif = `<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">`;
+		assert.deepEqual(scanPrivacyLeaks(cleanGif, ["SecretChildName"]), []);
 	});
 });

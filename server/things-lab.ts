@@ -404,6 +404,7 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 							html,
 							tags: cleanTags,
 							enforceQuota: game === undefined,
+							clearOvernightSnapshot: caller.kind === "person",
 						},
 						ctx,
 					);
@@ -431,7 +432,18 @@ export function serveLabThings(host: FacetHost<PiRoamPrincipal>): void {
 						await verifyExternalAssetRefs(candidate, studioSettings.sidecars.assetApiUrl);
 					}
 					// `store.editGame` atomically applies `applyUniqueEdit`, size check, and `validateGameHtmlOnServer`.
-					return { size: await store.editGame({ robot: thing, game, oldText, newText }, ctx) };
+					return {
+						size: await store.editGame(
+							{
+								robot: thing,
+								game,
+								oldText,
+								newText,
+								clearOvernightSnapshot: caller.kind === "person",
+							},
+							ctx,
+						),
+					};
 				},
 				readGame: async ({ game }, ctx) => {
 					const { title, emoji, html } = await visible(game, ctx);

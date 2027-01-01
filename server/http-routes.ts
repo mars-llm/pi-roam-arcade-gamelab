@@ -24,10 +24,12 @@ import {
 	escapeRegExp,
 	findScriptEnd,
 	findTagEnd,
+	HtmlForeignContext,
 	injectDownloadButton,
 	injectIntoHead,
 	isHtmlAsciiSpace,
 	isSafeAssetBaseUrl,
+	isSelfClosingTag,
 	isTagNameBoundary,
 	OFFLINE_CSP_META,
 	readTagAttr,
@@ -39,6 +41,7 @@ import {
 	slugifyGameTitle,
 	stripCspAndRefreshMeta,
 	stripMetadataForExport,
+	toAsciiLower,
 } from "../audit.ts";
 import {
 	DEFAULT_SOURCES,
@@ -130,7 +133,8 @@ export function replaceExternalScriptTags(
 	maxBytes?: number,
 ): { readonly html: string; readonly replaced: number; readonly overflowed: boolean } {
 	const n = html.length;
-	const lower = html.toLowerCase();
+	const lower = toAsciiLower(html);
+	const foreign = new HtmlForeignContext();
 	const out: string[] = [];
 	let pos = 0;
 	let last = 0;
@@ -150,11 +154,15 @@ export function replaceExternalScriptTags(
 		if (lower.startsWith("<script", lt) && isTagNameBoundary(lower.charCodeAt(lt + 7))) {
 			const openEnd = findTagEnd(html, lt);
 			if (openEnd < 0) break;
-			const scriptEnd = findScriptEnd(html, lower, openEnd + 1);
-			if (scriptEnd === null) break;
 			const openTag = html.slice(lt, openEnd + 1);
+			if (foreign.suppressHtmlRawTags && isSelfClosingTag(openTag)) {
+				pos = openEnd + 1;
+				continue;
+			}
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1, foreign.suppressHtmlRawTags);
+			if (scriptEnd === null) break;
 			const src = readTagAttr(openTag, "src");
-			if (src !== null && matchSrc(src)) {
+			if (scriptEnd.closeEnd > scriptEnd.closeStart && src !== null && matchSrc(src)) {
 				let wsOnly = true;
 				for (let k = openEnd + 1; k < scriptEnd.closeStart; k++) {
 					if (!isHtmlAsciiSpace(html.charCodeAt(k))) {
@@ -181,12 +189,12 @@ export function replaceExternalScriptTags(
 			pos = scriptEnd.closeEnd;
 			continue;
 		}
-		const rawEnd = skipRawHtmlElement(html, lower, lt, "script");
+		const rawEnd = skipRawHtmlElement(html, lower, lt, "script", foreign);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
 			continue;
 		}
-		const tag = skipHtmlTagOrMarkup(html, lt);
+		const tag = skipHtmlTagOrMarkup(html, lt, foreign);
 		if (tag !== null) {
 			pos = tag.end;
 			continue;
@@ -210,8 +218,9 @@ export function replaceElementInner(
 	transform: (inner: string) => string,
 ): string {
 	const n = html.length;
-	const lower = html.toLowerCase();
-	const tagLower = tagName.toLowerCase();
+	const lower = toAsciiLower(html);
+	const tagLower = toAsciiLower(tagName);
+	const foreign = new HtmlForeignContext();
 	const openNeedle = `<${tagLower}`;
 	const closeNeedle = `</${tagLower}`;
 	const out: string[] = [];
@@ -227,7 +236,11 @@ export function replaceElementInner(
 			pos = end;
 			continue;
 		}
-		if (lower.startsWith(openNeedle, lt) && isTagNameBoundary(lower.charCodeAt(lt + openNeedle.length))) {
+		if (
+			!(tagLower === "title" && foreign.suppressHtmlRawTags) &&
+			lower.startsWith(openNeedle, lt) &&
+			isTagNameBoundary(lower.charCodeAt(lt + openNeedle.length))
+		) {
 			const openEnd = findTagEnd(html, lt);
 			if (openEnd < 0) break;
 			let search = openEnd + 1;
@@ -253,12 +266,12 @@ export function replaceElementInner(
 			if (!replaceAll) break;
 			continue;
 		}
-		const rawEnd = skipRawHtmlElement(html, lower, lt, tagLower);
+		const rawEnd = skipRawHtmlElement(html, lower, lt, tagLower, foreign);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
 			continue;
 		}
-		const tag = skipHtmlTagOrMarkup(html, lt);
+		const tag = skipHtmlTagOrMarkup(html, lt, foreign);
 		if (tag !== null) {
 			pos = tag.end;
 			continue;

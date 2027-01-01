@@ -420,6 +420,33 @@ export function isHtmlAsciiSpace(code: number): boolean {
 	return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d;
 }
 
+/** O(N) 1:1 ASCII-only lowercaser (maps `65..90 -> 97..122`, guaranteeing `out.length === s.length` even with `İ` U+0130). */
+export function toAsciiLower(s: string): string {
+	const n = s.length;
+	let first = -1;
+	for (let i = 0; i < n; i++) {
+		const c = s.charCodeAt(i);
+		if (c >= 65 && c <= 90) {
+			first = i;
+			break;
+		}
+	}
+	if (first < 0) return s;
+	const parts: string[] = [s.slice(0, first)];
+	const buf = new Uint16Array(Math.min(4096, n - first));
+	let bufLen = 0;
+	for (let i = first; i < n; i++) {
+		const c = s.charCodeAt(i);
+		buf[bufLen++] = c >= 65 && c <= 90 ? c + 32 : c;
+		if (bufLen === buf.length) {
+			parts.push(String.fromCharCode(...buf));
+			bufLen = 0;
+		}
+	}
+	if (bufLen > 0) parts.push(String.fromCharCode(...buf.subarray(0, bufLen)));
+	return parts.join("");
+}
+
 export function isTagNameBoundary(code: number): boolean {
 	return Number.isNaN(code) || isHtmlAsciiSpace(code) || code === 47 || code === 62;
 }
@@ -432,17 +459,441 @@ function isScriptStateBoundary(code: number): boolean {
 	return isHtmlAsciiSpace(code) || code === 47 || code === 62;
 }
 
+const HTML_VOID_ELEMENTS = new Set([
+	"area",
+	"base",
+	"br",
+	"col",
+	"embed",
+	"hr",
+	"img",
+	"input",
+	"link",
+	"meta",
+	"param",
+	"source",
+	"track",
+	"wbr",
+]);
+
+const HTML_SPECIAL_ELEMENTS = new Set([
+	"address",
+	"applet",
+	"area",
+	"article",
+	"aside",
+	"base",
+	"basefont",
+	"bgsound",
+	"blockquote",
+	"body",
+	"br",
+	"button",
+	"caption",
+	"center",
+	"col",
+	"colgroup",
+	"dd",
+	"details",
+	"dir",
+	"div",
+	"dl",
+	"dt",
+	"embed",
+	"fieldset",
+	"figcaption",
+	"figure",
+	"footer",
+	"form",
+	"frame",
+	"frameset",
+	"h1",
+	"h2",
+	"h3",
+	"h4",
+	"h5",
+	"h6",
+	"head",
+	"header",
+	"hgroup",
+	"hr",
+	"html",
+	"iframe",
+	"img",
+	"input",
+	"keygen",
+	"li",
+	"link",
+	"listing",
+	"main",
+	"marquee",
+	"menu",
+	"meta",
+	"nav",
+	"noembed",
+	"noframes",
+	"noscript",
+	"object",
+	"ol",
+	"p",
+	"param",
+	"plaintext",
+	"pre",
+	"script",
+	"search",
+	"section",
+	"select",
+	"source",
+	"style",
+	"summary",
+	"table",
+	"tbody",
+	"td",
+	"template",
+	"textarea",
+	"tfoot",
+	"th",
+	"thead",
+	"title",
+	"tr",
+	"track",
+	"ul",
+	"wbr",
+	"xmp",
+]);
+
+const SVG_HTML_INTEGRATION_POINTS = new Set(["foreignobject", "desc", "title"]);
+const MATH_TEXT_INTEGRATION_POINTS = new Set(["mi", "mo", "mn", "ms", "mtext"]);
+
+// HTML5 §13.2.6.5 foreign-content breakout start tags (plus `<font>` with `color`/`face`/`size`).
+const FOREIGN_BREAKOUT_START_TAGS = new Set([
+	"b",
+	"big",
+	"blockquote",
+	"body",
+	"br",
+	"center",
+	"code",
+	"dd",
+	"div",
+	"dl",
+	"dt",
+	"em",
+	"embed",
+	"h1",
+	"h2",
+	"h3",
+	"h4",
+	"h5",
+	"h6",
+	"head",
+	"hr",
+	"i",
+	"img",
+	"li",
+	"listing",
+	"menu",
+	"meta",
+	"nobr",
+	"ol",
+	"p",
+	"pre",
+	"ruby",
+	"s",
+	"small",
+	"span",
+	"strong",
+	"strike",
+	"sub",
+	"sup",
+	"table",
+	"tt",
+	"u",
+	"ul",
+	"var",
+]);
+
+const MAX_FOREIGN_STACK_DEPTH = 512;
+
+type ForeignFrame = {
+	readonly ns: "html" | "svg" | "math";
+	readonly tag: string;
+	readonly isHtmlIp: boolean;
+	readonly isMathTextIp: boolean;
+};
+
+/** Returns true if an HTML opening tag ends with an HTML5 self-closing `/>` outside attribute values. */
+export function isSelfClosingTag(openTag: string): boolean {
+	const n = openTag.length;
+	let i = n > 0 && openTag.charCodeAt(0) === 60 ? 1 : 0;
+	// 0 = TAG_NAME, 1 = BEFORE_ATTR, 2 = ATTR_NAME, 3 = AFTER_ATTR_NAME, 4 = BEFORE_VAL
+	let state = 0;
+	while (i < n) {
+		const c = openTag.charCodeAt(i);
+		if (state === 0) {
+			if (c === 62) return false;
+			if (c === 47) {
+				if (i + 1 < n && openTag.charCodeAt(i + 1) === 62) return true;
+				state = 1;
+			} else if (isHtmlAsciiSpace(c)) {
+				state = 1;
+			}
+			i++;
+		} else if (state === 1) {
+			if (c === 62) return false;
+			if (c === 47) {
+				if (i + 1 < n && openTag.charCodeAt(i + 1) === 62) return true;
+				i++;
+			} else if (isHtmlAsciiSpace(c)) {
+				i++;
+			} else {
+				state = 2;
+				i++;
+			}
+		} else if (state === 2) {
+			if (c === 62) return false;
+			if (c === 61) {
+				state = 4;
+			} else if (isHtmlAsciiSpace(c)) {
+				state = 3;
+			} else if (c === 47) {
+				if (i + 1 < n && openTag.charCodeAt(i + 1) === 62) return true;
+				state = 1;
+			}
+			i++;
+		} else if (state === 3) {
+			if (c === 62) return false;
+			if (isHtmlAsciiSpace(c)) {
+				i++;
+			} else if (c === 61) {
+				state = 4;
+				i++;
+			} else if (c === 47) {
+				if (i + 1 < n && openTag.charCodeAt(i + 1) === 62) return true;
+				state = 1;
+				i++;
+			} else {
+				state = 2;
+			}
+		} else {
+			if (c === 62) return false;
+			if (isHtmlAsciiSpace(c)) {
+				i++;
+			} else if (c === 34 || c === 39) {
+				const qEnd = openTag.indexOf(c === 34 ? '"' : "'", i + 1);
+				if (qEnd < 0) return false;
+				i = qEnd + 1;
+				state = 1;
+			} else {
+				while (i < n) {
+					const vc = openTag.charCodeAt(i);
+					if (vc === 62) return false;
+					if (isHtmlAsciiSpace(vc)) {
+						i++;
+						break;
+					}
+					i++;
+				}
+				state = 1;
+			}
+		}
+	}
+	return false;
+}
+
+function extractTagNameLower(tagToken: string, startOffset: number): string {
+	let j = startOffset;
+	while (j < tagToken.length && !isTagNameBoundary(tagToken.charCodeAt(j))) j++;
+	return toAsciiLower(tagToken.slice(startOffset, j));
+}
+
+/**
+ * HTML5 §13.2.6 foreign-content context tracker for `<svg>` and `<math>` elements:
+ * - Tracks SVG HTML integration points (`<foreignObject>`, `<desc>`, `<title>`) and MathML integration points
+ *   (`<annotation-xml encoding="text/html|application/xhtml+xml">`, `<mi>`, `<mo>`, `<mn>`, `<ms>`, `<mtext>`).
+ * - Handles HTML5 §13.2.6.5 foreign-content breakout tags so `<![CDATA[...]]>` and raw/RCDATA rules stay synchronized.
+ */
+export class HtmlForeignContext {
+	readonly #stack: ForeignFrame[] = [];
+
+	/** True when the adjusted current node is in SVG or MathML namespace (`<![CDATA[...]]>` active per HTML5 §13.2.5.42). */
+	get inForeignNamespace(): boolean {
+		const top = this.#stack.at(-1);
+		return top !== undefined && top.ns !== "html";
+	}
+
+	/**
+	 * True when the current node is in SVG/MathML foreign content and NOT an HTML/MathML-text integration point:
+	 * start tags like `<title>`, `<style>`, `<textarea>`, `<xmp>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`
+	 * are tokenized in Data state rather than HTML RCDATA/RAWTEXT/PLAINTEXT.
+	 */
+	get suppressHtmlRawTags(): boolean {
+		const top = this.#stack.at(-1);
+		return top !== undefined && top.ns !== "html" && !top.isHtmlIp && !top.isMathTextIp;
+	}
+
+	#shouldProcessStartTagInHtml(tagName: string): boolean {
+		const top = this.#stack.at(-1);
+		if (top === undefined || top.ns === "html") return true;
+		if (top.isMathTextIp && tagName !== "mglyph" && tagName !== "malignmark") return true;
+		if (top.ns === "math" && top.tag === "annotation-xml" && tagName === "svg") return true;
+		if (top.isHtmlIp) return true;
+		return false;
+	}
+
+	#pushFrame(frame: ForeignFrame): void {
+		if (this.#stack.length < MAX_FOREIGN_STACK_DEPTH) {
+			this.#stack.push(frame);
+		}
+	}
+
+	#popToHtmlOrIntegrationPoint(): void {
+		while (this.#stack.length > 0) {
+			const top = this.#stack.at(-1)!;
+			if (top.ns === "html" || top.isHtmlIp || top.isMathTextIp) break;
+			this.#stack.pop();
+		}
+	}
+
+	#closeHtmlTagFrom(tagName: string, startIdx: number): void {
+		for (let idx = startIdx; idx >= 0; idx--) {
+			const frame = this.#stack[idx]!;
+			if (frame.ns === "html" && frame.tag === tagName) {
+				this.#stack.length = idx;
+				return;
+			}
+			if (frame.ns !== "html" || HTML_SPECIAL_ELEMENTS.has(frame.tag)) {
+				return;
+			}
+		}
+	}
+
+	onOpenTag(openTag: string): void {
+		const tagName = extractTagNameLower(openTag, 1);
+		if (tagName === "") return;
+		const selfClosing = isSelfClosingTag(openTag);
+		if (this.#shouldProcessStartTagInHtml(tagName)) {
+			if (tagName === "svg" || tagName === "math") {
+				if (!selfClosing) {
+					this.#pushFrame({ ns: tagName, tag: tagName, isHtmlIp: false, isMathTextIp: false });
+				}
+			} else if (this.#stack.length > 0 && !HTML_VOID_ELEMENTS.has(tagName)) {
+				this.#pushFrame({ ns: "html", tag: tagName, isHtmlIp: false, isMathTextIp: false });
+			}
+			return;
+		}
+		const isBreakout =
+			FOREIGN_BREAKOUT_START_TAGS.has(tagName) ||
+			(tagName === "font" &&
+				(readTagAttr(openTag, "color") !== null ||
+					readTagAttr(openTag, "face") !== null ||
+					readTagAttr(openTag, "size") !== null));
+		if (isBreakout) {
+			this.#popToHtmlOrIntegrationPoint();
+			if (this.#stack.length > 0 && !HTML_VOID_ELEMENTS.has(tagName)) {
+				this.#pushFrame({ ns: "html", tag: tagName, isHtmlIp: false, isMathTextIp: false });
+			}
+			return;
+		}
+		if (selfClosing) return;
+		const ns = this.#stack.at(-1)!.ns;
+		if (ns === "svg") {
+			this.#pushFrame({
+				ns: "svg",
+				tag: tagName,
+				isHtmlIp: SVG_HTML_INTEGRATION_POINTS.has(tagName),
+				isMathTextIp: false,
+			});
+		} else if (ns === "math") {
+			const isMathTextIp = MATH_TEXT_INTEGRATION_POINTS.has(tagName);
+			let isHtmlIp = false;
+			if (tagName === "annotation-xml") {
+				const enc = toAsciiLower(decodeBasicHtmlEntities(readTagAttr(openTag, "encoding") ?? "").trim());
+				isHtmlIp = enc === "text/html" || enc === "application/xhtml+xml";
+			}
+			this.#pushFrame({ ns: "math", tag: tagName, isHtmlIp, isMathTextIp });
+		}
+	}
+
+	onCloseTag(closeTag: string): void {
+		if (this.#stack.length === 0) return;
+		const tagName = extractTagNameLower(closeTag, 2);
+		if (tagName === "") return;
+		const top = this.#stack.at(-1)!;
+		if (top.ns === "html") {
+			this.#closeHtmlTagFrom(tagName, this.#stack.length - 1);
+			return;
+		}
+		if (tagName === "br" || tagName === "p") {
+			this.#popToHtmlOrIntegrationPoint();
+			return;
+		}
+		for (let idx = this.#stack.length - 1; idx >= 0; idx--) {
+			const frame = this.#stack[idx]!;
+			if (frame.ns === "html") {
+				this.#closeHtmlTagFrom(tagName, idx);
+				return;
+			}
+			if (frame.tag === tagName) {
+				this.#stack.length = idx;
+				return;
+			}
+		}
+	}
+}
+
 /**
  * Linear O(N) HTML5 `<script>` end-tag scanner implementing HTML5 §13.2.5.15–31
- * (script data, script data escaped, and script data double-escaped states).
+ * (script data, script data escaped, and script data double-escaped states) plus SVG/MathML foreign CDATA/comment handling.
  * `start` must point immediately after the opening `<script ...>` tag's closing `>`.
  */
 export function findScriptEnd(
 	html: string,
 	lower: string,
 	start: number,
+	inForeignContent = false,
 ): { readonly closeStart: number; readonly closeEnd: number } | null {
 	const n = html.length;
+	if (inForeignContent) {
+		let i = start;
+		while (i < n) {
+			const lt = html.indexOf("<", i);
+			if (lt < 0) return null;
+			if (html.startsWith("<![CDATA[", lt)) {
+				const cdataEnd = html.indexOf("]]>", lt + 9);
+				if (cdataEnd < 0) return null;
+				i = cdataEnd + 3;
+				continue;
+			}
+			if (lower.startsWith("<!--", lt)) {
+				const commentEnd = skipHtmlComment(html, lt);
+				if (commentEnd < 0) return null;
+				i = commentEnd;
+				continue;
+			}
+			if (lower.startsWith("</script", lt) && isScriptStateBoundary(lower.charCodeAt(lt + 8))) {
+				const closeGt = findTagEnd(html, lt);
+				if (closeGt < 0) return null;
+				return { closeStart: lt, closeEnd: closeGt + 1 };
+			}
+			if (isAsciiAlpha(lower.charCodeAt(lt + 1))) {
+				const tagEnd = findTagEnd(html, lt);
+				const tagName = extractTagNameLower(lower.slice(lt, tagEnd >= 0 ? tagEnd + 1 : n), 1);
+				if (
+					FOREIGN_BREAKOUT_START_TAGS.has(tagName) ||
+					(tagName === "font" &&
+						tagEnd >= 0 &&
+						(readTagAttr(html.slice(lt, tagEnd + 1), "color") !== null ||
+							readTagAttr(html.slice(lt, tagEnd + 1), "face") !== null ||
+							readTagAttr(html.slice(lt, tagEnd + 1), "size") !== null))
+				) {
+					return { closeStart: lt, closeEnd: lt };
+				}
+			}
+			i = lt + 1;
+		}
+		return null;
+	}
 	// 0 = script data, 1 = script data escaped, 2 = script data double escaped
 	let state = 0;
 	let dashes = 0;
@@ -508,24 +959,37 @@ export function findScriptEnd(
 }
 
 /**
- * Skips a single HTML start tag (`<tag ...>`), ASCII-alpha end tag (`</tag ...>`), or HTML5 bogus comment / DOCTYPE
- * (`<!...>`, `<?...>`, non-alpha `</...>`) starting at `lt` (caller must handle `<!--` comments and raw elements first).
- * Restricts quote-aware `findTagEnd` strictly to ASCII-alpha start/end tags per HTML5 §13.2.5.
+ * Skips a single HTML start tag (`<tag ...>`), ASCII-alpha end tag (`</tag ...>`), foreign `<![CDATA[...]]>`,
+ * or HTML5 bogus comment / DOCTYPE (`<!...>`, `<?...>`, non-alpha `</...>`) starting at `lt`.
+ * Restricts quote-aware `findTagEnd` strictly to ASCII-alpha start/end tags per HTML5 §13.2.5 and updates `foreign`.
  */
 export function skipHtmlTagOrMarkup(
 	html: string,
 	lt: number,
+	foreign?: HtmlForeignContext,
 ): { readonly end: number; readonly isStartTag: boolean; readonly closed: boolean } | null {
+	if (foreign?.inForeignNamespace && html.startsWith("<![CDATA[", lt)) {
+		const cdataEnd = html.indexOf("]]>", lt + 9);
+		return { end: cdataEnd >= 0 ? cdataEnd + 3 : html.length, isStartTag: false, closed: cdataEnd >= 0 };
+	}
 	const nextCode = html.charCodeAt(lt + 1);
 	if (isAsciiAlpha(nextCode)) {
 		const tagEnd = findTagEnd(html, lt);
-		return { end: tagEnd >= 0 ? tagEnd + 1 : html.length, isStartTag: true, closed: tagEnd >= 0 };
+		const end = tagEnd >= 0 ? tagEnd + 1 : html.length;
+		if (tagEnd >= 0 && foreign !== undefined) {
+			foreign.onOpenTag(html.slice(lt, end));
+		}
+		return { end, isStartTag: true, closed: tagEnd >= 0 };
 	}
 	if (nextCode === 47) {
 		const afterSlash = html.charCodeAt(lt + 2);
 		if (isAsciiAlpha(afterSlash)) {
 			const tagEnd = findTagEnd(html, lt);
-			return { end: tagEnd >= 0 ? tagEnd + 1 : html.length, isStartTag: false, closed: tagEnd >= 0 };
+			const end = tagEnd >= 0 ? tagEnd + 1 : html.length;
+			if (tagEnd >= 0 && foreign !== undefined) {
+				foreign.onCloseTag(html.slice(lt, end));
+			}
+			return { end, isStartTag: false, closed: tagEnd >= 0 };
 		}
 		const gt = html.indexOf(">", lt + 2);
 		return { end: gt >= 0 ? gt + 1 : html.length, isStartTag: false, closed: gt >= 0 };
@@ -664,7 +1128,7 @@ export function forEachTagAttr(openTag: string, cb: (name: string, value: string
 		) {
 			i++;
 		}
-		const attrName = openTag.slice(nameStart, i).toLowerCase();
+		const attrName = toAsciiLower(openTag.slice(nameStart, i));
 		while (i < n && isHtmlAsciiSpace(openTag.charCodeAt(i))) i++;
 		let value = "";
 		if (i < n && openTag.charCodeAt(i) === 61) {
@@ -694,7 +1158,7 @@ export function forEachTagAttr(openTag: string, cb: (name: string, value: string
 
 /** Quote-aware O(N) attribute reader on a single opening HTML tag (returns first match per HTML5; ignores `data-src` for `src`). */
 export function readTagAttr(openTag: string, targetName: string): string | null {
-	const target = targetName.toLowerCase();
+	const target = toAsciiLower(targetName);
 	let found: string | null = null;
 	forEachTagAttr(openTag, (name, value) => {
 		if (name === target) {
@@ -706,8 +1170,15 @@ export function readTagAttr(openTag: string, targetName: string): string | null 
 	return found;
 }
 
-/** Finds the end (exclusive) of a raw/RCDATA/PLAINTEXT HTML element (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`) starting at `lt`. Returns -1 if not matched. */
-export function skipRawHtmlElement(html: string, lower: string, lt: number, exceptTag?: string): number {
+/** Finds the end (exclusive) of a raw/RCDATA/PLAINTEXT HTML element (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`) starting at `lt`. Returns -1 if not matched or inside foreign `<svg>`/`<math>` content. */
+export function skipRawHtmlElement(
+	html: string,
+	lower: string,
+	lt: number,
+	exceptTag?: string,
+	foreign?: HtmlForeignContext,
+): number {
+	if (foreign?.suppressHtmlRawTags) return -1;
 	const n = html.length;
 	if (
 		exceptTag !== "plaintext" &&
@@ -753,7 +1224,7 @@ export function skipRawHtmlElement(html: string, lower: string, lt: number, exce
  */
 export function injectIntoHead(html: string, snippet: string): string {
 	const n = html.length;
-	const lower = html.toLowerCase();
+	const lower = toAsciiLower(html);
 	const bomEnd = n > 0 && html.charCodeAt(0) === 0xfeff ? 1 : 0;
 	let pos = bomEnd;
 	let seenDoctype = false;
@@ -807,7 +1278,8 @@ export function injectIntoHead(html: string, snippet: string): string {
 /** Strips HTML comments and raw/RCDATA/PLAINTEXT element spans in linear O(N) time, skipping normal tags quote-aware. */
 function stripHtmlRawSpans(html: string): string {
 	const n = html.length;
-	const lower = html.toLowerCase();
+	const lower = toAsciiLower(html);
+	const foreign = new HtmlForeignContext();
 	const parts: string[] = [];
 	let pos = 0;
 	let last = 0;
@@ -822,14 +1294,14 @@ function stripHtmlRawSpans(html: string): string {
 			last = commentEnd;
 			continue;
 		}
-		const rawEnd = skipRawHtmlElement(html, lower, lt);
+		const rawEnd = skipRawHtmlElement(html, lower, lt, undefined, foreign);
 		if (rawEnd >= 0) {
 			parts.push(html.slice(last, lt), " ");
 			pos = rawEnd;
 			last = rawEnd;
 			continue;
 		}
-		const tag = skipHtmlTagOrMarkup(html, lt);
+		const tag = skipHtmlTagOrMarkup(html, lt, foreign);
 		if (tag !== null) {
 			pos = tag.end;
 			continue;
@@ -1184,27 +1656,34 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			}
 			const word = code.slice(start, i);
 			out.push(word);
-			if (word === "async") {
-				wasExprBeforeAsync = isExpressionStart(lastTok, lastWord, sawNewline);
+			const isPropName = lastTok === "." || lastTok === "?." || lastTok === "#";
+			if (isPropName) {
 				awaitingFnParen = null;
-			} else if (word === "function") {
-				const isExpr =
-					lastWord === "async" && !sawNewline
-						? wasExprBeforeAsync
-						: isExpressionStart(lastTok, lastWord, sawNewline);
-				awaitingFnParen = isExpr ? "expr" : "decl";
-			} else if (word === "class" && lastTok !== "." && lastTok !== "?.") {
-				const isExpr = isExpressionStart(lastTok, lastWord, sawNewline);
-				awaitingClassBrace = { isExpr, parenDepth: parenStack.length };
-				awaitingFnParen = null;
-			} else if (awaitingFnParen !== null) {
-				// Keep awaitingFnParen across optional function name identifier (`function foo(...)`)
+				lastWord = "";
+				canRegex = false;
 			} else {
-				awaitingFnParen = null;
+				if (word === "async") {
+					wasExprBeforeAsync = isExpressionStart(lastTok, lastWord, sawNewline);
+					awaitingFnParen = null;
+				} else if (word === "function") {
+					const isExpr =
+						lastWord === "async" && !sawNewline
+							? wasExprBeforeAsync
+							: isExpressionStart(lastTok, lastWord, sawNewline);
+					awaitingFnParen = isExpr ? "expr" : "decl";
+				} else if (word === "class") {
+					const isExpr = isExpressionStart(lastTok, lastWord, sawNewline);
+					awaitingClassBrace = { isExpr, parenDepth: parenStack.length };
+					awaitingFnParen = null;
+				} else if (awaitingFnParen !== null) {
+					// Keep awaitingFnParen across optional function name identifier (`function foo(...)`)
+				} else {
+					awaitingFnParen = null;
+				}
+				lastWord = word;
+				canRegex = JS_REGEX_PREV_KEYWORDS.has(word);
 			}
-			lastWord = word;
 			lastTok = "id";
-			canRegex = JS_REGEX_PREV_KEYWORDS.has(word);
 			atLineStart = false;
 			sawNewline = false;
 			prevWasTernaryColon = false;
@@ -1345,7 +1824,8 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 /** Extracts executable JS (inline `<script>` blocks + HTML `on*` handler attributes) in O(N) time and strips comments/strings. */
 export function extractJsForAudit(html: string, stripStrings: boolean): string {
 	const n = html.length;
-	const lower = html.toLowerCase();
+	const lower = toAsciiLower(html);
+	const foreign = new HtmlForeignContext();
 	const chunks: string[] = [];
 	let sawHtmlTag = false;
 	let pos = 0;
@@ -1375,7 +1855,11 @@ export function extractJsForAudit(html: string, stripStrings: boolean): string {
 			if (openEnd < 0) break;
 			const openTag = html.slice(lt, openEnd + 1);
 			extractEventHandlers(openTag);
-			const scriptEnd = findScriptEnd(html, lower, openEnd + 1);
+			if (foreign.suppressHtmlRawTags && isSelfClosingTag(openTag)) {
+				pos = openEnd + 1;
+				continue;
+			}
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1, foreign.suppressHtmlRawTags);
 			const srcAttr = readTagAttr(openTag, "src");
 			const hasExternalSrc = srcAttr !== null && srcAttr.trim() !== "";
 			const rawType = parseScriptType(readTagAttr(openTag, "type"));
@@ -1388,7 +1872,7 @@ export function extractJsForAudit(html: string, stripStrings: boolean): string {
 			pos = scriptEnd.closeEnd;
 			continue;
 		}
-		const rawEnd = skipRawHtmlElement(html, lower, lt, "script");
+		const rawEnd = skipRawHtmlElement(html, lower, lt, "script", foreign);
 		if (rawEnd >= 0) {
 			sawHtmlTag = true;
 			const rawOpenEnd = findTagEnd(html, lt);
@@ -1398,7 +1882,7 @@ export function extractJsForAudit(html: string, stripStrings: boolean): string {
 			pos = rawEnd;
 			continue;
 		}
-		const tag = skipHtmlTagOrMarkup(html, lt);
+		const tag = skipHtmlTagOrMarkup(html, lt, foreign);
 		if (tag !== null) {
 			sawHtmlTag = true;
 			if (!tag.closed) break;
@@ -1457,7 +1941,8 @@ export function forEachMetaTag(
 	html: string,
 	cb: (tag: string, start: number, end: number) => boolean | undefined,
 ): void {
-	const lower = html.toLowerCase();
+	const lower = toAsciiLower(html);
+	const foreign = new HtmlForeignContext();
 	const n = html.length;
 	let pos = 0;
 	while (pos < n) {
@@ -1469,7 +1954,7 @@ export function forEachMetaTag(
 			pos = commentEnd;
 			continue;
 		}
-		const rawEnd = skipRawHtmlElement(html, lower, lt);
+		const rawEnd = skipRawHtmlElement(html, lower, lt, undefined, foreign);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
 			continue;
@@ -1477,11 +1962,13 @@ export function forEachMetaTag(
 		if (lower.startsWith("<meta", lt) && isTagNameBoundary(lower.charCodeAt(lt + 5))) {
 			const gt = findTagEnd(html, lt);
 			if (gt < 0) break;
-			if (cb(html.slice(lt, gt + 1), lt, gt + 1) === true) return;
+			const tag = html.slice(lt, gt + 1);
+			foreign.onOpenTag(tag);
+			if (cb(tag, lt, gt + 1) === true) return;
 			pos = gt + 1;
 			continue;
 		}
-		const tag = skipHtmlTagOrMarkup(html, lt);
+		const tag = skipHtmlTagOrMarkup(html, lt, foreign);
 		if (tag !== null) {
 			if (!tag.closed) break;
 			pos = tag.end;
@@ -1636,16 +2123,17 @@ const PRIVACY_PATTERNS: readonly { readonly re: RegExp; readonly msg: string }[]
 
 // Only redact genuinely binary media base64 blobs whose decoded magic header matches real image/audio/font bytes.
 const DATA_URI_PARAMS = `(?:;\\s*[a-z0-9_-]{1,32}=(?:[a-z0-9._+-]{1,64}|"[^"\\\\]{0,64}"|'[^'\\\\]{0,64}')){0,4}`;
-// Linear O(N) base64 capture allowing bounded ASCII whitespace (disjoint char classes -> zero backtracking).
-const B64_WITH_WS_CAPTURE = `([A-Za-z0-9+/]+(?:[\\t\\n\\r ]{1,64}[A-Za-z0-9+/]+)*(?:[\\t\\n\\r ]{0,64}=){0,2})`;
+// Linear O(N) base64 capture allowing optional leading & bounded interior ASCII whitespace (incl. \f per WHATWG forgiving-base64).
+const B64_LEADING_WS = `[\\t\\n\\f\\r ]{0,64}`;
+const B64_WITH_WS_CAPTURE = `([A-Za-z0-9+/]+(?:[\\t\\n\\f\\r ]{1,64}[A-Za-z0-9+/]+)*(?:[\\t\\n\\f\\r ]{0,64}=){0,2})`;
 const SAFE_BINARY_DATA_URI_RE = new RegExp(
-	`data:(?:image\\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon)|audio\\/[a-z0-9.+-]{1,32}|font\\/[a-z0-9.+-]{1,32}|application\\/octet-stream)${DATA_URI_PARAMS};\\s*base64,${B64_WITH_WS_CAPTURE}`,
+	`data:(?:image\\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon)|audio\\/[a-z0-9.+-]{1,32}|font\\/[a-z0-9.+-]{1,32}|application\\/octet-stream)${DATA_URI_PARAMS};\\s*base64,${B64_LEADING_WS}${B64_WITH_WS_CAPTURE}`,
 	"gi",
 );
 const TEXTUAL_MIME =
 	"(?:image\\/svg\\+xml|text\\/[a-z0-9.+-]{1,32}|application\\/(?:javascript|ecmascript|x-javascript|json|xml|xhtml\\+xml|[a-z0-9.+-]{1,24}\\+(?:xml|json)))";
 const TEXTUAL_DATA_URI_RE = new RegExp(
-	`data:${TEXTUAL_MIME}${DATA_URI_PARAMS};\\s*base64,${B64_WITH_WS_CAPTURE}`,
+	`data:${TEXTUAL_MIME}${DATA_URI_PARAMS};\\s*base64,${B64_LEADING_WS}${B64_WITH_WS_CAPTURE}`,
 	"gi",
 );
 const URLENC_TEXTUAL_DATA_URI_RE = new RegExp(`data:${TEXTUAL_MIME}${DATA_URI_PARAMS},([^"'\`\\s<>]+)`, "gi");
@@ -1665,14 +2153,19 @@ function isPngSignature(bytes: Uint8Array): boolean {
 }
 
 /** Extracts text metadata from PNG `tEXt` and `iTXt` chunks without external dependencies (browser-bundle safe). */
-function extractPngTextChunks(pngBytes: Uint8Array): { readonly texts: string[]; readonly endOffset: number } {
-	if (!isPngSignature(pngBytes)) return { texts: [], endOffset: pngBytes.byteLength };
+function extractPngTextChunks(pngBytes: Uint8Array): {
+	readonly texts: string[];
+	readonly endOffset: number;
+	readonly hasIend: boolean;
+} {
+	if (!isPngSignature(pngBytes)) return { texts: [], endOffset: pngBytes.byteLength, hasIend: false };
 	const texts: string[] = [];
 	const view = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
 	const utf8 = new TextDecoder("utf-8", { fatal: false });
 	const latin1 = new TextDecoder("iso-8859-1");
 	let offset = 8;
 	let endOffset = pngBytes.byteLength;
+	let hasIend = false;
 	while (offset + 12 <= pngBytes.byteLength) {
 		const len = view.getUint32(offset, false);
 		const t0 = pngBytes[offset + 4]!;
@@ -1706,11 +2199,12 @@ function extractPngTextChunks(pngBytes: Uint8Array): { readonly texts: string[];
 		} else if (t0 === 0x49 && t1 === 0x45 && t2 === 0x4e && t3 === 0x44) {
 			// `IEND`
 			endOffset = dataEnd + 4;
+			hasIend = true;
 			break;
 		}
 		offset = dataEnd + 4;
 	}
-	return { texts, endOffset };
+	return { texts, endOffset, hasIend };
 }
 
 function hasValidBinaryMediaMagic(bytes: Uint8Array): boolean {
@@ -1835,7 +2329,7 @@ const NAMED_ENTITIES: Readonly<Record<string, string>> = {
 };
 
 function decodeBasicHtmlEntities(input: string): string {
-	return input.replace(/&(?:#0*(\d{1,7})|#x0*([0-9a-f]{1,6})|([a-zA-Z]{2,22}));?/g, (m, dec, hex, name) => {
+	return input.replace(/&(?:#0*(\d{1,7})|#[xX]0*([0-9a-fA-F]{1,6})|([a-zA-Z]{2,22}));?/g, (m, dec, hex, name) => {
 		if (dec) {
 			const cp = Number.parseInt(dec, 10);
 			if (cp === 173) return "";
@@ -1896,61 +2390,81 @@ export function scanPrivacyLeaks(
 	blocklist: readonly string[],
 	opts?: PrivacyScanOptions,
 ): readonly string[] {
-	// Decode textual/SVG/JS/JSON/XML base64 and percent-encoded data URIs; only redact binary blobs with valid media magic headers.
+	// Decode textual/SVG/JS/JSON/XML base64 and percent-encoded data URIs without erasing raw text;
+	// only redact binary blobs with valid media magic headers and no prose whitespace.
 	const decodedTextUris: string[] = [];
-	const withDecodedText = html
-		.replace(TEXTUAL_DATA_URI_RE, (_m, b64: string, offset: number, src: string) => {
-			const cleanB64 = b64.replace(/[\t\n\r ]+/g, "");
-			try {
-				decodedTextUris.push(Buffer.from(cleanB64, "base64").toString("utf8"));
-			} catch {}
-			// If unquoted and whitespace-separated, preserve trailing tokens after first space so plain text cannot be swallowed.
-			const prev = offset > 0 ? src[offset - 1] : "";
-			const isQuoted = prev === '"' || prev === "'" || prev === "`";
-			const wsIdx = b64.search(/[\t\n\r ]/);
-			if (!isQuoted && wsIdx >= 0) {
-				return `data:textual;base64,SCANNED${b64.slice(wsIdx)}`;
-			}
-			return "data:textual;base64,SCANNED";
-		})
-		.replace(URLENC_TEXTUAL_DATA_URI_RE, (_m, payload: string) => {
-			try {
-				decodedTextUris.push(decodeURIComponent(payload));
-			} catch {
-				decodedTextUris.push(payload);
-			}
-			return "data:textual,SCANNED";
-		});
-	const stripped = withDecodedText.replace(SAFE_BINARY_DATA_URI_RE, (_m, b64: string, offset: number, src: string) => {
+	for (const m of html.matchAll(TEXTUAL_DATA_URI_RE)) {
+		const b64 = m[1]!;
+		const cleanB64 = b64.replace(/[\t\n\f\r ]+/g, "");
+		try {
+			decodedTextUris.push(Buffer.from(cleanB64, "base64").toString("utf8"));
+		} catch {}
+	}
+	for (const m of html.matchAll(URLENC_TEXTUAL_DATA_URI_RE)) {
+		const payload = m[1]!;
+		try {
+			decodedTextUris.push(decodeURIComponent(payload));
+		} catch {
+			decodedTextUris.push(payload);
+		}
+	}
+	const isCleanNewlineWrappedB64 = (raw: string): boolean => {
+		if (/[ \t\f]/.test(raw)) return false;
+		if (!raw.includes("\n") && !raw.includes("\r")) return true;
+		const lines = raw.split(/\r\n|\r|\n/).filter((ln) => ln.length > 0);
+		if (lines.length <= 1) return true;
+		// Real MIME/PEM base64 wrapping uses long fixed-width lines (64/76 chars); refuse short prose lines.
+		for (let idx = 0; idx < lines.length - 1; idx++) {
+			if (lines[idx]!.length < 40) return false;
+		}
+		return true;
+	};
+	const sliceRawAfterB64Count = (raw: string, b64CharCount: number): string => {
+		let seen = 0;
+		for (let idx = 0; idx < raw.length; idx++) {
+			const c = raw.charCodeAt(idx);
+			if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d) continue;
+			if (seen >= b64CharCount) return raw.slice(idx);
+			seen++;
+		}
+		return "";
+	};
+	const stripped = html.replace(SAFE_BINARY_DATA_URI_RE, (fullMatch, b64: string, offset: number, src: string) => {
 		const prev = offset > 0 ? src[offset - 1] : "";
 		const isQuoted = prev === '"' || prev === "'" || prev === "`";
-		const wsIdx = b64.search(/[\t\n\r ]/);
+		const wsIdx = b64.search(/[\t\n\f\r ]/);
 		// In unquoted HTML/prose, ASCII whitespace terminates the data URI; never redact trailing space-separated text!
 		const activeB64 = !isQuoted && wsIdx >= 0 ? b64.slice(0, wsIdx) : b64;
 		const unquotedTail = !isQuoted && wsIdx >= 0 ? b64.slice(wsIdx) : "";
-		const cleanB64 = activeB64.replace(/[\t\n\r ]+/g, "");
+		const cleanB64 = activeB64.replace(/[\t\n\f\r ]+/g, "");
 		try {
 			const headBytes = Buffer.from(cleanB64.slice(0, 24), "base64");
 			if (hasValidBinaryMediaMagic(headBytes)) {
 				if (isPngSignature(headBytes)) {
 					const pngBytes = Buffer.from(cleanB64, "base64");
-					const { texts, endOffset } = extractPngTextChunks(pngBytes);
+					const { texts, endOffset, hasIend } = extractPngTextChunks(pngBytes);
 					for (const chunkText of texts) {
 						if (chunkText.trim()) decodedTextUris.push(chunkText);
 					}
-					if (endOffset < pngBytes.byteLength) {
-						const iendB64Chars = Math.floor((endOffset * 4) / 3);
-						const trailingRaw = cleanB64.slice(iendB64Chars);
-						if (trailingRaw.trim()) decodedTextUris.push(trailingRaw);
-						const trailingUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(pngBytes.subarray(endOffset));
-						if (trailingUtf8.trim()) decodedTextUris.push(trailingUtf8);
+					if (hasIend) {
+						if (endOffset < pngBytes.byteLength) {
+							const iendB64Chars = Math.floor((endOffset * 4) / 3);
+							const trailingRaw = sliceRawAfterB64Count(activeB64, iendB64Chars);
+							if (trailingRaw.trim()) decodedTextUris.push(trailingRaw);
+							const trailingUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(
+								pngBytes.subarray(endOffset),
+							);
+							if (trailingUtf8.trim()) decodedTextUris.push(trailingUtf8);
+						}
+						return `data:binary;base64,REDACTED${unquotedTail}`;
 					}
+					return isCleanNewlineWrappedB64(activeB64) ? `data:binary;base64,REDACTED${unquotedTail}` : fullMatch;
 				}
-				return `data:binary;base64,REDACTED${unquotedTail}`;
+				return isCleanNewlineWrappedB64(activeB64) ? `data:binary;base64,REDACTED${unquotedTail}` : fullMatch;
 			}
 			decodedTextUris.push(Buffer.from(cleanB64, "base64").toString("utf8"));
 		} catch {}
-		return `data:binary;base64,SCANNED${unquotedTail}`;
+		return fullMatch;
 	});
 	const combined = decodedTextUris.length > 0 ? `${stripped}\n${decodedTextUris.join("\n")}` : stripped;
 	let text = combined;
@@ -1959,7 +2473,10 @@ export function scanPrivacyLeaks(
 		if (next === text) break;
 		text = next;
 	}
-	text = text.replace(/(?:\p{Cf}|\u00ad|\u034f)/gu, "").normalize("NFKC");
+	text = text
+		.replace(/(?:\p{Cf}|\u00ad|\u034f)/gu, "")
+		.normalize("NFKC")
+		.replace(/(?:\p{Cf}|\u00ad|\u034f)/gu, "");
 	const leaks: string[] = [];
 	if (containsEmailAddress(text)) leaks.push("Email address detected in exported HTML.");
 	for (const { re, msg } of PRIVACY_PATTERNS) {
@@ -2016,7 +2533,8 @@ export function scanPrivacyLeaks(
 /** Strips HTML comments outside raw spans (linear O(N) incl. `<!-->`, `<!--->`, `--!>`) and author/generator/creator/refresh meta tags. */
 export function stripMetadataForExport(html: string): string {
 	// Linear O(N) HTML comment strip outside raw spans and normal HTML tags.
-	const lower = html.toLowerCase();
+	const lower = toAsciiLower(html);
+	const foreign = new HtmlForeignContext();
 	const parts: string[] = [];
 	let pos = 0;
 	let last = 0;
@@ -2031,12 +2549,12 @@ export function stripMetadataForExport(html: string): string {
 			last = commentEnd;
 			continue;
 		}
-		const rawEnd = skipRawHtmlElement(html, lower, lt);
+		const rawEnd = skipRawHtmlElement(html, lower, lt, undefined, foreign);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
 			continue;
 		}
-		const tag = skipHtmlTagOrMarkup(html, lt);
+		const tag = skipHtmlTagOrMarkup(html, lt, foreign);
 		if (tag !== null) {
 			pos = tag.end;
 			continue;
@@ -2270,7 +2788,8 @@ export function analyzeGameHtml(
 /** Finds the last `</body>` closing tag strictly outside `<script>`/`<style>`/`<textarea>`/`<title>`/`<xmp>` and comments. */
 function findLastCloseBodyOutsideRaw(html: string): number {
 	const n = html.length;
-	const lower = html.toLowerCase();
+	const lower = toAsciiLower(html);
+	const foreign = new HtmlForeignContext();
 	let lastCloseBody = -1;
 	let pos = 0;
 	while (pos < n) {
@@ -2282,7 +2801,7 @@ function findLastCloseBodyOutsideRaw(html: string): number {
 			pos = commentEnd;
 			continue;
 		}
-		const rawEnd = skipRawHtmlElement(html, lower, lt);
+		const rawEnd = skipRawHtmlElement(html, lower, lt, undefined, foreign);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
 			continue;
@@ -2292,11 +2811,12 @@ function findLastCloseBodyOutsideRaw(html: string): number {
 			while (j < n && isHtmlAsciiSpace(html.charCodeAt(j))) j++;
 			if (j < n && html.charCodeAt(j) === 62) {
 				lastCloseBody = lt;
+				foreign.onCloseTag(html.slice(lt, j + 1));
 				pos = j + 1;
 				continue;
 			}
 		}
-		const tag = skipHtmlTagOrMarkup(html, lt);
+		const tag = skipHtmlTagOrMarkup(html, lt, foreign);
 		if (tag !== null) {
 			if (!tag.closed) break;
 			pos = tag.end;

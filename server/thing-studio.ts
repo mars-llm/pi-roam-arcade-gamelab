@@ -271,7 +271,11 @@ export class HeldWorkspaceGives {
 				}
 			});
 		} catch {
-			// Context aborted or reference released before state watch attached.
+			if (!this.#released) {
+				this.#stateFailed = true;
+				this.#failed = true;
+				this.#set(EMPTY_ANSWERS);
+			}
 		}
 	}
 
@@ -325,11 +329,16 @@ export class HeldWorkspaceGives {
 				this.#closeAnswersWatch();
 			}
 		});
-		void watch.closed.then((end) => {
-			if (end.kind !== "stopped" && end.kind !== "aborted") {
+		void watch.closed.then(
+			(end) => {
+				if (end.kind !== "stopped" && end.kind !== "aborted") {
+					this.#closeAnswersWatch();
+				}
+			},
+			() => {
 				this.#closeAnswersWatch();
-			}
-		});
+			},
+		);
 	}
 
 	#set(next: GivesAnswers): void {

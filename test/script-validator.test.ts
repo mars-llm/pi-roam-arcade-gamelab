@@ -385,4 +385,57 @@ describe("script-validator.ts & server-validator.ts", () => {
 			);
 		}
 	});
+
+	it("blocks H1 U+0130 index shifts, H2 hex script types, H3 SVG foreign scripts, and H4 expression-{} & member-access keywords", () => {
+		// H1: U+0130 `İ` before `<script>` must NOT shift openTag slicing or skip V8/TDZ checks
+		const dottedI = "\u0130";
+		const dottedTdz = `${dottedI.repeat(8)}<script>/* src="x" > */ const a = b; const b = 1; </script>          `;
+		assert.equal(extractInlineScripts(dottedTdz).length, 1);
+		assert.ok(detectHtmlScriptDefects(dottedTdz).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+		assert.ok(validateGameHtmlOnServer(dottedTdz)?.includes("Temporal Dead Zone"));
+
+		// H2: Uppercase hex entity in `<script type="&#X74;ext/javascript">` is decoded and validated
+		const hexTypeTdz = `<!doctype html><html><body><script type="&#X74;ext/&#x6A;avascript">const a = b; const b = 1;</script></body></html>`;
+		assert.equal(extractInlineScripts(hexTypeTdz).length, 1);
+		assert.ok(detectHtmlScriptDefects(hexTypeTdz).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		// H3: `<svg><title><script>`, `<svg><![CDATA[...]]><script>`, and `<svg><script src="x" /><script>`
+		const svgTitleScript = `<!doctype html><html><body><svg><title><script>const a = b; const b = 1;</script></title></svg></body></html>`;
+		assert.equal(extractInlineScripts(svgTitleScript).length, 1);
+		assert.ok(detectHtmlScriptDefects(svgTitleScript).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		const svgCdataScript = `<!doctype html><html><body><svg><![CDATA[ ><a title=" ]]><script>const a = b; const b = 1;</script> "></svg></body></html>`;
+		assert.equal(extractInlineScripts(svgCdataScript).length, 1);
+		assert.ok(detectHtmlScriptDefects(svgCdataScript).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		const svgSelfCloseScript = `<!doctype html><html><body><svg><script src="x" /><script>const a = b; const b = 1;</script></svg></body></html>`;
+		assert.equal(extractInlineScripts(svgSelfCloseScript).length, 1);
+		assert.ok(detectHtmlScriptDefects(svgSelfCloseScript).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		// H4: Expression `{}` and member-access keywords (`.return`, `.if(...)`, `.in`) must NOT misclassify `/` as regex
+		assert.ok(
+			detectTdzDefects("const x = {} / (lateVar) / 1; const lateVar = 1;").some(
+				(d) => d.kind === "tdz" && d.message.includes('"lateVar"'),
+			),
+			"Expression `{}` followed by `/` is division, not regex",
+		);
+		assert.ok(
+			detectTdzDefects("const o = { return: 1 }; o.return / (lateVar) / 1; const lateVar = 1;").some(
+				(d) => d.kind === "tdz" && d.message.includes('"lateVar"'),
+			),
+			"Member access `o.return / ...` is division, not regex",
+		);
+		assert.ok(
+			detectTdzDefects("const o = { if: () => 1 }; o.if(1) / (lateVar) / 1; const lateVar = 1;").some(
+				(d) => d.kind === "tdz" && d.message.includes('"lateVar"'),
+			),
+			"Member access `o.if(1) / ...` is division, not regex",
+		);
+		assert.ok(
+			detectTdzDefects("const o = { in: 1 };\no.in\n{} /[/*]/; const a = lateVar; const lateVar = 1; // */").some(
+				(d) => d.kind === "tdz" && d.message.includes('"lateVar"'),
+			),
+			"Member access `o.in` before block `{}` must allow regex `/[/*]/` without entering fake block comment",
+		);
+	});
 });

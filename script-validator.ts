@@ -14,13 +14,16 @@
 import {
 	findScriptEnd,
 	findTagEnd,
+	HtmlForeignContext,
 	isExecutableScriptType,
+	isSelfClosingTag,
 	isTagNameBoundary,
 	parseScriptType,
 	readTagAttr,
 	skipHtmlComment,
 	skipHtmlTagOrMarkup,
 	skipRawHtmlElement,
+	toAsciiLower,
 } from "./audit.ts";
 
 export type ScriptDefect = {
@@ -154,6 +157,63 @@ const REGEX_PREV_KW = new Set([
 	"instanceof",
 ]);
 
+const EXPR_OPEN_KW = new Set([
+	"return",
+	"throw",
+	"yield",
+	"await",
+	"of",
+	"in",
+	"typeof",
+	"void",
+	"delete",
+	"new",
+	"instanceof",
+	"default",
+]);
+
+const EXPR_OPEN_PUNCT = new Set([
+	"=",
+	"==",
+	"===",
+	"!=",
+	"!==",
+	"+=",
+	"-=",
+	"*=",
+	"/=",
+	"%=",
+	"&&=",
+	"||=",
+	"??=",
+	"(",
+	"[",
+	",",
+	"?",
+	"!",
+	"~",
+	"+",
+	"-",
+	"*",
+	"**",
+	"/",
+	"%",
+	"&",
+	"|",
+	"&&",
+	"||",
+	"??",
+	"^",
+	"<",
+	"<=",
+	">",
+	">=",
+	"<<",
+	">>",
+	">>>",
+	"...",
+]);
+
 function isJsLineTerminator(code: number): boolean {
 	return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
 }
@@ -197,7 +257,8 @@ function scanHtmlScripts(html: string): {
 	readonly unclosedLine: number | null;
 } {
 	const blocks: InlineScriptBlock[] = [];
-	const lower = html.toLowerCase();
+	const lower = toAsciiLower(html);
+	const foreign = new HtmlForeignContext();
 	const n = html.length;
 	let pos = 0;
 	let line = 1;
@@ -223,7 +284,7 @@ function scanHtmlScripts(html: string): {
 		}
 
 		// Skip non-script raw/RCDATA elements (`<style>`, `<textarea>`, `<title>`, `<xmp>`) cleanly
-		const rawEnd = skipRawHtmlElement(html, lower, pos, "script");
+		const rawEnd = skipRawHtmlElement(html, lower, pos, "script", foreign);
 		if (rawEnd >= 0) {
 			advanceTo(rawEnd);
 			continue;
@@ -234,8 +295,12 @@ function scanHtmlScripts(html: string): {
 			const openEnd = findTagEnd(html, pos);
 			if (openEnd < 0) return { blocks, unclosedLine: startLine };
 			const openTag = html.slice(pos, openEnd + 1);
+			if (foreign.suppressHtmlRawTags && isSelfClosingTag(openTag)) {
+				advanceTo(openEnd + 1);
+				continue;
+			}
 			// Find matching `</script` using canonical HTML5 §13.2.5.15–31 escaped/double-escaped state scanner
-			const scriptEnd = findScriptEnd(html, lower, openEnd + 1);
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1, foreign.suppressHtmlRawTags);
 			if (scriptEnd === null) return { blocks, unclosedLine: startLine };
 
 			const code = html.slice(openEnd + 1, scriptEnd.closeStart);
@@ -259,7 +324,7 @@ function scanHtmlScripts(html: string): {
 		}
 
 		// Skip non-script opening/closing tags & bogus comments quote-aware so `<div title="<script>...">` never false-positives
-		const tag = skipHtmlTagOrMarkup(html, pos);
+		const tag = skipHtmlTagOrMarkup(html, pos, foreign);
 		if (tag !== null) {
 			if (!tag.closed) break;
 			advanceTo(tag.end);
@@ -281,43 +346,158 @@ export function extractInlineScripts(html: string): readonly InlineScriptBlock[]
 	return scanHtmlScripts(html).blocks;
 }
 
-/** Lightweight JS tokenizer (comments, strings, template literals with `${}` interpolation, regex literals, multi-char ops). */
+/** Lightweight JS tokenizer (comments, strings, template literals with `${}` interpolation, block-vs-expression `{}` regex literals, multi-char ops). */
 function tokenizeJs(code: string, baseLine: number): Token[] {
 	const tokens: Token[] = [];
 	let i = 0;
 	let line = baseLine;
 	const n = code.length;
-	const templateBraceStack: number[] = [];
-	const controlParenStack: boolean[] = [];
-	let lastClosedControlParen = false;
-	let braceDepth = 0;
+	const braceStack: { readonly isBlock: boolean; readonly isTemplate: boolean; readonly savedTernary: number }[] = [];
+	const parenStack: {
+		readonly isCtrl: boolean;
+		readonly fnExpr: boolean;
+		readonly savedTernary: number;
+	}[] = [];
+	let canRegex = true;
+	let lastWord = "";
+	let lastTok = "";
 	let atLineStart = true;
+	let sawNewline = false;
+	let ternaryDepth = 0;
+	let prevWasTernaryColon = false;
+	let awaitingFnParen: "expr" | "decl" | null = null;
+	let awaitingClassBrace: { readonly isExpr: boolean; readonly parenDepth: number } | null = null;
+	let lastClosedParenFnExpr = false;
+	let wasExprBeforeAsync = false;
 
-	const pushTok = (kind: TokenKind, text: string, tokLine: number) => {
-		atLineStart = false;
-		if (kind === "punct" && text === "(") {
-			const prev = tokens.at(-1);
-			const isCtrl =
-				prev?.kind === "id" &&
-				(prev.text === "if" || prev.text === "for" || prev.text === "while" || prev.text === "with");
-			controlParenStack.push(isCtrl);
-			lastClosedControlParen = false;
-		} else if (kind === "punct" && text === ")") {
-			lastClosedControlParen = controlParenStack.pop() ?? false;
-		} else {
-			lastClosedControlParen = false;
+	const isExpressionStart = (tok: string, word: string, newlineSince: boolean): boolean => {
+		if (tok === ":") {
+			return prevWasTernaryColon || braceStack.at(-1)?.isBlock === false;
 		}
-		tokens.push({ kind, text, line: tokLine });
+		if (EXPR_OPEN_PUNCT.has(tok)) return true;
+		if (word !== "" && EXPR_OPEN_KW.has(word)) {
+			if ((word === "return" || word === "yield") && newlineSince) return false;
+			return true;
+		}
+		return false;
 	};
 
-	const prevAllowsRegex = (): boolean => {
-		const prev = tokens.at(-1);
-		if (!prev) return true;
-		if (prev.kind === "punct") {
-			return REGEX_PREV_PUNCT.has(prev.text) || prev.text === "}" || (prev.text === ")" && lastClosedControlParen);
+	const pushTok = (kind: TokenKind, text: string, tokLine: number) => {
+		if (kind === "id") {
+			const isPropName = lastTok === "." || lastTok === "?." || lastTok === "#";
+			if (isPropName) {
+				awaitingFnParen = null;
+				lastWord = "";
+				canRegex = false;
+			} else {
+				if (text === "async") {
+					wasExprBeforeAsync = isExpressionStart(lastTok, lastWord, sawNewline);
+					awaitingFnParen = null;
+				} else if (text === "function") {
+					const isExpr =
+						lastWord === "async" && !sawNewline
+							? wasExprBeforeAsync
+							: isExpressionStart(lastTok, lastWord, sawNewline);
+					awaitingFnParen = isExpr ? "expr" : "decl";
+				} else if (text === "class") {
+					const isExpr = isExpressionStart(lastTok, lastWord, sawNewline);
+					awaitingClassBrace = { isExpr, parenDepth: parenStack.length };
+					awaitingFnParen = null;
+				} else if (awaitingFnParen !== null) {
+					// Keep awaitingFnParen across optional function name identifier (`function foo(...)`)
+				} else {
+					awaitingFnParen = null;
+				}
+				lastWord = text;
+				canRegex = REGEX_PREV_KW.has(text);
+			}
+			lastTok = "id";
+			prevWasTernaryColon = false;
+			lastClosedParenFnExpr = false;
+		} else if (kind === "str" || kind === "num") {
+			canRegex = false;
+			lastWord = "";
+			lastTok = kind;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			lastClosedParenFnExpr = false;
+		} else if (text === "{") {
+			let isBlock = true;
+			if (awaitingClassBrace !== null && parenStack.length === awaitingClassBrace.parenDepth) {
+				isBlock = !awaitingClassBrace.isExpr;
+				awaitingClassBrace = null;
+			} else if (lastTok === ")" && lastClosedParenFnExpr) {
+				isBlock = false;
+			} else if (isExpressionStart(lastTok, lastWord, sawNewline)) {
+				isBlock = false;
+			}
+			braceStack.push({ isBlock, isTemplate: false, savedTernary: ternaryDepth });
+			ternaryDepth = 0;
+			canRegex = true;
+			lastWord = "";
+			lastTok = "{";
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			lastClosedParenFnExpr = false;
+		} else if (text === "}") {
+			const popped = braceStack.pop();
+			if (popped !== undefined) ternaryDepth = popped.savedTernary;
+			canRegex = popped === undefined ? true : popped.isBlock;
+			lastWord = "";
+			lastTok = "}";
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			awaitingClassBrace = null;
+			lastClosedParenFnExpr = false;
+		} else if (text === "(") {
+			parenStack.push({
+				isCtrl: lastWord === "if" || lastWord === "while" || lastWord === "for" || lastWord === "with",
+				fnExpr: awaitingFnParen === "expr",
+				savedTernary: ternaryDepth,
+			});
+			ternaryDepth = 0;
+			awaitingFnParen = null;
+			lastWord = "";
+			lastTok = "(";
+			canRegex = true;
+			prevWasTernaryColon = false;
+			lastClosedParenFnExpr = false;
+		} else if (text === ")") {
+			const popped = parenStack.pop();
+			if (popped !== undefined) ternaryDepth = popped.savedTernary;
+			lastWord = "";
+			lastTok = ")";
+			canRegex = popped?.isCtrl === true;
+			lastClosedParenFnExpr = popped?.fnExpr === true;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+		} else {
+			if (text === "?") {
+				ternaryDepth++;
+				prevWasTernaryColon = false;
+			} else if (text === ":") {
+				if (ternaryDepth > 0) {
+					ternaryDepth--;
+					prevWasTernaryColon = true;
+				} else {
+					prevWasTernaryColon = false;
+				}
+			} else {
+				prevWasTernaryColon = false;
+			}
+			if (text === ";") {
+				awaitingClassBrace = null;
+				ternaryDepth = 0;
+			}
+			if (text !== "*") awaitingFnParen = null;
+			lastWord = "";
+			lastTok = text;
+			canRegex = REGEX_PREV_PUNCT.has(text);
+			lastClosedParenFnExpr = false;
 		}
-		if (prev.kind === "id") return REGEX_PREV_KW.has(prev.text);
-		return false;
+		atLineStart = false;
+		sawNewline = false;
+		tokens.push({ kind, text, line: tokLine });
 	};
 
 	const readTemplateChunk = () => {
@@ -343,8 +523,8 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 				i += 2;
 				pushTok("str", "`...`", line);
 				pushTok("punct", "(", line);
-				templateBraceStack.push(braceDepth);
-				braceDepth++;
+				braceStack.push({ isBlock: false, isTemplate: true, savedTernary: ternaryDepth });
+				ternaryDepth = 0;
 				return;
 			}
 			if (isJsLineTerminator(chCode)) {
@@ -362,6 +542,7 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 		if (isJsLineTerminator(chCode)) {
 			line++;
 			atLineStart = true;
+			sawNewline = true;
 			i += chCode === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
 			continue;
 		}
@@ -391,6 +572,7 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 				if (isJsLineTerminator(bc)) {
 					line++;
 					atLineStart = true;
+					sawNewline = true;
 					i += bc === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
 					continue;
 				}
@@ -428,7 +610,7 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 			readTemplateChunk();
 			continue;
 		}
-		if (ch === "/" && prevAllowsRegex()) {
+		if (ch === "/" && canRegex) {
 			const startLine = line;
 			i++;
 			let inClass = false;
@@ -509,16 +691,14 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 			i += 2;
 			continue;
 		}
-		if (ch === "}" && templateBraceStack.length > 0 && braceDepth - 1 === templateBraceStack.at(-1)) {
-			templateBraceStack.pop();
-			braceDepth--;
+		if (ch === "}" && braceStack.at(-1)?.isTemplate) {
+			const popped = braceStack.pop();
+			if (popped !== undefined) ternaryDepth = popped.savedTernary;
 			i++;
 			pushTok("punct", ")", line);
 			readTemplateChunk();
 			continue;
 		}
-		if (ch === "{") braceDepth++;
-		else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
 		pushTok("punct", ch, line);
 		i++;
 	}

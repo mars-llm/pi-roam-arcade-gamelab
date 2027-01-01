@@ -1086,7 +1086,7 @@ describe("scripts/check-privacy-hygiene.mjs hardening", () => {
 			assert.ok(nfdLineErr.includes("learned-privacy-term-#"));
 			assert.ok(!nfdLineErr.includes(nfkcLineTerm));
 
-			// L4: Invisible Unicode format chars (\u200b ZWSP, \u00ad soft hyphen, \u034f CGJ, \u202e BiDi) stripped after NFKC
+			// L4: Invisible Unicode format chars (\u200b ZWSP, \u00ad soft hyphen, \u034f CGJ, \u202e BiDi) stripped before+after NFKC
 			fs.writeFileSync(path.join(nfdDir, "notes.txt"), `Visit M\u200bü\u00adn\u034fchen\u202eLeak soon\n`);
 			let cfLineErr = "";
 			try {
@@ -1106,8 +1106,59 @@ describe("scripts/check-privacy-hygiene.mjs hardening", () => {
 			}
 			assert.ok(cfLineErr.includes("learned-privacy-term-#"));
 			assert.ok(!cfLineErr.includes(nfkcLineTerm));
+
+			// L2: Decomposed diacritic split by ZWSP (`Mu\u200b\u0308nchenLeak`) normalizes cleanly to NFC `MünchenLeak`!
+			fs.writeFileSync(path.join(nfdDir, "notes.txt"), `Visit Mu\u200b\u0308nchenLeak soon\n`);
+			let splitDiacriticErr = "";
+			try {
+				execFileSync(process.execPath, [scriptPath], {
+					env: {
+						...process.env,
+						ARCADE_PRIVACY_SCAN_ROOT: nfdDir,
+						ARCADE_PRIVACY_STORE_DB: dbPath,
+						ARCADE_PRIVACY_EXTRA: `${nfkcFilenameTerm},${nfkcLineTerm}`,
+					},
+					encoding: "utf8",
+					stdio: "pipe",
+				});
+				assert.fail("Expected scanner to catch ZWSP-split NFD diacritic");
+			} catch (err) {
+				splitDiacriticErr = String((err as { stderr?: string }).stderr ?? "");
+			}
+			assert.ok(splitDiacriticErr.includes("learned-privacy-term-#"));
+			assert.ok(!splitDiacriticErr.includes(nfkcLineTerm));
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
+	});
+
+	it("handles H1 U+0130 index alignment and H3 SVG foreign content in replaceExternalScriptTags & replaceElementInner", () => {
+		const dottedI = "\u0130";
+		const htmlWithDottedI = `<!doctype html><html><head><title>Old ${dottedI} Title</title></head><body><p>${dottedI.repeat(5)}</p><script src="${FORGE_PATH}/pixel-forge.min.js"></script></body></html>`;
+		const extRes = replaceExternalScriptTags(
+			htmlWithDottedI,
+			(src) => src.includes("pixel-forge.min.js"),
+			() => "<script>/*inlined*/</script>",
+		);
+		assert.equal(extRes.replaced, 1);
+		assert.ok(extRes.html.includes("<script>/*inlined*/</script>"));
+		assert.ok(!extRes.html.includes("pixel-forge.min.js"));
+
+		const renamed = replaceElementInner(`${dottedI.repeat(4)}<title>Before</title>`, "title", false, () => "After");
+		assert.equal(renamed, `${dottedI.repeat(4)}<title>After</title>`);
+
+		// H3: SVG CDATA does not hide external script tag, and SVG `<title>` is not clobbered when rewriting HTML `<title>`
+		const svgCdataExt = `<svg><![CDATA[ ><a title=" ]]><script src="${FORGE_PATH}/pixel-forge.min.js"></script> "></svg>`;
+		const svgExtRes = replaceExternalScriptTags(
+			svgCdataExt,
+			(src) => src.includes("pixel-forge.min.js"),
+			() => "<script>/*inlined*/</script>",
+		);
+		assert.equal(svgExtRes.replaced, 1);
+		assert.ok(svgExtRes.html.includes("<script>/*inlined*/</script>"));
+
+		const svgAndDocTitle = `<svg><title>Icon</title></svg><title>Doc</title>`;
+		const docOnlyRenamed = replaceElementInner(svgAndDocTitle, "title", false, () => "NewDoc");
+		assert.equal(docOnlyRenamed, `<svg><title>Icon</title></svg><title>NewDoc</title>`);
 	});
 });

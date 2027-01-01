@@ -202,10 +202,20 @@ export const ArcadeStore = arcadePlugin.local("store", {
 				html: str(),
 				tags: arr(str()),
 				enforceQuota: bool(),
+				clearOvernightSnapshot: opt(bool()),
 			}),
 			GameId,
 		),
-		editGame: method(obj({ robot: RobotId, game: GameId, oldText: str(), newText: str() }), int()),
+		editGame: method(
+			obj({
+				robot: RobotId,
+				game: GameId,
+				oldText: str(),
+				newText: str(),
+				clearOvernightSnapshot: opt(bool()),
+			}),
+			int(),
+		),
 		undoGame: method(obj({ robot: RobotId, game: GameId })),
 		page: method(
 			obj({ robot: RobotId, game: GameId }),
