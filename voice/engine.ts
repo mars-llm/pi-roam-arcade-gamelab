@@ -666,9 +666,22 @@ export class VoiceEngine {
 			void micCtx.resume().catch(() => {});
 			this.#echoCancellation = true;
 			const stream = await this.#openMicStream(true);
-			if (!this.#running || this.#playing || gen !== this.#lifecycleGen) {
+			if (!this.#running || gen !== this.#lifecycleGen) {
 				for (const track of stream.getTracks()) track.stop();
 				void micCtx.close().catch(() => {});
+				return;
+			}
+			if (this.#playing) {
+				for (const track of stream.getTracks()) track.stop();
+				void micCtx.close().catch(() => {});
+				if (upgrading) {
+					this.#permanentlyClosed = wasPermanentlyClosed;
+					this.#refreshPhase();
+				} else {
+					this.#running = false;
+					this.#cleanup();
+					this.#setPhase("off");
+				}
 				return;
 			}
 			for (const track of stream.getAudioTracks()) track.enabled = !this.#muted;
@@ -965,7 +978,9 @@ export class VoiceEngine {
 			if (typeof window !== "undefined") {
 				window.addEventListener("focus", this.#onTabActive);
 			}
-			if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+			const isVisible = typeof document === "undefined" || document.visibilityState !== "hidden";
+			this.#isLeaderTab = isVisible;
+			if (isVisible) {
 				channel.postMessage({ type: "claim", tabId: this.#tabId });
 			}
 		} catch {

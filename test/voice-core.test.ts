@@ -2071,6 +2071,321 @@ describe("voice/playback.ts, voice/instant-cache.ts & voice.ts helpers", () => {
 		assert.equal(authCalled, false, "bridge must exit before authorize when socket is not OPEN");
 		assert.equal(speechCalled, false, "bridge must exit before speechAt when socket is not OPEN");
 	});
+
+	it("prevents hidden/background tabs from split-brain dual-leader speech and restores permanentlyClosed when playing races getUserMedia", async () => {
+		const channelsByName = new Map<string, Set<MockBroadcastChannel>>();
+		const postedClaims: Array<{ name: string; data: unknown }> = [];
+		class MockBroadcastChannel {
+			readonly name: string;
+			onmessage: ((ev: { data: unknown }) => void) | null = null;
+			constructor(name: string) {
+				this.name = name;
+				let set = channelsByName.get(name);
+				if (!set) {
+					set = new Set();
+					channelsByName.set(name, set);
+				}
+				set.add(this);
+			}
+			postMessage(data: unknown): void {
+				postedClaims.push({ name: this.name, data });
+				for (const peer of channelsByName.get(this.name) ?? []) {
+					if (peer !== this) peer.onmessage?.({ data });
+				}
+			}
+			close(): void {
+				channelsByName.get(this.name)?.delete(this);
+			}
+		}
+
+		class LeaderTestWebSocket {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readonly OPEN = 1;
+			readyState = 1;
+			binaryType = "arraybuffer";
+			sent: string[] = [];
+			onopen: (() => void) | null = null;
+			onmessage: ((ev: { data: unknown }) => void) | null = null;
+			onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+			onerror: (() => void) | null = null;
+			constructor() {
+				leaderSockets.push(this);
+				queueMicrotask(() => {
+					if (this.readyState === 1) this.onopen?.();
+				});
+			}
+			send(data: string): void {
+				this.sent.push(data);
+			}
+			close(): void {
+				this.readyState = 3;
+			}
+			emitClose(code: number, reason = ""): void {
+				this.readyState = 3;
+				this.onclose?.({ code, reason });
+			}
+		}
+
+		class LeaderAudioContext {
+			state: AudioContextState = "running";
+			onstatechange: (() => void) | null = null;
+			currentTime = 0;
+			destination = { connect() {}, disconnect() {} };
+			async resume() {
+				this.state = "running";
+			}
+			async close() {
+				this.state = "closed";
+			}
+			createMediaStreamSource() {
+				return { connect() {}, disconnect() {} };
+			}
+			createScriptProcessor() {
+				return { onaudioprocess: null, connect() {}, disconnect() {} };
+			}
+			createGain() {
+				return { gain: { value: 1 }, connect() {}, disconnect() {} };
+			}
+			createBiquadFilter() {
+				return { type: "highpass", frequency: { value: 0 }, connect() {}, disconnect() {} };
+			}
+			createDynamicsCompressor() {
+				return {
+					threshold: { value: 0 },
+					knee: { value: 0 },
+					ratio: { value: 0 },
+					attack: { value: 0 },
+					release: { value: 0 },
+					connect() {},
+					disconnect() {},
+				};
+			}
+		}
+
+		const leaderSockets: LeaderTestWebSocket[] = [];
+		const docListeners = new Set<() => void>();
+		let currentVisibility: "visible" | "hidden" = "visible";
+		const fakeDoc = {
+			get visibilityState() {
+				return currentVisibility;
+			},
+			addEventListener(type: string, fn: () => void) {
+				if (type === "visibilitychange") docListeners.add(fn);
+			},
+			removeEventListener(type: string, fn: () => void) {
+				if (type === "visibilitychange") docListeners.delete(fn);
+			},
+		};
+		const winListeners = new Set<() => void>();
+		const fakeWin = {
+			addEventListener(type: string, fn: () => void) {
+				if (type === "focus") winListeners.add(fn);
+			},
+			removeEventListener(type: string, fn: () => void) {
+				if (type === "focus") winListeners.delete(fn);
+			},
+		};
+
+		let micGate = deferred<MediaStream>();
+		const prevBc = (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel;
+		const prevDoc = (globalThis as { document?: unknown }).document;
+		const prevWin = (globalThis as { window?: unknown }).window;
+		const prevWs = globalThis.WebSocket;
+		const prevLoc = (globalThis as { location?: unknown }).location;
+		const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+		const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+		(globalThis as { BroadcastChannel: unknown }).BroadcastChannel = MockBroadcastChannel;
+		(globalThis as { document: unknown }).document = fakeDoc;
+		(globalThis as { window: unknown }).window = fakeWin;
+		(globalThis as { WebSocket: unknown }).WebSocket = LeaderTestWebSocket;
+		(globalThis as { location: unknown }).location = { origin: "https://example.test" };
+		(globalThis as { AudioContext: unknown }).AudioContext = LeaderAudioContext;
+		Object.defineProperty(globalThis, "navigator", {
+			configurable: true,
+			value: {
+				mediaDevices: {
+					getUserMedia: () => {
+						micGate = deferred<MediaStream>();
+						return micGate.promise;
+					},
+					addEventListener() {},
+					removeEventListener() {},
+				},
+			},
+		});
+
+		const drainAsync = () => new Promise<void>((r) => setTimeout(r, 15));
+		const makeChat = () => {
+			let value: ConversationView = { docs: {}, entries: [] } as unknown as ConversationView;
+			let emit: ((msg: { kind: "value"; value: ConversationView }) => Promise<void> | void) | undefined;
+			let nextId = 0;
+			return {
+				chat: {
+					view: {
+						get value() {
+							return value;
+						},
+						watch: async () => ({
+							value,
+							start(cb: (msg: { kind: "value"; value: ConversationView }) => Promise<void> | void) {
+								emit = cb;
+							},
+							stop: async () => {},
+						}),
+					},
+					run: async <T>(fn: (ctx: Ctx) => Promise<T>) => ({
+						kind: "ok" as const,
+						value: await fn(BACKGROUND_CONTEXT as unknown as Ctx),
+					}),
+					send: async () => {},
+					stop: async () => ({ restored: [] }),
+				},
+				emitAnswer: async (text: string) => {
+					nextId += 1;
+					value = {
+						docs: {},
+						entries: [
+							...value.entries,
+							{
+								id: nextId,
+								model: [{ role: "assistant", timestamp: 1000 + nextId, content: [{ type: "text", text }] }],
+							},
+						],
+					} as unknown as ConversationView;
+					await emit?.({ kind: "value", value });
+				},
+			};
+		};
+
+		const chat1 = makeChat();
+		const chat2 = makeChat();
+		const tab1 = new VoiceEngine(
+			{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-tabs?sig=tab1" },
+			() => chat1.chat as unknown as ReturnType<ConstructorParameters<typeof VoiceEngine>[1]>,
+			() => ({ engine: "supertonic", voice: "v1", speed: 1, language: "en" }),
+			() => {},
+			() => true,
+		);
+		const tab2 = new VoiceEngine(
+			{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-tabs?sig=tab2" },
+			() => chat2.chat as unknown as ReturnType<ConstructorParameters<typeof VoiceEngine>[1]>,
+			() => ({ engine: "supertonic", voice: "v1", speed: 1, language: "en" }),
+			() => {},
+			() => true,
+		);
+		const coldEngine = new VoiceEngine(
+			{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-race" },
+			() => undefined,
+			() => ({ engine: "supertonic", voice: "v1", speed: 1, language: "en" }),
+			() => {},
+			() => true,
+		);
+
+		try {
+			// MEDIUM #1: Tab 1 starts visible -> claims leadership; Tab 2 starts hidden -> must NOT claim or speak!
+			currentVisibility = "visible";
+			tab1.startSpeakerOnly();
+			await drainAsync();
+			assert.equal(postedClaims.length, 1, "visible tab 1 must claim leadership");
+			assert.equal(leaderSockets.length, 1);
+			const ws1 = leaderSockets[0]!;
+
+			currentVisibility = "hidden";
+			tab2.startSpeakerOnly();
+			await drainAsync();
+			assert.equal(postedClaims.length, 1, "hidden tab 2 must NOT post a claim message");
+			assert.equal(leaderSockets.length, 2);
+			const ws2 = leaderSockets[1]!;
+
+			// Both tabs receive the same robot reply -> ONLY visible Tab 1 sends `speak`, hidden Tab 2 stays silent!
+			await chat1.emitAnswer("Hello player!");
+			await chat2.emitAnswer("Hello player!");
+			await drainAsync();
+			assert.ok(
+				ws1.sent.some((s) => s.includes('"type":"speak"')),
+				"visible leader tab 1 must send speak command",
+			);
+			assert.equal(
+				ws2.sent.some((s) => s.includes('"type":"speak"')),
+				false,
+				"hidden background tab 2 must NOT send duplicate speak command",
+			);
+
+			// Once Tab 2 becomes visible, `#onTabActive` claims leadership and Tab 1 yields cleanly
+			currentVisibility = "visible";
+			for (const fn of [...docListeners]) fn();
+			await drainAsync();
+			assert.ok(postedClaims.length >= 2, "becoming visible must broadcast claim");
+			ws1.sent.length = 0;
+			ws2.sent.length = 0;
+			await chat1.emitAnswer("Ready for level two!");
+			await chat2.emitAnswer("Ready for level two!");
+			await drainAsync();
+			assert.equal(
+				ws1.sent.some((s) => s.includes('"type":"speak"')),
+				false,
+				"yielded tab 1 must stop sending speak commands",
+			);
+			assert.ok(
+				ws2.sent.some((s) => s.includes('"type":"speak"')),
+				"newly visible tab 2 must take over speaking",
+			);
+
+			// LOW #1 (upgrading race): permanent close (4403), then start() races setPlaying(true) during getUserMedia
+			ws2.emitClose(4403, "Forbidden");
+			assert.equal(tab2.phase, "error");
+			const upgradePromise = tab2.start();
+			await drainAsync();
+			tab2.setPlaying(true);
+			let stoppedTracks = 0;
+			micGate.resolve({
+				getTracks: () => [
+					{
+						stop() {
+							stoppedTracks += 1;
+						},
+					},
+				],
+				getAudioTracks: () => [],
+			} as unknown as MediaStream);
+			await upgradePromise;
+			assert.equal(stoppedTracks, 1, "raced mic track must be stopped when playing becomes true");
+			assert.equal(tab2.phase, "error", "upgrading race with setPlaying(true) must restore permanentlyClosed/error");
+
+			// LOW #1 (cold-start race): cold start() races setPlaying(true) -> must reset running=false and phase="off"
+			const coldPromise = coldEngine.start();
+			await drainAsync();
+			coldEngine.setPlaying(true);
+			micGate.resolve({
+				getTracks: () => [
+					{
+						stop() {
+							stoppedTracks += 1;
+						},
+					},
+				],
+				getAudioTracks: () => [],
+			} as unknown as MediaStream);
+			await coldPromise;
+			assert.equal(coldEngine.running, false, "cold start raced by setPlaying(true) must not leave running=true");
+			assert.equal(coldEngine.phase, "off", "cold start raced by setPlaying(true) must reset phase to off");
+		} finally {
+			tab1.stop();
+			tab2.stop();
+			coldEngine.stop();
+			(globalThis as { BroadcastChannel?: unknown }).BroadcastChannel = prevBc;
+			(globalThis as { document?: unknown }).document = prevDoc;
+			(globalThis as { window?: unknown }).window = prevWin;
+			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
+			(globalThis as { location?: unknown }).location = prevLoc;
+			(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+			if (prevNavDesc) Object.defineProperty(globalThis, "navigator", prevNavDesc);
+		}
+	});
 });
 
 describe("lab-route.ts", () => {

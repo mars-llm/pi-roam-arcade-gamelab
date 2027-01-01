@@ -438,4 +438,81 @@ describe("script-validator.ts & server-validator.ts", () => {
 			"Member access `o.in` before block `{}` must allow regex `/[/*]/` without entering fake block comment",
 		);
 	});
+
+	it("blocks H1 foreign SVG <script> extraction bypasses and H2 Unicode/of/await/class-extends TDZ lexer bypasses", () => {
+		// H1: Foreign `<svg><script>` attribute `</script>`, ancestor `</svg>` breakout, and HTML5 Data-state assembly
+		const svgAttrClose = `<!doctype html><html><body><svg><script>/*<g a="*/</script>" />*/const a = b; const b = 1;</script></svg></body></html>`;
+		assert.ok(detectHtmlScriptDefects(svgAttrClose).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		const svgBreakout = `<!doctype html><html><body><svg><script>/*</svg><script>const a = b; const b = 1;</script>*/</script></body></html>`;
+		assert.ok(detectHtmlScriptDefects(svgBreakout).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		const svgEntity = `<!doctype html><html><body><svg><script>/*&#x2a;/ const a = b; const b = 1; //*/</script></svg></body></html>`;
+		assert.ok(detectHtmlScriptDefects(svgEntity).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		const svgComment = `<!doctype html><html><body><svg><script><!--\n/*\n-->const a = b; const b = 1;//*/</script></svg></body></html>`;
+		assert.ok(detectHtmlScriptDefects(svgComment).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		const svgChildElem = `<!doctype html><html><body><svg><script>/* *<g/>/ const a = b; const b = 1; // */</script></svg></body></html>`;
+		assert.ok(detectHtmlScriptDefects(svgChildElem).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		const svgCdata = `<!doctype html><html><body><svg><script>/* *<![CDATA[/ const a = b; const b = 1; // ]]> */</script></svg></body></html>`;
+		assert.ok(detectHtmlScriptDefects(svgCdata).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		// H2a: Non-ASCII Unicode identifiers and `\u{...}` / `\uXXXX` escapes
+		assert.ok(
+			detectTdzDefects("const ä = 1; ä / (lateVar) / 1; const lateVar = 1;").some(
+				(d) => d.kind === "tdz" && d.message.includes('"lateVar"'),
+			),
+			"Non-ASCII identifier `ä` followed by `/` is division, not regex",
+		);
+		assert.ok(
+			detectTdzDefects("const a = 1; \\u{61} / (lateVar) / 1; const lateVar = 1;").some(
+				(d) => d.kind === "tdz" && d.message.includes('"lateVar"'),
+			),
+			"Unicode escape identifier `\\u{61}` followed by `/` is division, not regex",
+		);
+
+		// H2b: Contextual keyword `of` outside `for (...)`
+		assert.ok(
+			detectTdzDefects("const of = 1;\nof\n{} /[/*]/; const x = lateVar; const lateVar = 1; // */").some(
+				(d) => d.kind === "tdz" && d.message.includes('"lateVar"'),
+			),
+			"Contextual `of` outside `for (...)` must not treat `{}` as expression",
+		);
+		assert.ok(
+			detectTdzDefects("const of = 1; of / (lateVar) / 1; const lateVar = 1;").some(
+				(d) => d.kind === "tdz" && d.message.includes('"lateVar"'),
+			),
+			"Contextual `of` outside `for (...)` followed by `/` is division, not regex",
+		);
+
+		// H2c: Classic-script `await` vs async-function `await`
+		assert.ok(
+			detectTdzDefects("const await = 1; await / (lateVar) / 1; const lateVar = 1;").some(
+				(d) => d.kind === "tdz" && d.message.includes('"lateVar"'),
+			),
+			"Classic top-level `await` followed by `/` is division, not regex",
+		);
+		assert.ok(
+			detectTdzDefects(
+				'async function f(x) { await /"[/*]/.test(x); } const a = lateVar; const lateVar = 1; // */',
+			).some((d) => d.kind === "tdz" && d.message.includes('"lateVar"')),
+			"Async function `await /re/` remains a valid regex literal without desyncing subsequent code",
+		);
+
+		// H2d: Inner `}` inside `class extends (...)` must not clear `classBraceStack`
+		assert.ok(
+			detectTdzDefects(
+				"const C = class extends (function(){ return Object; })() {} / (lateVar) / 1; const lateVar = 1;",
+			).some((d) => d.kind === "tdz" && d.message.includes('"lateVar"')),
+			"Class expression with inner `}` inside `extends (...)` must treat class body `{}` as expression",
+		);
+		assert.ok(
+			detectTdzDefects("const C = class extends (class {}) {} / (lateVar) / 1; const lateVar = 1;").some(
+				(d) => d.kind === "tdz" && d.message.includes('"lateVar"'),
+			),
+			"Nested class expression inside `extends (...)` must preserve outer class expression state",
+		);
+	});
 });

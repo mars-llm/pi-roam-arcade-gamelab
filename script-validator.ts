@@ -12,13 +12,16 @@
 // 3. Detects known broken sprite-sheet slicing anti-patterns (e.g. Ninja Adventure 64x112 16x16 sliced as 16x28).
 
 import {
+	extractForeignScriptParts,
 	findScriptEnd,
 	findTagEnd,
 	HtmlForeignContext,
 	isExecutableScriptType,
+	isJsSpace,
 	isSelfClosingTag,
 	isTagNameBoundary,
 	parseScriptType,
+	readJsIdentifier,
 	readTagAttr,
 	skipHtmlComment,
 	skipHtmlTagOrMarkup,
@@ -145,24 +148,21 @@ const REGEX_PREV_KW = new Set([
 	"throw",
 	"case",
 	"in",
-	"of",
 	"typeof",
 	"void",
 	"delete",
 	"new",
 	"else",
 	"yield",
-	"await",
 	"do",
 	"instanceof",
+	"extends",
 ]);
 
 const EXPR_OPEN_KW = new Set([
 	"return",
 	"throw",
 	"yield",
-	"await",
-	"of",
 	"in",
 	"typeof",
 	"void",
@@ -170,6 +170,7 @@ const EXPR_OPEN_KW = new Set([
 	"new",
 	"instanceof",
 	"default",
+	"extends",
 ]);
 
 const EXPR_OPEN_PUNCT = new Set([
@@ -295,28 +296,50 @@ function scanHtmlScripts(html: string): {
 			const openEnd = findTagEnd(html, pos);
 			if (openEnd < 0) return { blocks, unclosedLine: startLine };
 			const openTag = html.slice(pos, openEnd + 1);
-			if (foreign.suppressHtmlRawTags && isSelfClosingTag(openTag)) {
+			const inForeign = foreign.suppressHtmlRawTags;
+			if (inForeign && isSelfClosingTag(openTag)) {
 				advanceTo(openEnd + 1);
 				continue;
 			}
 			// Find matching `</script` using canonical HTML5 §13.2.5.15–31 escaped/double-escaped state scanner
-			const scriptEnd = findScriptEnd(html, lower, openEnd + 1, foreign.suppressHtmlRawTags);
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1, inForeign, foreign);
 			if (scriptEnd === null) return { blocks, unclosedLine: startLine };
 
-			const code = html.slice(openEnd + 1, scriptEnd.closeStart);
-			const srcAttr = readTagAttr(openTag, "src");
+			const rawCode = html.slice(openEnd + 1, scriptEnd.closeStart);
+			const srcAttr = inForeign
+				? (readTagAttr(openTag, "href") ?? readTagAttr(openTag, "xlink:href"))
+				: readTagAttr(openTag, "src");
 			const hasExternalSrc = srcAttr !== null && srcAttr.trim() !== "";
-			if (!hasExternalSrc) {
+			// Compute exact start line of `rawCode`
+			let codeLine = startLine;
+			for (let i = pos; i <= openEnd; i++) {
+				if (html.charCodeAt(i) === 10) codeLine++;
+			}
+			if (inForeign) {
+				const parts = extractForeignScriptParts(rawCode, foreign.currentForeignNamespace ?? "svg");
+				if (!hasExternalSrc) {
+					const rawType = parseScriptType(readTagAttr(openTag, "type"));
+					const isModule = rawType === "module";
+					const keep = isModule || isExecutableScriptType(rawType);
+					if (keep && parts.directJs.trim()) {
+						blocks.push({ code: parts.directJs, startLine: codeLine, isModule });
+					}
+				}
+				for (const nested of parts.nestedScripts) {
+					if (nested.code.trim()) {
+						let nestedLine = codeLine;
+						for (let i = 0; i < nested.offset && i < rawCode.length; i++) {
+							if (rawCode.charCodeAt(i) === 10) nestedLine++;
+						}
+						blocks.push({ code: nested.code, startLine: nestedLine, isModule: nested.isModule });
+					}
+				}
+			} else if (!hasExternalSrc) {
 				const rawType = parseScriptType(readTagAttr(openTag, "type"));
 				const isModule = rawType === "module";
 				const keep = isModule || isExecutableScriptType(rawType);
-				if (keep && code.trim()) {
-					// Compute exact start line of `code`
-					let codeLine = startLine;
-					for (let i = pos; i <= openEnd; i++) {
-						if (html.charCodeAt(i) === 10) codeLine++;
-					}
-					blocks.push({ code, startLine: codeLine, isModule });
+				if (keep && rawCode.trim()) {
+					blocks.push({ code: rawCode, startLine: codeLine, isModule });
 				}
 			}
 			advanceTo(scriptEnd.closeEnd);
@@ -346,17 +369,39 @@ export function extractInlineScripts(html: string): readonly InlineScriptBlock[]
 	return scanHtmlScripts(html).blocks;
 }
 
-/** Lightweight JS tokenizer (comments, strings, template literals with `${}` interpolation, block-vs-expression `{}` regex literals, multi-char ops). */
-function tokenizeJs(code: string, baseLine: number): Token[] {
+/** Lightweight JS tokenizer (comments, strings, template literals with `${}` interpolation, Unicode identifiers/escapes, contextual `of`/`await`, block-vs-expression `{}` regex literals, multi-char ops). */
+function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 	const tokens: Token[] = [];
 	let i = 0;
 	let line = baseLine;
 	const n = code.length;
-	const braceStack: { readonly isBlock: boolean; readonly isTemplate: boolean; readonly savedTernary: number }[] = [];
+	const braceStack: {
+		readonly isBlock: boolean;
+		readonly isTemplate: boolean;
+		readonly isClassBody: boolean;
+		readonly inAsync: boolean;
+		readonly savedTernary: number;
+	}[] = [];
 	const parenStack: {
 		readonly isCtrl: boolean;
+		readonly isForHeader: boolean;
+		readonly braceDepth: number;
+		forHeaderAllowsOf: boolean;
 		readonly fnExpr: boolean;
+		readonly fnAsync: boolean | null;
+		readonly asyncArrowParen: boolean;
 		readonly savedTernary: number;
+	}[] = [];
+	const bracketStack: { readonly isAsyncMethod: boolean; readonly restoreClassAsync: boolean }[] = [];
+	const classBraceStack: {
+		readonly isExpr: boolean;
+		readonly parenDepth: number;
+		readonly braceDepth: number;
+	}[] = [];
+	const exprArrowStack: {
+		readonly inAsync: boolean;
+		readonly parenDepth: number;
+		readonly braceDepth: number;
 	}[] = [];
 	let canRegex = true;
 	let lastWord = "";
@@ -366,15 +411,70 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 	let ternaryDepth = 0;
 	let prevWasTernaryColon = false;
 	let awaitingFnParen: "expr" | "decl" | null = null;
-	let awaitingClassBrace: { readonly isExpr: boolean; readonly parenDepth: number } | null = null;
+	let awaitingFnIsAsync = false;
 	let lastClosedParenFnExpr = false;
+	let lastClosedParenFnAsync: boolean | null = null;
+	let lastClosedParenAsyncArrow = false;
 	let wasExprBeforeAsync = false;
+	let pendingAsyncNoNewline = false;
+	let pendingMethodOrArrowAsync = false;
+	let pendingArrowAsync: boolean | null = null;
+	let lastWasForOf = false;
+	let lastWasAwaitOp = false;
+	let prevWasForBeforeAwait = false;
+
+	const currentInAsync = (): boolean => {
+		const topArrow = exprArrowStack.at(-1);
+		const topBrace = braceStack.at(-1);
+		if (topArrow !== undefined && (topBrace === undefined || topArrow.braceDepth >= braceStack.length)) {
+			return topArrow.inAsync;
+		}
+		if (topBrace?.isClassBody && bracketStack.some((b) => b.restoreClassAsync)) {
+			const parentBrace = braceStack.at(-2);
+			return parentBrace !== undefined ? parentBrace.inAsync : isModule;
+		}
+		return topBrace !== undefined ? topBrace.inAsync : isModule;
+	};
+
+	const popExpiredExprArrowsOnNewline = () => {
+		if (!sawNewline || exprArrowStack.length === 0) return;
+		const prevCanEndExpr =
+			(lastTok === "id" && !lastWasForOf && !lastWasAwaitOp && !EXPR_OPEN_KW.has(lastWord)) ||
+			lastTok === "num" ||
+			lastTok === "str" ||
+			lastTok === ")" ||
+			lastTok === "]" ||
+			lastTok === "}" ||
+			lastTok === "++" ||
+			lastTok === "--";
+		if (!prevCanEndExpr) return;
+		while (exprArrowStack.length > 0) {
+			const top = exprArrowStack.at(-1)!;
+			if (parenStack.length === top.parenDepth && braceStack.length === top.braceDepth) {
+				exprArrowStack.pop();
+			} else {
+				break;
+			}
+		}
+	};
+
+	const enterNonBraceAfterArrow = () => {
+		if (pendingArrowAsync !== null) {
+			exprArrowStack.push({
+				inAsync: pendingArrowAsync,
+				parenDepth: parenStack.length,
+				braceDepth: braceStack.length,
+			});
+			pendingArrowAsync = null;
+		}
+	};
 
 	const isExpressionStart = (tok: string, word: string, newlineSince: boolean): boolean => {
 		if (tok === ":") {
 			return prevWasTernaryColon || braceStack.at(-1)?.isBlock === false;
 		}
 		if (EXPR_OPEN_PUNCT.has(tok)) return true;
+		if (lastWasForOf || lastWasAwaitOp) return true;
 		if (word !== "" && EXPR_OPEN_KW.has(word)) {
 			if ((word === "return" || word === "yield") && newlineSince) return false;
 			return true;
@@ -382,96 +482,336 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 		return false;
 	};
 
-	const pushTok = (kind: TokenKind, text: string, tokLine: number) => {
+	const pushTok = (kind: TokenKind, text: string, tokLine: number, hasEscape = false) => {
 		if (kind === "id") {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
 			const isPropName = lastTok === "." || lastTok === "?." || lastTok === "#";
-			if (isPropName) {
-				awaitingFnParen = null;
+			const prevWord = lastWord;
+			const prevTok = lastTok;
+			const hadNewline = sawNewline;
+			const hadPendingAsync = pendingAsyncNoNewline;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
+			if (isPropName || hasEscape) {
+				if (isPropName) {
+					awaitingFnParen = null;
+					awaitingFnIsAsync = false;
+				}
 				lastWord = "";
 				canRegex = false;
 			} else {
+				const topParen = parenStack.at(-1);
+				const isForOf =
+					text === "of" &&
+					topParen !== undefined &&
+					topParen.isForHeader &&
+					topParen.forHeaderAllowsOf &&
+					braceStack.length === topParen.braceDepth &&
+					((prevTok === "id" &&
+						prevWord !== "const" &&
+						prevWord !== "let" &&
+						prevWord !== "var" &&
+						prevWord !== "async") ||
+						prevTok === "]" ||
+						prevTok === "}" ||
+						prevTok === ")");
+				const isAwaitOp = text === "await" && prevWord !== "for" && currentInAsync();
+				if (isForOf) {
+					topParen.forHeaderAllowsOf = false;
+					lastWasForOf = true;
+				} else if (
+					text === "in" &&
+					topParen !== undefined &&
+					topParen.isForHeader &&
+					braceStack.length === topParen.braceDepth
+				) {
+					topParen.forHeaderAllowsOf = false;
+				}
+				if (isAwaitOp) {
+					lastWasAwaitOp = true;
+				}
+				if (text === "await" && prevWord === "for") {
+					prevWasForBeforeAwait = true;
+				}
 				if (text === "async") {
-					wasExprBeforeAsync = isExpressionStart(lastTok, lastWord, sawNewline);
+					wasExprBeforeAsync = isExpressionStart(prevTok, prevWord, hadNewline);
 					awaitingFnParen = null;
+					awaitingFnIsAsync = false;
+					if (hadPendingAsync && !hadNewline) {
+						pendingMethodOrArrowAsync = true;
+					} else {
+						pendingAsyncNoNewline = true;
+					}
 				} else if (text === "function") {
-					const isExpr =
-						lastWord === "async" && !sawNewline
-							? wasExprBeforeAsync
-							: isExpressionStart(lastTok, lastWord, sawNewline);
+					const isAsyncFn = prevWord === "async" && !hadNewline;
+					const isExpr = isAsyncFn ? wasExprBeforeAsync : isExpressionStart(prevTok, prevWord, hadNewline);
 					awaitingFnParen = isExpr ? "expr" : "decl";
+					awaitingFnIsAsync = isAsyncFn;
 				} else if (text === "class") {
-					const isExpr = isExpressionStart(lastTok, lastWord, sawNewline);
-					awaitingClassBrace = { isExpr, parenDepth: parenStack.length };
+					const isExpr = isExpressionStart(prevTok, prevWord, hadNewline);
+					classBraceStack.push({ isExpr, parenDepth: parenStack.length, braceDepth: braceStack.length });
 					awaitingFnParen = null;
+					awaitingFnIsAsync = false;
 				} else if (awaitingFnParen !== null) {
-					// Keep awaitingFnParen across optional function name identifier (`function foo(...)`)
+					// Keep awaitingFnParen & awaitingFnIsAsync across optional function name identifier (`function foo(...)`)
 				} else {
 					awaitingFnParen = null;
+					awaitingFnIsAsync = false;
+					if (hadPendingAsync && !hadNewline) {
+						pendingMethodOrArrowAsync = true;
+					}
 				}
 				lastWord = text;
-				canRegex = REGEX_PREV_KW.has(text);
+				canRegex = isForOf || isAwaitOp || REGEX_PREV_KW.has(text);
 			}
 			lastTok = "id";
 			prevWasTernaryColon = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
 		} else if (kind === "str" || kind === "num") {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
 			canRegex = false;
 			lastWord = "";
 			lastTok = kind;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 		} else if (text === "{") {
+			popExpiredExprArrowsOnNewline();
 			let isBlock = true;
-			if (awaitingClassBrace !== null && parenStack.length === awaitingClassBrace.parenDepth) {
-				isBlock = !awaitingClassBrace.isExpr;
-				awaitingClassBrace = null;
+			let isClassBody = false;
+			let nextInAsync = currentInAsync();
+			if (pendingArrowAsync !== null) {
+				isBlock = true;
+				nextInAsync = pendingArrowAsync;
+				pendingArrowAsync = null;
 			} else if (lastTok === ")" && lastClosedParenFnExpr) {
 				isBlock = false;
+				if (lastClosedParenFnAsync !== null) nextInAsync = lastClosedParenFnAsync;
 			} else if (isExpressionStart(lastTok, lastWord, sawNewline)) {
 				isBlock = false;
+			} else {
+				const topCls = classBraceStack.at(-1);
+				if (
+					topCls !== undefined &&
+					parenStack.length === topCls.parenDepth &&
+					braceStack.length === topCls.braceDepth
+				) {
+					isBlock = !topCls.isExpr;
+					isClassBody = true;
+					nextInAsync = false;
+					classBraceStack.pop();
+				} else if (lastTok === ")" && lastClosedParenFnAsync !== null) {
+					nextInAsync = lastClosedParenFnAsync;
+				}
 			}
-			braceStack.push({ isBlock, isTemplate: false, savedTernary: ternaryDepth });
+			braceStack.push({ isBlock, isTemplate: false, isClassBody, inAsync: nextInAsync, savedTernary: ternaryDepth });
 			ternaryDepth = 0;
 			canRegex = true;
 			lastWord = "";
 			lastTok = "{";
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 		} else if (text === "}") {
 			const popped = braceStack.pop();
 			if (popped !== undefined) ternaryDepth = popped.savedTernary;
+			while (exprArrowStack.length > 0 && braceStack.length < exprArrowStack.at(-1)!.braceDepth) {
+				exprArrowStack.pop();
+			}
+			while (
+				classBraceStack.length > 0 &&
+				(braceStack.length < classBraceStack.at(-1)!.braceDepth ||
+					(braceStack.length === classBraceStack.at(-1)!.braceDepth &&
+						parenStack.length < classBraceStack.at(-1)!.parenDepth))
+			) {
+				classBraceStack.pop();
+			}
 			canRegex = popped === undefined ? true : popped.isBlock;
 			lastWord = "";
 			lastTok = "}";
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
-			awaitingClassBrace = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			pendingArrowAsync = null;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 		} else if (text === "(") {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
+			const isForHeader = lastWord === "for" || prevWasForBeforeAwait;
+			const isCtrl = isForHeader || lastWord === "if" || lastWord === "while" || lastWord === "with";
+			const isSwitchOrCatch = lastWord === "switch" || lastWord === "catch";
+			const topBrace = braceStack.at(-1);
+			const inMethodContainer = topBrace !== undefined && (!topBrace.isBlock || topBrace.isClassBody);
+			let fnAsync: boolean | null = null;
+			if (awaitingFnParen !== null) {
+				fnAsync = awaitingFnIsAsync;
+			} else if (inMethodContainer && !isCtrl && !isSwitchOrCatch && (lastTok === "id" || lastTok === "]")) {
+				fnAsync = pendingMethodOrArrowAsync;
+			}
+			const asyncArrowParen = lastWord === "async" && !sawNewline && awaitingFnParen === null;
 			parenStack.push({
-				isCtrl: lastWord === "if" || lastWord === "while" || lastWord === "for" || lastWord === "with",
+				isCtrl,
+				isForHeader,
+				braceDepth: braceStack.length,
+				forHeaderAllowsOf: isForHeader,
 				fnExpr: awaitingFnParen === "expr",
+				fnAsync,
+				asyncArrowParen,
 				savedTernary: ternaryDepth,
 			});
 			ternaryDepth = 0;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			lastWord = "";
 			lastTok = "(";
 			canRegex = true;
 			prevWasTernaryColon = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
 		} else if (text === ")") {
 			const popped = parenStack.pop();
 			if (popped !== undefined) ternaryDepth = popped.savedTernary;
+			while (exprArrowStack.length > 0 && parenStack.length < exprArrowStack.at(-1)!.parenDepth) {
+				exprArrowStack.pop();
+			}
+			while (classBraceStack.length > 0 && parenStack.length < classBraceStack.at(-1)!.parenDepth) {
+				classBraceStack.pop();
+			}
 			lastWord = "";
 			lastTok = ")";
 			canRegex = popped?.isCtrl === true;
 			lastClosedParenFnExpr = popped?.fnExpr === true;
+			lastClosedParenFnAsync = popped?.fnAsync ?? null;
+			lastClosedParenAsyncArrow = popped?.asyncArrowParen === true;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
+		} else if (text === "=>") {
+			const arrowIsAsync =
+				lastTok === ")" ? lastClosedParenAsyncArrow : lastTok === "id" && pendingMethodOrArrowAsync;
+			pendingArrowAsync = arrowIsAsync;
+			lastWord = "";
+			lastTok = "=>";
+			canRegex = true;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
+			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 		} else {
+			if (text === ";") {
+				while (
+					exprArrowStack.length > 0 &&
+					parenStack.length <= exprArrowStack.at(-1)!.parenDepth &&
+					braceStack.length <= exprArrowStack.at(-1)!.braceDepth
+				) {
+					exprArrowStack.pop();
+				}
+				while (
+					classBraceStack.length > 0 &&
+					braceStack.length <= classBraceStack.at(-1)!.braceDepth &&
+					parenStack.length <= classBraceStack.at(-1)!.parenDepth
+				) {
+					classBraceStack.pop();
+				}
+				const topParen = parenStack.at(-1);
+				if (topParen?.isForHeader && braceStack.length === topParen.braceDepth) {
+					topParen.forHeaderAllowsOf = false;
+				}
+				ternaryDepth = 0;
+			} else if (text === ",") {
+				while (
+					exprArrowStack.length > 0 &&
+					parenStack.length === exprArrowStack.at(-1)!.parenDepth &&
+					braceStack.length === exprArrowStack.at(-1)!.braceDepth
+				) {
+					exprArrowStack.pop();
+				}
+			} else if (text === "=") {
+				const topParen = parenStack.at(-1);
+				if (topParen?.isForHeader && braceStack.length === topParen.braceDepth) {
+					topParen.forHeaderAllowsOf = false;
+				}
+			}
+			if (text === "[") {
+				popExpiredExprArrowsOnNewline();
+				enterNonBraceAfterArrow();
+				const topBrace = braceStack.at(-1);
+				const isClassComputedKey =
+					topBrace?.isClassBody === true &&
+					bracketStack.length === 0 &&
+					(lastTok === "{" ||
+						lastTok === ";" ||
+						lastTok === "}" ||
+						(lastTok === "id" &&
+							(lastWord === "static" || lastWord === "async" || lastWord === "get" || lastWord === "set")) ||
+						(sawNewline && !EXPR_OPEN_PUNCT.has(lastTok)));
+				bracketStack.push({
+					isAsyncMethod: pendingAsyncNoNewline && !sawNewline,
+					restoreClassAsync: isClassComputedKey,
+				});
+				pendingAsyncNoNewline = false;
+				pendingMethodOrArrowAsync = false;
+			} else if (text === "]") {
+				pendingMethodOrArrowAsync = bracketStack.pop()?.isAsyncMethod === true;
+				pendingAsyncNoNewline = false;
+			} else {
+				if (text === "++" || text === "--" || text === "!" || text === "~" || text === "+" || text === "-") {
+					popExpiredExprArrowsOnNewline();
+				}
+				enterNonBraceAfterArrow();
+				if (text !== "*" || sawNewline) {
+					pendingAsyncNoNewline = false;
+				}
+				pendingMethodOrArrowAsync = false;
+			}
 			if (text === "?") {
 				ternaryDepth++;
 				prevWasTernaryColon = false;
@@ -485,15 +825,19 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 			} else {
 				prevWasTernaryColon = false;
 			}
-			if (text === ";") {
-				awaitingClassBrace = null;
-				ternaryDepth = 0;
+			if (text !== "*") {
+				awaitingFnParen = null;
+				awaitingFnIsAsync = false;
 			}
-			if (text !== "*") awaitingFnParen = null;
 			lastWord = "";
 			lastTok = text;
 			canRegex = REGEX_PREV_PUNCT.has(text);
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 		}
 		atLineStart = false;
 		sawNewline = false;
@@ -523,7 +867,13 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 				i += 2;
 				pushTok("str", "`...`", line);
 				pushTok("punct", "(", line);
-				braceStack.push({ isBlock: false, isTemplate: true, savedTernary: ternaryDepth });
+				braceStack.push({
+					isBlock: false,
+					isTemplate: true,
+					isClassBody: false,
+					inAsync: currentInAsync(),
+					savedTernary: ternaryDepth,
+				});
 				ternaryDepth = 0;
 				return;
 			}
@@ -546,7 +896,7 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 			i += chCode === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
 			continue;
 		}
-		if (ch === " " || ch === "\t" || ch === "\v" || ch === "\f" || chCode === 0x00a0 || chCode === 0xfeff) {
+		if (isJsSpace(chCode)) {
 			i++;
 			continue;
 		}
@@ -636,11 +986,10 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 			pushTok("str", "/.../", startLine);
 			continue;
 		}
-		if (/[A-Za-z_$]/.test(ch)) {
-			const start = i;
-			i++;
-			while (i < n && /[A-Za-z0-9_$]/.test(code[i]!)) i++;
-			pushTok("id", code.slice(start, i), line);
+		const ident = readJsIdentifier(code, i);
+		if (ident !== null) {
+			i = ident.end;
+			pushTok("id", ident.word, line, ident.hasEscape);
 			continue;
 		}
 		if (/[0-9]/.test(ch)) {
@@ -694,6 +1043,12 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 		if (ch === "}" && braceStack.at(-1)?.isTemplate) {
 			const popped = braceStack.pop();
 			if (popped !== undefined) ternaryDepth = popped.savedTernary;
+			while (exprArrowStack.length > 0 && braceStack.length < exprArrowStack.at(-1)!.braceDepth) {
+				exprArrowStack.pop();
+			}
+			while (classBraceStack.length > 0 && braceStack.length < classBraceStack.at(-1)!.braceDepth) {
+				classBraceStack.pop();
+			}
 			i++;
 			pushTok("punct", ")", line);
 			readTemplateChunk();
@@ -912,8 +1267,8 @@ function scanExpressionEnd(tokens: readonly Token[], startIdx: number, stopAtCom
 }
 
 /** O(N) Temporal Dead Zone detector across blocks, sync `.forEach`/`.map` callbacks, IIFEs, arrows, and classes. */
-export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDefect[] {
-	const tokens = tokenizeJs(code, baseLine);
+export function detectTdzDefects(code: string, baseLine = 1, isModule = false): readonly ScriptDefect[] {
+	const tokens = tokenizeJs(code, baseLine, isModule);
 	const matchClose = buildMatchCloseTable(tokens);
 	const allScopes: Scope[] = [];
 	const root = makeScope(null, false, true);
@@ -1694,8 +2049,8 @@ export function detectHtmlScriptDefects(html: string): readonly ScriptDefect[] {
 		});
 		return defects;
 	}
-	for (const { code, startLine } of scanned.blocks) {
-		defects.push(...detectTdzDefects(code, startLine));
+	for (const { code, startLine, isModule } of scanned.blocks) {
+		defects.push(...detectTdzDefects(code, startLine, isModule));
 	}
 	defects.push(...detectSpriteSlicingDefects(html, scanned.blocks));
 	return defects;

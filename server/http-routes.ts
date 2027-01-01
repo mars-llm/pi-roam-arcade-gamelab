@@ -159,7 +159,7 @@ export function replaceExternalScriptTags(
 				pos = openEnd + 1;
 				continue;
 			}
-			const scriptEnd = findScriptEnd(html, lower, openEnd + 1, foreign.suppressHtmlRawTags);
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1, foreign.suppressHtmlRawTags, foreign);
 			if (scriptEnd === null) break;
 			const src = readTagAttr(openTag, "src");
 			if (scriptEnd.closeEnd > scriptEnd.closeStart && src !== null && matchSrc(src)) {

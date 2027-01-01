@@ -843,4 +843,174 @@ describe("audit.ts", () => {
 		const cleanGif = `<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">`;
 		assert.deepEqual(scanPrivacyLeaks(cleanGif, ["SecretChildName"]), []);
 	});
+
+	it("blocks H1 foreign SVG/MathML <script> bypasses, H2 Unicode/of/await/class-extends JS lexer bypasses, and M1 DATA_URI_PARAMS PII erasure", () => {
+		const settings = defaultStudioSettings();
+
+		// H1a: Attribute `</script>` inside foreign `<svg><script>` must advance to `tagEnd + 1` (never stop at attr value!)
+		const svgAttrClose = `<!doctype html><html><body><svg><script>/*<g a="*/</script>" />*/eval('1');fetch('https://example.com');localStorage.setItem('a','b');</script></svg></body></html>`;
+		const svgAttrJs = extractJsForAudit(svgAttrClose, true);
+		assert.ok(svgAttrJs.includes("eval("));
+		assert.ok(svgAttrJs.includes("fetch("));
+		assert.ok(svgAttrJs.includes("localStorage"));
+		assert.ok(analyzeGameHtml(svgAttrClose, settings).findings.some((f) => f.includes("eval")));
+		assert.ok(validateGameHtmlOnServer(svgAttrClose)?.includes("eval"));
+		assert.equal(prepareExportHtml(svgAttrClose, "bad", settings).ok, false);
+
+		// H1b: Ancestor `</svg>` / `</math>` / `</p>` / `<p>` / `<font color=...>` breakout tags pop foreign context
+		const svgCloseBreakout = `<!doctype html><html><body><svg><script>/*</svg><script>eval('1');fetch('https://example.com');localStorage.setItem('a','b');//*/</script></body></html>`;
+		assert.ok(extractJsForAudit(svgCloseBreakout, true).includes("eval("));
+		assert.ok(analyzeGameHtml(svgCloseBreakout, settings).findings.some((f) => f.includes("localStorage")));
+		assert.ok(validateGameHtmlOnServer(svgCloseBreakout)?.includes("eval"));
+
+		const svgCloseOntoggle = `<!doctype html><html><body><svg><script>/*</svg><details open ontoggle="eval('1');fetch('https://example.com')">*/</script></body></html>`;
+		assert.ok(extractJsForAudit(svgCloseOntoggle, true).includes("eval("));
+		assert.ok(analyzeGameHtml(svgCloseOntoggle, settings).findings.some((f) => f.includes("network")));
+
+		const mathCloseBreakout = `<!doctype html><html><body><math><script>/*</math><script>eval('1');fetch('https://example.com');//*/</script></body></html>`;
+		assert.ok(extractJsForAudit(mathCloseBreakout, true).includes("eval("));
+		assert.ok(analyzeGameHtml(mathCloseBreakout, settings).findings.some((f) => f.includes("eval")));
+
+		const pBreakout = `<!doctype html><html><body><svg><script>/*<p><script>eval('1');//*/</script></svg></body></html>`;
+		assert.ok(extractJsForAudit(pBreakout, true).includes("eval("));
+
+		const closePBreakout = `<!doctype html><html><body><svg><script>/*</p><script>eval('1');//*/</script></svg></body></html>`;
+		assert.ok(extractJsForAudit(closePBreakout, true).includes("eval("));
+
+		const fontBreakout = `<!doctype html><html><body><svg><script>/*<font color="red"><script>eval('1');//*/</script></svg></body></html>`;
+		assert.ok(extractJsForAudit(fontBreakout, true).includes("eval("));
+
+		const divCloseBreakout = `<!doctype html><html><body><div><svg><script>/*</div><script>eval('1');//*/</script></svg></div></body></html>`;
+		assert.ok(extractJsForAudit(divCloseBreakout, true).includes("eval("));
+
+		// H1c: SVG `<script>` HTML5 Data-state extraction (entities, HTML comments, child elements, CDATA)
+		const svgEntityJs = `<!doctype html><html><body><svg><script>/*&#x2a;/ eval('1'); fetch('https://example.com'); localStorage.setItem('a','b'); //*/</script></svg></body></html>`;
+		assert.ok(extractJsForAudit(svgEntityJs, true).includes("eval("));
+		assert.ok(analyzeGameHtml(svgEntityJs, settings).findings.some((f) => f.includes("localStorage")));
+		assert.ok(validateGameHtmlOnServer(svgEntityJs)?.includes("eval"));
+
+		const svgCommentJs = `<!doctype html><html><body><svg><script><!--\n/*\n-->eval('1');fetch('https://example.com');localStorage.setItem('a','b');//*/</script></svg></body></html>`;
+		assert.ok(extractJsForAudit(svgCommentJs, true).includes("eval("));
+		assert.ok(analyzeGameHtml(svgCommentJs, settings).findings.some((f) => f.includes("network")));
+
+		const svgChildElemJs = `<!doctype html><html><body><svg><script>/* *<g/>/ eval('1'); fetch('https://example.com'); localStorage.setItem('a','b'); // */</script></svg></body></html>`;
+		assert.ok(extractJsForAudit(svgChildElemJs, true).includes("eval("));
+		assert.ok(analyzeGameHtml(svgChildElemJs, settings).findings.some((f) => f.includes("eval")));
+
+		const svgCdataJs = `<!doctype html><html><body><svg><script>/* *<![CDATA[/ eval('1'); fetch('https://example.com'); // ]]> */</script></svg></body></html>`;
+		assert.ok(extractJsForAudit(svgCdataJs, true).includes("eval("));
+		assert.ok(analyzeGameHtml(svgCdataJs, settings).findings.some((f) => f.includes("network")));
+
+		// H1d: Belt-and-suspenders SANDBOX_TRAPS flags any `<script>` inside `<svg>`/`<math>` foreign content
+		const innocentSvgScript = `<!doctype html><html><body><svg><script>requestAnimationFrame(()=>{});</script></svg></body></html>`;
+		assert.ok(analyzeGameHtml(innocentSvgScript, settings).findings.some((f) => f.includes("foreign content")));
+		assert.ok(validateGameHtmlOnServer(innocentSvgScript)?.includes("foreign content"));
+		assert.equal(prepareExportHtml(innocentSvgScript, "bad", settings).ok, false);
+
+		const innocentMathScript = `<!doctype html><html><body><math><script>requestAnimationFrame(()=>{});</script></math></body></html>`;
+		assert.ok(analyzeGameHtml(innocentMathScript, settings).findings.some((f) => f.includes("foreign content")));
+
+		// Safe SVG + standard HTML script and string literal mentioning `<svg><script>` must NOT false-positive
+		const safeSvgPlusHtmlScript = `<!doctype html><html><body><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg><canvas id="c"></canvas><script>const s = "<svg><script><\\/script></svg>"; requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.deepEqual(analyzeGameHtml(safeSvgPlusHtmlScript, settings).findings, []);
+
+		// H2a: Unicode identifiers (`\p{ID_Start}`, astral surrogate pairs) and `\uXXXX` / `\u{...}` escapes
+		const umlautDiv = `<script>const ä = 1; ä / (eval("1"), fetch("https://example.com"), localStorage.setItem("a", "b")) / 1;</script>`;
+		assert.ok(extractJsForAudit(umlautDiv, true).includes("eval("));
+		assert.ok(analyzeGameHtml(umlautDiv, settings).findings.some((f) => f.includes("localStorage")));
+
+		const astralDiv = `<script>const 𠮷 = 1; 𠮷 / (eval("1")) / 1;</script>`;
+		assert.ok(extractJsForAudit(astralDiv, true).includes("eval("));
+
+		const escapeDiv = `<script>const a = 1; \\u{61} / (eval("1"), fetch("https://example.com")) / 1;</script>`;
+		assert.ok(extractJsForAudit(escapeDiv, true).includes("eval("));
+		assert.ok(analyzeGameHtml(escapeDiv, settings).findings.some((f) => f.includes("network")));
+
+		const escapedEval = `<script>ev\\u0061l("1");</script>`;
+		assert.ok(extractJsForAudit(escapedEval, true).includes("eval("));
+
+		// H2b: Contextual keyword `of` restricted strictly to `for (...)` headers
+		const ofBlockBypass = `<script>const of = 1;\nof\n{} /[/*]/; ctx.filter = "blur(8px)"; eval("1"); fetch("https://example.com"); // */</script>`;
+		const ofBlockFindings = analyzeGameHtml(ofBlockBypass, settings).findings;
+		assert.ok(ofBlockFindings.some((f) => f.includes("blur")));
+		assert.ok(ofBlockFindings.some((f) => f.includes("eval")));
+		assert.ok(ofBlockFindings.some((f) => f.includes("network")));
+
+		const ofDivBypass = `<script>const of = 1; of / (eval("1"), fetch("https://example.com")) / 1;</script>`;
+		assert.ok(extractJsForAudit(ofDivBypass, true).includes("eval("));
+		assert.ok(analyzeGameHtml(ofDivBypass, settings).findings.some((f) => f.includes("network")));
+
+		const ofInClassicFor = `<script>const of = 1; for (let i = 0; i < of / (eval("1")) / 1; i++) {}</script>`;
+		assert.ok(extractJsForAudit(ofInClassicFor, true).includes("eval("));
+
+		const validForOfRegex = `<script>for (const m of /"[/*]/.exec("a") ?? []) { eval("1"); } // */</script>`;
+		assert.ok(extractJsForAudit(validForOfRegex, true).includes("eval("));
+
+		// H2c: Contextual `await` only allows regex/expr-open inside `async` functions/arrows/methods or modules
+		const classicAwaitDiv = `<script>const await = 1; await / (eval("1"), fetch("https://example.com")) / 1;</script>`;
+		assert.ok(extractJsForAudit(classicAwaitDiv, true).includes("eval("));
+		assert.ok(analyzeGameHtml(classicAwaitDiv, settings).findings.some((f) => f.includes("network")));
+
+		const classicAwaitBlock = `<script>const await = 1;\nawait\n{} /[/*]/; eval("1"); // */</script>`;
+		assert.ok(extractJsForAudit(classicAwaitBlock, true).includes("eval("));
+
+		const syncInsideAsyncAwait = `<script>async function outer() { function inner() { const await = 1; await / (eval("1")) / 1; } inner(); }</script>`;
+		assert.ok(extractJsForAudit(syncInsideAsyncAwait, true).includes("eval("));
+
+		const classFieldInsideAsyncAwait = `<script>const await = 1; async function outer() { class C { x = await / (eval("1")) / 1; } return new C(); }</script>`;
+		assert.ok(extractJsForAudit(classFieldInsideAsyncAwait, true).includes("eval("));
+
+		const asiAfterAsyncArrow = `<script>const await = 1;\nconst f = async () => 1\nawait / (eval("1")) / 1;</script>`;
+		assert.ok(extractJsForAudit(asiAfterAsyncArrow, true).includes("eval("));
+
+		const validAsyncAwaitRegex = `<script>async function f(x) { await /"[/*]/.test(x); eval("1"); } // */</script>`;
+		assert.ok(extractJsForAudit(validAsyncAwaitRegex, true).includes("eval("));
+
+		const validAsyncArrowRegex = `<script>const f = async (x) => await /"[/*]/.test(x); eval("1"); // */</script>`;
+		assert.ok(extractJsForAudit(validAsyncArrowRegex, true).includes("eval("));
+
+		// H2d: `class extends (...)` inner `}` must NOT clear `classBraceStack`
+		const classExtendsIife = `<script>const C = class extends (function(){ return Object; })() {} / (eval("1"), fetch("https://example.com"), localStorage.setItem("a", "b")) / 1;</script>`;
+		assert.ok(extractJsForAudit(classExtendsIife, true).includes("eval("));
+		assert.ok(analyzeGameHtml(classExtendsIife, settings).findings.some((f) => f.includes("localStorage")));
+
+		const classExtendsNestedClass = `<script>const C = class extends (class {}) {} / (eval("1")) / 1;</script>`;
+		assert.ok(extractJsForAudit(classExtendsNestedClass, true).includes("eval("));
+
+		const classExtendsObjLiteral = `<script>const C = class extends { a: Object }.a {} / (eval("1")) / 1;</script>`;
+		assert.ok(extractJsForAudit(classExtendsObjLiteral, true).includes("eval("));
+
+		const classDeclRegex = `<script>class Foo {} /"/; eval("1"); //"</script>`;
+		assert.ok(extractJsForAudit(classDeclRegex, true).includes("eval("));
+
+		// M1: `SAFE_BINARY_DATA_URI_RE` preserves `DATA_URI_PARAMS` before privacy scanning
+		const fakeEmail = ["alice", "example.com"].join("@");
+		const fakePath = ["", "Users", "alice", "x"].join("/");
+		const fakeHost = ["box", "ts", "net"].join(".");
+		const gifWithPiiParams = `<img src='data:image/gif;name="SecretChildName";author="${fakeEmail}";path="${fakePath}";host="${fakeHost}";base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'>`;
+		const paramLeaks = scanPrivacyLeaks(gifWithPiiParams, ["SecretChildName"]);
+		assert.ok(paramLeaks.some((l) => l.includes("SecretChildName")));
+		assert.ok(paramLeaks.some((l) => l.includes("Email")));
+		assert.ok(paramLeaks.some((l) => l.includes("filesystem path")));
+		assert.ok(paramLeaks.some((l) => l.includes("Tailscale")));
+
+		const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const mkPngChunk = (type: string, data: Buffer) => {
+			const len = Buffer.alloc(4);
+			len.writeUInt32BE(data.byteLength, 0);
+			return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
+		};
+		const pngIhdr = Buffer.alloc(13);
+		pngIhdr.writeUInt32BE(8, 0);
+		pngIhdr.writeUInt32BE(8, 4);
+		const pngWithPathParam = `<img src='data:image/png;filename="${fakePath}/sprite.png";base64,${Buffer.concat([
+			pngSig,
+			mkPngChunk("IHDR", pngIhdr),
+			mkPngChunk("IEND", Buffer.alloc(0)),
+		]).toString("base64")}'>`;
+		assert.ok(scanPrivacyLeaks(pngWithPathParam, []).some((l) => l.includes("filesystem path")));
+
+		const benignParamGif = `<img src='data:image/gif;charset=utf-8;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'>`;
+		assert.deepEqual(scanPrivacyLeaks(benignParamGif, ["SecretChildName"]), []);
+	});
 });

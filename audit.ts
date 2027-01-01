@@ -707,6 +707,34 @@ function extractTagNameLower(tagToken: string, startOffset: number): string {
 	return toAsciiLower(tagToken.slice(startOffset, j));
 }
 
+function isForeignBreakoutStartTag(tagName: string, openTag: string): boolean {
+	return (
+		FOREIGN_BREAKOUT_START_TAGS.has(tagName) ||
+		(tagName === "font" &&
+			(readTagAttr(openTag, "color") !== null ||
+				readTagAttr(openTag, "face") !== null ||
+				readTagAttr(openTag, "size") !== null))
+	);
+}
+
+function makeForeignChildFrame(ns: "svg" | "math", tagName: string, openTag: string): ForeignFrame {
+	if (ns === "svg") {
+		return {
+			ns: "svg",
+			tag: tagName,
+			isHtmlIp: SVG_HTML_INTEGRATION_POINTS.has(tagName),
+			isMathTextIp: false,
+		};
+	}
+	const isMathTextIp = MATH_TEXT_INTEGRATION_POINTS.has(tagName);
+	let isHtmlIp = false;
+	if (tagName === "annotation-xml") {
+		const enc = toAsciiLower(decodeBasicHtmlEntities(readTagAttr(openTag, "encoding") ?? "").trim());
+		isHtmlIp = enc === "text/html" || enc === "application/xhtml+xml";
+	}
+	return { ns: "math", tag: tagName, isHtmlIp, isMathTextIp };
+}
+
 /**
  * HTML5 §13.2.6 foreign-content context tracker for `<svg>` and `<math>` elements:
  * - Tracks SVG HTML integration points (`<foreignObject>`, `<desc>`, `<title>`) and MathML integration points
@@ -715,11 +743,18 @@ function extractTagNameLower(tagToken: string, startOffset: number): string {
  */
 export class HtmlForeignContext {
 	readonly #stack: ForeignFrame[] = [];
+	readonly #htmlAncestors = new Map<string, number>();
 
 	/** True when the adjusted current node is in SVG or MathML namespace (`<![CDATA[...]]>` active per HTML5 §13.2.5.42). */
 	get inForeignNamespace(): boolean {
 		const top = this.#stack.at(-1);
 		return top !== undefined && top.ns !== "html";
+	}
+
+	/** Current foreign namespace (`"svg"` or `"math"`) when inside foreign content, else `null`. */
+	get currentForeignNamespace(): "svg" | "math" | null {
+		const top = this.#stack.at(-1);
+		return top !== undefined && top.ns !== "html" ? top.ns : null;
 	}
 
 	/**
@@ -730,6 +765,25 @@ export class HtmlForeignContext {
 	get suppressHtmlRawTags(): boolean {
 		const top = this.#stack.at(-1);
 		return top !== undefined && top.ns !== "html" && !top.isHtmlIp && !top.isMathTextIp;
+	}
+
+	/** Returns true if an end tag `</tagName>` pops out of the current foreign element per HTML5 §13.2.6.5. */
+	closesForeignAncestor(tagName: string): boolean {
+		if (tagName === "br" || tagName === "p") return true;
+		for (let idx = this.#stack.length - 1; idx >= 0; idx--) {
+			const frame = this.#stack[idx]!;
+			if (frame.ns === "html") {
+				for (let j = idx; j >= 0; j--) {
+					const hf = this.#stack[j]!;
+					if (hf.ns === "html" && hf.tag === tagName) return true;
+					if (hf.ns !== "html" || HTML_SPECIAL_ELEMENTS.has(hf.tag)) return false;
+				}
+				return false;
+			}
+			if (frame.tag === tagName) return true;
+			if (frame.isHtmlIp || frame.isMathTextIp) return false;
+		}
+		return (this.#htmlAncestors.get(tagName) ?? 0) > 0;
 	}
 
 	#shouldProcessStartTagInHtml(tagName: string): boolean {
@@ -753,6 +807,13 @@ export class HtmlForeignContext {
 			if (top.ns === "html" || top.isHtmlIp || top.isMathTextIp) break;
 			this.#stack.pop();
 		}
+	}
+
+	#decrementHtmlAncestor(tagName: string): void {
+		const count = this.#htmlAncestors.get(tagName);
+		if (count === undefined) return;
+		if (count <= 1) this.#htmlAncestors.delete(tagName);
+		else this.#htmlAncestors.set(tagName, count - 1);
 	}
 
 	#closeHtmlTagFrom(tagName: string, startIdx: number): void {
@@ -779,46 +840,46 @@ export class HtmlForeignContext {
 				}
 			} else if (this.#stack.length > 0 && !HTML_VOID_ELEMENTS.has(tagName)) {
 				this.#pushFrame({ ns: "html", tag: tagName, isHtmlIp: false, isMathTextIp: false });
+			} else if (
+				this.#stack.length === 0 &&
+				!HTML_VOID_ELEMENTS.has(tagName) &&
+				tagName !== "html" &&
+				tagName !== "head" &&
+				tagName !== "body"
+			) {
+				this.#htmlAncestors.set(tagName, (this.#htmlAncestors.get(tagName) ?? 0) + 1);
 			}
 			return;
 		}
-		const isBreakout =
-			FOREIGN_BREAKOUT_START_TAGS.has(tagName) ||
-			(tagName === "font" &&
-				(readTagAttr(openTag, "color") !== null ||
-					readTagAttr(openTag, "face") !== null ||
-					readTagAttr(openTag, "size") !== null));
-		if (isBreakout) {
+		if (isForeignBreakoutStartTag(tagName, openTag)) {
 			this.#popToHtmlOrIntegrationPoint();
 			if (this.#stack.length > 0 && !HTML_VOID_ELEMENTS.has(tagName)) {
 				this.#pushFrame({ ns: "html", tag: tagName, isHtmlIp: false, isMathTextIp: false });
+			} else if (
+				this.#stack.length === 0 &&
+				!HTML_VOID_ELEMENTS.has(tagName) &&
+				tagName !== "html" &&
+				tagName !== "head" &&
+				tagName !== "body"
+			) {
+				this.#htmlAncestors.set(tagName, (this.#htmlAncestors.get(tagName) ?? 0) + 1);
 			}
 			return;
 		}
 		if (selfClosing) return;
 		const ns = this.#stack.at(-1)!.ns;
-		if (ns === "svg") {
-			this.#pushFrame({
-				ns: "svg",
-				tag: tagName,
-				isHtmlIp: SVG_HTML_INTEGRATION_POINTS.has(tagName),
-				isMathTextIp: false,
-			});
-		} else if (ns === "math") {
-			const isMathTextIp = MATH_TEXT_INTEGRATION_POINTS.has(tagName);
-			let isHtmlIp = false;
-			if (tagName === "annotation-xml") {
-				const enc = toAsciiLower(decodeBasicHtmlEntities(readTagAttr(openTag, "encoding") ?? "").trim());
-				isHtmlIp = enc === "text/html" || enc === "application/xhtml+xml";
-			}
-			this.#pushFrame({ ns: "math", tag: tagName, isHtmlIp, isMathTextIp });
+		if (ns === "svg" || ns === "math") {
+			this.#pushFrame(makeForeignChildFrame(ns, tagName, openTag));
 		}
 	}
 
 	onCloseTag(closeTag: string): void {
-		if (this.#stack.length === 0) return;
 		const tagName = extractTagNameLower(closeTag, 2);
 		if (tagName === "") return;
+		if (this.#stack.length === 0) {
+			this.#decrementHtmlAncestor(tagName);
+			return;
+		}
 		const top = this.#stack.at(-1)!;
 		if (top.ns === "html") {
 			this.#closeHtmlTagFrom(tagName, this.#stack.length - 1);
@@ -828,6 +889,7 @@ export class HtmlForeignContext {
 			this.#popToHtmlOrIntegrationPoint();
 			return;
 		}
+		let hitIntegrationPoint = false;
 		for (let idx = this.#stack.length - 1; idx >= 0; idx--) {
 			const frame = this.#stack[idx]!;
 			if (frame.ns === "html") {
@@ -838,13 +900,22 @@ export class HtmlForeignContext {
 				this.#stack.length = idx;
 				return;
 			}
+			if (frame.isHtmlIp || frame.isMathTextIp) {
+				hitIntegrationPoint = true;
+				break;
+			}
+		}
+		if (!hitIntegrationPoint && (this.#htmlAncestors.get(tagName) ?? 0) > 0) {
+			this.#stack.length = 0;
+			this.#decrementHtmlAncestor(tagName);
 		}
 	}
 }
 
 /**
  * Linear O(N) HTML5 `<script>` end-tag scanner implementing HTML5 §13.2.5.15–31
- * (script data, script data escaped, and script data double-escaped states) plus SVG/MathML foreign CDATA/comment handling.
+ * (script data, script data escaped, and script data double-escaped states) plus SVG/MathML foreign Data-state
+ * CDATA, comment, attribute-aware child tag, and HTML5 §13.2.6.5 ancestor/breakout tag handling.
  * `start` must point immediately after the opening `<script ...>` tag's closing `>`.
  */
 export function findScriptEnd(
@@ -852,14 +923,19 @@ export function findScriptEnd(
 	lower: string,
 	start: number,
 	inForeignContent = false,
+	foreign?: HtmlForeignContext,
 ): { readonly closeStart: number; readonly closeEnd: number } | null {
 	const n = html.length;
 	if (inForeignContent) {
+		const baseNs: "svg" | "math" = foreign?.currentForeignNamespace ?? "svg";
+		const innerStack: ForeignFrame[] = [{ ns: baseNs, tag: "script", isHtmlIp: false, isMathTextIp: false }];
 		let i = start;
 		while (i < n) {
 			const lt = html.indexOf("<", i);
 			if (lt < 0) return null;
-			if (html.startsWith("<![CDATA[", lt)) {
+			const top = innerStack.at(-1)!;
+			const inInnerHtml = top.ns === "html" || top.isHtmlIp || top.isMathTextIp;
+			if (!inInnerHtml && html.startsWith("<![CDATA[", lt)) {
 				const cdataEnd = html.indexOf("]]>", lt + 9);
 				if (cdataEnd < 0) return null;
 				i = cdataEnd + 3;
@@ -871,24 +947,145 @@ export function findScriptEnd(
 				i = commentEnd;
 				continue;
 			}
-			if (lower.startsWith("</script", lt) && isScriptStateBoundary(lower.charCodeAt(lt + 8))) {
-				const closeGt = findTagEnd(html, lt);
-				if (closeGt < 0) return null;
-				return { closeStart: lt, closeEnd: closeGt + 1 };
-			}
-			if (isAsciiAlpha(lower.charCodeAt(lt + 1))) {
-				const tagEnd = findTagEnd(html, lt);
-				const tagName = extractTagNameLower(lower.slice(lt, tagEnd >= 0 ? tagEnd + 1 : n), 1);
-				if (
-					FOREIGN_BREAKOUT_START_TAGS.has(tagName) ||
-					(tagName === "font" &&
-						tagEnd >= 0 &&
-						(readTagAttr(html.slice(lt, tagEnd + 1), "color") !== null ||
-							readTagAttr(html.slice(lt, tagEnd + 1), "face") !== null ||
-							readTagAttr(html.slice(lt, tagEnd + 1), "size") !== null))
-				) {
-					return { closeStart: lt, closeEnd: lt };
+			const nextCode = lower.charCodeAt(lt + 1);
+			if (nextCode === 47) {
+				if (isAsciiAlpha(lower.charCodeAt(lt + 2))) {
+					const tagEnd = findTagEnd(html, lt);
+					if (tagEnd < 0) return null;
+					const tagName = extractTagNameLower(lower.slice(lt, tagEnd + 1), 2);
+					if (!inInnerHtml) {
+						if (tagName === "br" || tagName === "p") {
+							const hasInnerIpOrHtml = innerStack.some((f) => f.ns === "html" || f.isHtmlIp || f.isMathTextIp);
+							if (!hasInnerIpOrHtml) return { closeStart: lt, closeEnd: lt };
+							while (innerStack.length > 1) {
+								const f = innerStack.at(-1)!;
+								if (f.ns === "html" || f.isHtmlIp || f.isMathTextIp) break;
+								innerStack.pop();
+							}
+							i = tagEnd + 1;
+							continue;
+						}
+						let matchedInner = false;
+						let hitInnerIpOrHtml = false;
+						for (let idx = innerStack.length - 1; idx >= 0; idx--) {
+							const frame = innerStack[idx]!;
+							if (frame.ns === "html") {
+								hitInnerIpOrHtml = true;
+								for (let j = idx; j >= 1; j--) {
+									const hf = innerStack[j]!;
+									if (hf.ns === "html" && hf.tag === tagName) {
+										innerStack.length = j;
+										matchedInner = true;
+										break;
+									}
+									if (hf.ns !== "html" || HTML_SPECIAL_ELEMENTS.has(hf.tag)) break;
+								}
+								break;
+							}
+							if (frame.tag === tagName) {
+								if (idx === 0) {
+									return { closeStart: lt, closeEnd: tagEnd + 1 };
+								}
+								innerStack.length = idx;
+								matchedInner = true;
+								break;
+							}
+							if (frame.isHtmlIp || frame.isMathTextIp) {
+								hitInnerIpOrHtml = true;
+								break;
+							}
+						}
+						if (!matchedInner && !hitInnerIpOrHtml) {
+							const closesAncestor =
+								foreign !== undefined
+									? foreign.closesForeignAncestor(tagName)
+									: tagName === "svg" || tagName === "math";
+							if (closesAncestor) {
+								return { closeStart: lt, closeEnd: lt };
+							}
+						}
+						i = tagEnd + 1;
+						continue;
+					}
+					if (top.ns !== "html" && top.tag === tagName) {
+						innerStack.pop();
+					} else if (top.ns === "html") {
+						for (let idx = innerStack.length - 1; idx >= 1; idx--) {
+							const hf = innerStack[idx]!;
+							if (hf.ns === "html" && hf.tag === tagName) {
+								innerStack.length = idx;
+								break;
+							}
+							if (hf.ns !== "html" || HTML_SPECIAL_ELEMENTS.has(hf.tag)) break;
+						}
+					}
+					i = tagEnd + 1;
+					continue;
 				}
+				const gt = html.indexOf(">", lt + 2);
+				if (gt < 0) return null;
+				i = gt + 1;
+				continue;
+			}
+			if (isAsciiAlpha(nextCode)) {
+				const tagEnd = findTagEnd(html, lt);
+				if (tagEnd < 0) return null;
+				const openTag = html.slice(lt, tagEnd + 1);
+				const tagName = extractTagNameLower(openTag, 1);
+				const processInHtml =
+					inInnerHtml &&
+					!(top.isMathTextIp && (tagName === "mglyph" || tagName === "malignmark")) &&
+					!(top.ns === "math" && top.tag === "annotation-xml" && tagName !== "svg" && !top.isHtmlIp);
+				if (processInHtml || (top.ns === "math" && top.tag === "annotation-xml" && tagName === "svg")) {
+					if (tagName === "script") {
+						const nestedEnd = findScriptEnd(html, lower, tagEnd + 1, false);
+						if (nestedEnd === null) return null;
+						i = nestedEnd.closeEnd;
+						continue;
+					}
+					const rawEnd = skipRawHtmlElement(html, lower, lt);
+					if (rawEnd >= 0) {
+						i = rawEnd;
+						continue;
+					}
+					if (tagName === "svg" || tagName === "math") {
+						if (!isSelfClosingTag(openTag) && innerStack.length < MAX_FOREIGN_STACK_DEPTH) {
+							innerStack.push({ ns: tagName, tag: tagName, isHtmlIp: false, isMathTextIp: false });
+						}
+					} else if (!HTML_VOID_ELEMENTS.has(tagName) && innerStack.length < MAX_FOREIGN_STACK_DEPTH) {
+						innerStack.push({ ns: "html", tag: tagName, isHtmlIp: false, isMathTextIp: false });
+					}
+					i = tagEnd + 1;
+					continue;
+				}
+				if (isForeignBreakoutStartTag(tagName, openTag)) {
+					const hasInnerIpOrHtml = innerStack.some((f) => f.ns === "html" || f.isHtmlIp || f.isMathTextIp);
+					if (!hasInnerIpOrHtml) {
+						return { closeStart: lt, closeEnd: lt };
+					}
+					while (innerStack.length > 1) {
+						const f = innerStack.at(-1)!;
+						if (f.ns === "html" || f.isHtmlIp || f.isMathTextIp) break;
+						innerStack.pop();
+					}
+					if (!HTML_VOID_ELEMENTS.has(tagName) && innerStack.length < MAX_FOREIGN_STACK_DEPTH) {
+						innerStack.push({ ns: "html", tag: tagName, isHtmlIp: false, isMathTextIp: false });
+					}
+					i = tagEnd + 1;
+					continue;
+				}
+				if (!isSelfClosingTag(openTag) && innerStack.length < MAX_FOREIGN_STACK_DEPTH) {
+					const childNs: "svg" | "math" = top.ns === "math" ? "math" : "svg";
+					innerStack.push(makeForeignChildFrame(childNs, tagName, openTag));
+				}
+				i = tagEnd + 1;
+				continue;
+			}
+			if (nextCode === 33 || nextCode === 63) {
+				const gt = html.indexOf(">", lt + 2);
+				if (gt < 0) return null;
+				i = gt + 1;
+				continue;
 			}
 			i = lt + 1;
 		}
@@ -1318,24 +1515,21 @@ const JS_REGEX_PREV_KEYWORDS = new Set([
 	"throw",
 	"case",
 	"in",
-	"of",
 	"typeof",
 	"void",
 	"delete",
 	"new",
 	"else",
 	"yield",
-	"await",
 	"do",
 	"instanceof",
+	"extends",
 ]);
 
 const JS_EXPR_OPEN_KEYWORDS = new Set([
 	"return",
 	"throw",
 	"yield",
-	"await",
-	"of",
 	"in",
 	"typeof",
 	"void",
@@ -1343,6 +1537,7 @@ const JS_EXPR_OPEN_KEYWORDS = new Set([
 	"new",
 	"instanceof",
 	"default",
+	"extends",
 ]);
 
 const JS_EXPR_OPEN_PUNCT = new Set([
@@ -1366,24 +1561,187 @@ const JS_EXPR_OPEN_PUNCT = new Set([
 	"${",
 ]);
 
+const JS_ID_START_RE = /[\p{ID_Start}$_]/u;
+const JS_ID_CONTINUE_RE = /[\p{ID_Continue}$_\u200C\u200D]/u;
+
 function isJsLineTerminator(code: number): boolean {
 	return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
+}
+
+/** Returns true for ECMAScript WhiteSpace code units (excluding LineTerminators). */
+export function isJsSpace(c: number): boolean {
+	return (
+		(c <= 32 && c !== 10 && c !== 13) ||
+		c === 0x00a0 ||
+		c === 0x1680 ||
+		(c >= 0x2000 && c <= 0x200a) ||
+		c === 0x202f ||
+		c === 0x205f ||
+		c === 0x3000 ||
+		c === 0xfeff
+	);
+}
+
+function isHexDigit(c: number): boolean {
+	return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+function isAsciiJsIdStart(c: number): boolean {
+	return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+}
+
+function isAsciiJsIdContinue(c: number): boolean {
+	return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+}
+
+function isJsIdStartCp(cp: number): boolean {
+	if (cp < 128) return isAsciiJsIdStart(cp);
+	return JS_ID_START_RE.test(String.fromCodePoint(cp));
+}
+
+function isJsIdContinueCp(cp: number): boolean {
+	if (cp < 128) return isAsciiJsIdContinue(cp);
+	return JS_ID_CONTINUE_RE.test(String.fromCodePoint(cp));
+}
+
+function readJsUnicodeEscape(code: string, pos: number): { readonly cp: number; readonly end: number } | null {
+	const n = code.length;
+	if (pos + 2 >= n || code.charCodeAt(pos) !== 92 || code.charCodeAt(pos + 1) !== 117) return null;
+	if (code.charCodeAt(pos + 2) === 123) {
+		let j = pos + 3;
+		let cp = 0;
+		let digits = 0;
+		while (j < n && code.charCodeAt(j) !== 125) {
+			const c = code.charCodeAt(j);
+			if (!isHexDigit(c)) return null;
+			const v = c <= 57 ? c - 48 : c <= 70 ? c - 55 : c - 87;
+			cp = cp * 16 + v;
+			if (cp > 0x10ffff) return null;
+			digits++;
+			j++;
+		}
+		if (digits === 0 || j >= n || code.charCodeAt(j) !== 125) return null;
+		return { cp, end: j + 1 };
+	}
+	if (pos + 6 > n) return null;
+	let cp = 0;
+	for (let k = pos + 2; k < pos + 6; k++) {
+		const c = code.charCodeAt(k);
+		if (!isHexDigit(c)) return null;
+		const v = c <= 57 ? c - 48 : c <= 70 ? c - 55 : c - 87;
+		cp = cp * 16 + v;
+	}
+	return { cp, end: pos + 6 };
+}
+
+/**
+ * Reads a full ECMAScript IdentifierName starting at `start`, supporting ASCII fast-path,
+ * Unicode `\p{ID_Start}` / `\p{ID_Continue}` (including astral surrogate pairs), and `\uXXXX` / `\u{...}` escapes.
+ */
+export function readJsIdentifier(
+	code: string,
+	start: number,
+): { readonly end: number; readonly word: string; readonly hasEscape: boolean } | null {
+	const n = code.length;
+	if (start >= n) return null;
+	const c0 = code.charCodeAt(start);
+	let j = start;
+	let hasEscape = false;
+	let parts: string[] | null = null;
+	let segStart = start;
+
+	if (c0 < 128 && c0 !== 92) {
+		if (!isAsciiJsIdStart(c0)) return null;
+		j++;
+		while (j < n) {
+			const ic = code.charCodeAt(j);
+			if (ic < 128 && ic !== 92) {
+				if (isAsciiJsIdContinue(ic)) j++;
+				else return { end: j, word: code.slice(start, j), hasEscape: false };
+			} else {
+				break;
+			}
+		}
+		if (j >= n) return { end: j, word: code.slice(start, j), hasEscape: false };
+	} else if (c0 === 92) {
+		const esc = readJsUnicodeEscape(code, start);
+		if (esc === null || !isJsIdStartCp(esc.cp)) return null;
+		hasEscape = true;
+		parts = [String.fromCodePoint(esc.cp)];
+		j = esc.end;
+		segStart = j;
+	} else {
+		const cp = code.codePointAt(start)!;
+		if (!isJsIdStartCp(cp)) return null;
+		j = start + (cp > 0xffff ? 2 : 1);
+	}
+
+	while (j < n) {
+		const ic = code.charCodeAt(j);
+		if (ic < 128 && ic !== 92) {
+			if (isAsciiJsIdContinue(ic)) {
+				j++;
+				continue;
+			}
+			break;
+		}
+		if (ic === 92) {
+			const esc = readJsUnicodeEscape(code, j);
+			if (esc === null || !isJsIdContinueCp(esc.cp)) break;
+			if (parts === null) parts = [];
+			if (j > segStart) parts.push(code.slice(segStart, j));
+			parts.push(String.fromCodePoint(esc.cp));
+			hasEscape = true;
+			j = esc.end;
+			segStart = j;
+			continue;
+		}
+		const cp = code.codePointAt(j)!;
+		if (!isJsIdContinueCp(cp)) break;
+		j += cp > 0xffff ? 2 : 1;
+	}
+
+	if (!hasEscape) return { end: j, word: code.slice(start, j), hasEscape: false };
+	if (j > segStart) parts!.push(code.slice(segStart, j));
+	return { end: j, word: parts!.join(""), hasEscape: true };
 }
 
 /**
  * Single-pass O(N) JS comment (and optional string/regex) stripper that preserves `${...}` template expressions,
  * terminates line comments & regexes on all ECMAScript LineTerminators (`\n`, `\r`, `\u2028`, `\u2029`),
- * handles Annex B `<!--` / line-start `-->` comments, and tracks block vs expression `{}` so block-closing `}`
- * properly allows regex literals (`{} /"/`).
+ * handles Annex B `<!--` / line-start `-->` comments, Unicode identifiers/escapes, contextual `of`/`await`,
+ * and tracks block vs expression `{}` so block-closing `}` properly allows regex literals (`{} /"/`).
  */
-function stripJsComments(code: string, stripStrings: boolean): string {
+function stripJsComments(code: string, stripStrings: boolean, isModule = false): string {
 	const n = code.length;
 	const out: string[] = [];
-	const braceStack: { readonly isBlock: boolean; readonly isTemplate: boolean; readonly savedTernary: number }[] = [];
+	const braceStack: {
+		readonly isBlock: boolean;
+		readonly isTemplate: boolean;
+		readonly isClassBody: boolean;
+		readonly inAsync: boolean;
+		readonly savedTernary: number;
+	}[] = [];
 	const parenStack: {
 		readonly isCtrl: boolean;
+		readonly isForHeader: boolean;
+		readonly braceDepth: number;
+		forHeaderAllowsOf: boolean;
 		readonly fnExpr: boolean;
+		readonly fnAsync: boolean | null;
+		readonly asyncArrowParen: boolean;
 		readonly savedTernary: number;
+	}[] = [];
+	const bracketStack: { readonly isAsyncMethod: boolean; readonly restoreClassAsync: boolean }[] = [];
+	const classBraceStack: {
+		readonly isExpr: boolean;
+		readonly parenDepth: number;
+		readonly braceDepth: number;
+	}[] = [];
+	const exprArrowStack: {
+		readonly inAsync: boolean;
+		readonly parenDepth: number;
+		readonly braceDepth: number;
 	}[] = [];
 	let i = 0;
 	let canRegex = true;
@@ -1394,15 +1752,71 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 	let ternaryDepth = 0;
 	let prevWasTernaryColon = false;
 	let awaitingFnParen: "expr" | "decl" | null = null;
-	let awaitingClassBrace: { readonly isExpr: boolean; readonly parenDepth: number } | null = null;
+	let awaitingFnIsAsync = false;
 	let lastClosedParenFnExpr = false;
+	let lastClosedParenFnAsync: boolean | null = null;
+	let lastClosedParenAsyncArrow = false;
 	let wasExprBeforeAsync = false;
+	let pendingAsyncNoNewline = false;
+	let pendingMethodOrArrowAsync = false;
+	let pendingArrowAsync: boolean | null = null;
+	let lastWasForOf = false;
+	let lastWasAwaitOp = false;
+	let prevWasForBeforeAwait = false;
+
+	const currentInAsync = (): boolean => {
+		const topArrow = exprArrowStack.at(-1);
+		const topBrace = braceStack.at(-1);
+		if (topArrow !== undefined && (topBrace === undefined || topArrow.braceDepth >= braceStack.length)) {
+			return topArrow.inAsync;
+		}
+		if (topBrace?.isClassBody && bracketStack.some((b) => b.restoreClassAsync)) {
+			const parentBrace = braceStack.at(-2);
+			return parentBrace !== undefined ? parentBrace.inAsync : isModule;
+		}
+		return topBrace !== undefined ? topBrace.inAsync : isModule;
+	};
+
+	const popExpiredExprArrowsOnNewline = () => {
+		if (!sawNewline || exprArrowStack.length === 0) return;
+		const prevCanEndExpr =
+			(lastTok === "id" && !lastWasForOf && !lastWasAwaitOp && !JS_EXPR_OPEN_KEYWORDS.has(lastWord)) ||
+			lastTok === "num" ||
+			lastTok === "str" ||
+			lastTok === "regex" ||
+			lastTok === ")" ||
+			lastTok === "]" ||
+			lastTok === "}" ||
+			lastTok === "++" ||
+			lastTok === "--";
+		if (!prevCanEndExpr) return;
+		while (exprArrowStack.length > 0) {
+			const top = exprArrowStack.at(-1)!;
+			if (parenStack.length === top.parenDepth && braceStack.length === top.braceDepth) {
+				exprArrowStack.pop();
+			} else {
+				break;
+			}
+		}
+	};
+
+	const enterNonBraceAfterArrow = () => {
+		if (pendingArrowAsync !== null) {
+			exprArrowStack.push({
+				inAsync: pendingArrowAsync,
+				parenDepth: parenStack.length,
+				braceDepth: braceStack.length,
+			});
+			pendingArrowAsync = null;
+		}
+	};
 
 	const isExpressionStart = (tok: string, word: string, newlineSince: boolean): boolean => {
 		if (tok === ":") {
 			return prevWasTernaryColon || braceStack.at(-1)?.isBlock === false;
 		}
 		if (JS_EXPR_OPEN_PUNCT.has(tok)) return true;
+		if (lastWasForOf || lastWasAwaitOp) return true;
 		if (word !== "" && JS_EXPR_OPEN_KEYWORDS.has(word)) {
 			if ((word === "return" || word === "yield") && newlineSince) return false;
 			return true;
@@ -1448,11 +1862,22 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 				atLineStart = false;
 				sawNewline = false;
 				prevWasTernaryColon = false;
+				lastWasForOf = false;
+				lastWasAwaitOp = false;
+				prevWasForBeforeAwait = false;
+				pendingAsyncNoNewline = false;
+				pendingMethodOrArrowAsync = false;
 				return;
 			}
 			if (ch === 36 && i + 1 < n && code.charCodeAt(i + 1) === 123) {
 				out.push(stripStrings ? " " : "${");
-				braceStack.push({ isBlock: false, isTemplate: true, savedTernary: ternaryDepth });
+				braceStack.push({
+					isBlock: false,
+					isTemplate: true,
+					isClassBody: false,
+					inAsync: currentInAsync(),
+					savedTernary: ternaryDepth,
+				});
 				ternaryDepth = 0;
 				i += 2;
 				canRegex = true;
@@ -1461,6 +1886,11 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 				atLineStart = false;
 				sawNewline = false;
 				prevWasTernaryColon = false;
+				lastWasForOf = false;
+				lastWasAwaitOp = false;
+				prevWasForBeforeAwait = false;
+				pendingAsyncNoNewline = false;
+				pendingMethodOrArrowAsync = false;
 				return;
 			}
 			if (isJsLineTerminator(ch)) {
@@ -1507,21 +1937,23 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			i = stop;
 			continue;
 		}
-		// Whitespace (including Unicode LineTerminators `\u2028` / `\u2029`)
-		if (c <= 32 || c === 0x2028 || c === 0x2029 || c === 0x00a0 || c === 0xfeff) {
-			if (isJsLineTerminator(c)) {
-				out.push("\n");
-				atLineStart = true;
-				sawNewline = true;
-				i += c === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
-			} else {
-				out.push(code[i]!);
-				i++;
-			}
+		// Whitespace (including Unicode LineTerminators `\u2028` / `\u2029` and Space_Separator `\p{Zs}`)
+		if (isJsLineTerminator(c)) {
+			out.push("\n");
+			atLineStart = true;
+			sawNewline = true;
+			i += c === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
+			continue;
+		}
+		if (isJsSpace(c)) {
+			out.push(code[i]!);
+			i++;
 			continue;
 		}
 		// Single or double quoted string
 		if (c === 34 || c === 39) {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
 			const start = i;
 			i++;
 			while (i < n) {
@@ -1546,20 +1978,40 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			continue;
 		}
 		// Template literal
 		if (c === 96) {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
 			out.push(stripStrings ? '"' : "`");
 			i++;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			scanTemplateChunk();
 			continue;
 		}
 		// Regex literal `/.../`
 		if (c === 47 && canRegex) {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
 			const start = i;
 			i++;
 			let inClass = false;
@@ -1589,21 +2041,48 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			continue;
 		}
-		// Opening `{`: track block vs expression so block-closing `}` sets `canRegex = true`
+		// Opening `{`: track block vs expression, class bodies, and async function scope
 		if (c === 123) {
+			popExpiredExprArrowsOnNewline();
 			let isBlock = true;
-			if (awaitingClassBrace !== null && parenStack.length === awaitingClassBrace.parenDepth) {
-				isBlock = !awaitingClassBrace.isExpr;
-				awaitingClassBrace = null;
+			let isClassBody = false;
+			let nextInAsync = currentInAsync();
+			if (pendingArrowAsync !== null) {
+				isBlock = true;
+				nextInAsync = pendingArrowAsync;
+				pendingArrowAsync = null;
 			} else if (lastTok === ")" && lastClosedParenFnExpr) {
 				isBlock = false;
+				if (lastClosedParenFnAsync !== null) nextInAsync = lastClosedParenFnAsync;
 			} else if (isExpressionStart(lastTok, lastWord, sawNewline)) {
 				isBlock = false;
+			} else {
+				const topCls = classBraceStack.at(-1);
+				if (
+					topCls !== undefined &&
+					parenStack.length === topCls.parenDepth &&
+					braceStack.length === topCls.braceDepth
+				) {
+					isBlock = !topCls.isExpr;
+					isClassBody = true;
+					nextInAsync = false;
+					classBraceStack.pop();
+				} else if (lastTok === ")" && lastClosedParenFnAsync !== null) {
+					nextInAsync = lastClosedParenFnAsync;
+				}
 			}
-			braceStack.push({ isBlock, isTemplate: false, savedTernary: ternaryDepth });
+			braceStack.push({ isBlock, isTemplate: false, isClassBody, inAsync: nextInAsync, savedTernary: ternaryDepth });
 			ternaryDepth = 0;
 			out.push("{");
 			i++;
@@ -1614,18 +2093,46 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			continue;
 		}
 		// Closing `}`: resume template literal if closing `${...}`, otherwise restore regex state from block vs expression
 		if (c === 125) {
 			const popped = braceStack.pop();
 			if (popped !== undefined) ternaryDepth = popped.savedTernary;
+			while (exprArrowStack.length > 0 && braceStack.length < exprArrowStack.at(-1)!.braceDepth) {
+				exprArrowStack.pop();
+			}
+			while (
+				classBraceStack.length > 0 &&
+				(braceStack.length < classBraceStack.at(-1)!.braceDepth ||
+					(braceStack.length === classBraceStack.at(-1)!.braceDepth &&
+						parenStack.length < classBraceStack.at(-1)!.parenDepth))
+			) {
+				classBraceStack.pop();
+			}
 			if (popped?.isTemplate) {
 				out.push(stripStrings ? " " : "}");
 				i++;
 				awaitingFnParen = null;
+				awaitingFnIsAsync = false;
 				lastClosedParenFnExpr = false;
+				lastClosedParenFnAsync = null;
+				lastClosedParenAsyncArrow = false;
+				pendingAsyncNoNewline = false;
+				pendingMethodOrArrowAsync = false;
+				pendingArrowAsync = null;
+				lastWasForOf = false;
+				lastWasAwaitOp = false;
+				prevWasForBeforeAwait = false;
 				scanTemplateChunk();
 				continue;
 			}
@@ -1638,60 +2145,121 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
-			awaitingClassBrace = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			pendingArrowAsync = null;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			continue;
 		}
-		// Identifier / keyword
-		if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36) {
-			const start = i;
-			i++;
-			while (i < n) {
-				const ic = code.charCodeAt(i);
-				if ((ic >= 65 && ic <= 90) || (ic >= 97 && ic <= 122) || (ic >= 48 && ic <= 57) || ic === 95 || ic === 36) {
-					i++;
-				} else {
-					break;
-				}
-			}
-			const word = code.slice(start, i);
+		// Identifier / keyword (ASCII, Unicode `\p{ID_Start}`/`\p{ID_Continue}`, and `\uXXXX`/`\u{...}` escapes)
+		const ident = readJsIdentifier(code, i);
+		if (ident !== null) {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
+			const { word, end, hasEscape } = ident;
+			i = end;
 			out.push(word);
 			const isPropName = lastTok === "." || lastTok === "?." || lastTok === "#";
-			if (isPropName) {
-				awaitingFnParen = null;
+			const prevWord = lastWord;
+			const prevTok = lastTok;
+			const hadNewline = sawNewline;
+			const hadPendingAsync = pendingAsyncNoNewline;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
+			if (isPropName || hasEscape) {
+				if (isPropName) {
+					awaitingFnParen = null;
+					awaitingFnIsAsync = false;
+				}
 				lastWord = "";
 				canRegex = false;
 			} else {
+				const topParen = parenStack.at(-1);
+				const isForOf =
+					word === "of" &&
+					topParen !== undefined &&
+					topParen.isForHeader &&
+					topParen.forHeaderAllowsOf &&
+					braceStack.length === topParen.braceDepth &&
+					((prevTok === "id" &&
+						prevWord !== "const" &&
+						prevWord !== "let" &&
+						prevWord !== "var" &&
+						prevWord !== "async") ||
+						prevTok === "]" ||
+						prevTok === "}" ||
+						prevTok === ")");
+				const isAwaitOp = word === "await" && prevWord !== "for" && currentInAsync();
+				if (isForOf) {
+					topParen.forHeaderAllowsOf = false;
+					lastWasForOf = true;
+				} else if (
+					word === "in" &&
+					topParen !== undefined &&
+					topParen.isForHeader &&
+					braceStack.length === topParen.braceDepth
+				) {
+					topParen.forHeaderAllowsOf = false;
+				}
+				if (isAwaitOp) {
+					lastWasAwaitOp = true;
+				}
+				if (word === "await" && prevWord === "for") {
+					prevWasForBeforeAwait = true;
+				}
 				if (word === "async") {
-					wasExprBeforeAsync = isExpressionStart(lastTok, lastWord, sawNewline);
+					wasExprBeforeAsync = isExpressionStart(prevTok, prevWord, hadNewline);
 					awaitingFnParen = null;
+					awaitingFnIsAsync = false;
+					if (hadPendingAsync && !hadNewline) {
+						pendingMethodOrArrowAsync = true;
+					} else {
+						pendingAsyncNoNewline = true;
+					}
 				} else if (word === "function") {
-					const isExpr =
-						lastWord === "async" && !sawNewline
-							? wasExprBeforeAsync
-							: isExpressionStart(lastTok, lastWord, sawNewline);
+					const isAsyncFn = prevWord === "async" && !hadNewline;
+					const isExpr = isAsyncFn ? wasExprBeforeAsync : isExpressionStart(prevTok, prevWord, hadNewline);
 					awaitingFnParen = isExpr ? "expr" : "decl";
+					awaitingFnIsAsync = isAsyncFn;
 				} else if (word === "class") {
-					const isExpr = isExpressionStart(lastTok, lastWord, sawNewline);
-					awaitingClassBrace = { isExpr, parenDepth: parenStack.length };
+					const isExpr = isExpressionStart(prevTok, prevWord, hadNewline);
+					classBraceStack.push({ isExpr, parenDepth: parenStack.length, braceDepth: braceStack.length });
 					awaitingFnParen = null;
+					awaitingFnIsAsync = false;
 				} else if (awaitingFnParen !== null) {
-					// Keep awaitingFnParen across optional function name identifier (`function foo(...)`)
+					// Keep awaitingFnParen & awaitingFnIsAsync across optional function name identifier (`function foo(...)`)
 				} else {
 					awaitingFnParen = null;
+					awaitingFnIsAsync = false;
+					if (hadPendingAsync && !hadNewline) {
+						pendingMethodOrArrowAsync = true;
+					}
 				}
 				lastWord = word;
-				canRegex = JS_REGEX_PREV_KEYWORDS.has(word);
+				canRegex = isForOf || isAwaitOp || JS_REGEX_PREV_KEYWORDS.has(word);
 			}
 			lastTok = "id";
 			atLineStart = false;
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
 			continue;
 		}
 		// Number
 		if (c >= 48 && c <= 57) {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
 			const start = i;
 			i++;
 			while (i < n) {
@@ -1710,11 +2278,21 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			continue;
 		}
 		// `++` / `--` do not permit a regex immediately after (e.g. `i++ / 2` is division)
 		if ((c === 43 && code.charCodeAt(i + 1) === 43) || (c === 45 && code.charCodeAt(i + 1) === 45)) {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
 			out.push(code[i]!, code[i + 1]!);
 			i += 2;
 			lastWord = "";
@@ -1724,11 +2302,22 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			continue;
 		}
 		// `=>` allows a regex immediately after (and `{` after `=>` is a function body block)
 		if (c === 61 && code.charCodeAt(i + 1) === 62) {
+			const arrowIsAsync =
+				lastTok === ")" ? lastClosedParenAsyncArrow : lastTok === "id" && pendingMethodOrArrowAsync;
+			pendingArrowAsync = arrowIsAsync;
 			out.push("=>");
 			i += 2;
 			lastWord = "";
@@ -1738,11 +2327,20 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			continue;
 		}
 		// `?.` and `??` are NOT ternary `?`
 		if (c === 63 && (code.charCodeAt(i + 1) === 46 || code.charCodeAt(i + 1) === 63)) {
+			enterNonBraceAfterArrow();
 			const two = code.slice(i, i + 2);
 			out.push(two);
 			i += 2;
@@ -1753,17 +2351,50 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			continue;
 		}
 		if (c === 40) {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
+			const isForHeader = lastWord === "for" || prevWasForBeforeAwait;
+			const isCtrl = isForHeader || lastWord === "if" || lastWord === "while" || lastWord === "with";
+			const isSwitchOrCatch = lastWord === "switch" || lastWord === "catch";
+			const topBrace = braceStack.at(-1);
+			const inMethodContainer = topBrace !== undefined && (!topBrace.isBlock || topBrace.isClassBody);
+			let fnAsync: boolean | null = null;
+			if (awaitingFnParen !== null) {
+				fnAsync = awaitingFnIsAsync;
+			} else if (inMethodContainer && !isCtrl && !isSwitchOrCatch && (lastTok === "id" || lastTok === "]")) {
+				fnAsync = pendingMethodOrArrowAsync;
+			}
+			const asyncArrowParen = lastWord === "async" && !sawNewline && awaitingFnParen === null;
 			parenStack.push({
-				isCtrl: lastWord === "if" || lastWord === "while" || lastWord === "for" || lastWord === "with",
+				isCtrl,
+				isForHeader,
+				braceDepth: braceStack.length,
+				forHeaderAllowsOf: isForHeader,
 				fnExpr: awaitingFnParen === "expr",
+				fnAsync,
+				asyncArrowParen,
 				savedTernary: ternaryDepth,
 			});
 			ternaryDepth = 0;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			out.push("(");
 			lastWord = "";
 			lastTok = "(";
@@ -1772,25 +2403,107 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			lastClosedParenFnExpr = false;
+			lastClosedParenFnAsync = null;
+			lastClosedParenAsyncArrow = false;
 			i++;
 			continue;
 		}
 		if (c === 41) {
 			const popped = parenStack.pop();
 			if (popped !== undefined) ternaryDepth = popped.savedTernary;
+			while (exprArrowStack.length > 0 && parenStack.length < exprArrowStack.at(-1)!.parenDepth) {
+				exprArrowStack.pop();
+			}
+			while (classBraceStack.length > 0 && parenStack.length < classBraceStack.at(-1)!.parenDepth) {
+				classBraceStack.pop();
+			}
 			out.push(")");
 			lastWord = "";
 			lastTok = ")";
 			canRegex = popped?.isCtrl === true;
 			lastClosedParenFnExpr = popped?.fnExpr === true;
+			lastClosedParenFnAsync = popped?.fnAsync ?? null;
+			lastClosedParenAsyncArrow = popped?.asyncArrowParen === true;
 			atLineStart = false;
 			sawNewline = false;
 			prevWasTernaryColon = false;
 			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+			lastWasForOf = false;
+			lastWasAwaitOp = false;
+			prevWasForBeforeAwait = false;
 			i++;
 			continue;
 		}
 		const ch = code[i]!;
+		if (ch === ";") {
+			while (
+				exprArrowStack.length > 0 &&
+				parenStack.length <= exprArrowStack.at(-1)!.parenDepth &&
+				braceStack.length <= exprArrowStack.at(-1)!.braceDepth
+			) {
+				exprArrowStack.pop();
+			}
+			while (
+				classBraceStack.length > 0 &&
+				braceStack.length <= classBraceStack.at(-1)!.braceDepth &&
+				parenStack.length <= classBraceStack.at(-1)!.parenDepth
+			) {
+				classBraceStack.pop();
+			}
+			const topParen = parenStack.at(-1);
+			if (topParen?.isForHeader && braceStack.length === topParen.braceDepth) {
+				topParen.forHeaderAllowsOf = false;
+			}
+			ternaryDepth = 0;
+		} else if (ch === ",") {
+			while (
+				exprArrowStack.length > 0 &&
+				parenStack.length === exprArrowStack.at(-1)!.parenDepth &&
+				braceStack.length === exprArrowStack.at(-1)!.braceDepth
+			) {
+				exprArrowStack.pop();
+			}
+		} else if (ch === "=" && code.charCodeAt(i + 1) !== 61) {
+			const topParen = parenStack.at(-1);
+			if (topParen?.isForHeader && braceStack.length === topParen.braceDepth) {
+				topParen.forHeaderAllowsOf = false;
+			}
+		}
+		if (ch === "[") {
+			popExpiredExprArrowsOnNewline();
+			enterNonBraceAfterArrow();
+			const topBrace = braceStack.at(-1);
+			const isClassComputedKey =
+				topBrace?.isClassBody === true &&
+				bracketStack.length === 0 &&
+				(lastTok === "{" ||
+					lastTok === ";" ||
+					lastTok === "}" ||
+					(lastTok === "id" &&
+						(lastWord === "static" || lastWord === "async" || lastWord === "get" || lastWord === "set")) ||
+					(sawNewline && !JS_EXPR_OPEN_PUNCT.has(lastTok)));
+			bracketStack.push({
+				isAsyncMethod: pendingAsyncNoNewline && !sawNewline,
+				restoreClassAsync: isClassComputedKey,
+			});
+			pendingAsyncNoNewline = false;
+			pendingMethodOrArrowAsync = false;
+		} else if (ch === "]") {
+			pendingMethodOrArrowAsync = bracketStack.pop()?.isAsyncMethod === true;
+			pendingAsyncNoNewline = false;
+		} else {
+			if (ch === "!" || ch === "~" || ch === "+" || ch === "-") {
+				popExpiredExprArrowsOnNewline();
+			}
+			enterNonBraceAfterArrow();
+			if (ch !== "*" || sawNewline) {
+				pendingAsyncNoNewline = false;
+			}
+			pendingMethodOrArrowAsync = false;
+		}
 		out.push(ch);
 		if (ch === "?") {
 			ternaryDepth++;
@@ -1805,20 +2518,277 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 		} else {
 			prevWasTernaryColon = false;
 		}
-		if (ch === ";") {
-			awaitingClassBrace = null;
-			ternaryDepth = 0;
+		if (ch !== "*") {
+			awaitingFnParen = null;
+			awaitingFnIsAsync = false;
 		}
-		if (ch !== "*") awaitingFnParen = null;
 		lastWord = "";
 		lastTok = ch;
 		canRegex = c !== 93 && c !== 125;
 		atLineStart = false;
 		sawNewline = false;
 		lastClosedParenFnExpr = false;
+		lastClosedParenFnAsync = null;
+		lastClosedParenAsyncArrow = false;
+		lastWasForOf = false;
+		lastWasAwaitOp = false;
+		prevWasForBeforeAwait = false;
 		i++;
 	}
 	return out.join("");
+}
+
+/**
+ * Extracts executable JS parts from a foreign `<svg>`/`<math>` `<script>` body per HTML5 Data-state rules:
+ * - Decodes HTML entities in direct Text chunks
+ * - Unwraps direct `<![CDATA[...]]>` chunks without entity decoding
+ * - Omits `<!-- ... -->` comments, bogus comments, and child element nodes from direct JS text
+ * - Also collects any `on*` event handlers on child elements and nested `<script>` blocks inside integration points.
+ */
+export function extractForeignScriptParts(
+	rawBody: string,
+	baseNs: "svg" | "math" = "svg",
+	depth = 0,
+): {
+	readonly directJs: string;
+	readonly eventHandlers: readonly string[];
+	readonly nestedScripts: readonly { readonly code: string; readonly offset: number; readonly isModule: boolean }[];
+} {
+	const n = rawBody.length;
+	const lower = toAsciiLower(rawBody);
+	const directParts: string[] = [];
+	const eventHandlers: string[] = [];
+	const nestedScripts: { readonly code: string; readonly offset: number; readonly isModule: boolean }[] = [];
+	const childStack: ForeignFrame[] = [];
+	let i = 0;
+
+	const collectEventHandlers = (openTag: string) => {
+		forEachTagAttr(openTag, (name, value) => {
+			if (name.length >= 4 && name.startsWith("on") && /^on[a-z]+$/.test(name) && value) {
+				eventHandlers.push(decodeBasicHtmlEntities(value));
+			}
+			return false;
+		});
+	};
+
+	while (i < n) {
+		const lt = rawBody.indexOf("<", i);
+		if (lt < 0) {
+			if (childStack.length === 0) directParts.push(decodeBasicHtmlEntities(rawBody.slice(i)));
+			break;
+		}
+		if (lt > i && childStack.length === 0) {
+			directParts.push(decodeBasicHtmlEntities(rawBody.slice(i, lt)));
+		}
+		const top = childStack.at(-1);
+		const inInnerHtml = top !== undefined && (top.ns === "html" || top.isHtmlIp || top.isMathTextIp);
+		if (!inInnerHtml && rawBody.startsWith("<![CDATA[", lt)) {
+			const cdataEnd = rawBody.indexOf("]]>", lt + 9);
+			const contentEnd = cdataEnd >= 0 ? cdataEnd : n;
+			if (childStack.length === 0) directParts.push(rawBody.slice(lt + 9, contentEnd));
+			i = cdataEnd >= 0 ? cdataEnd + 3 : n;
+			continue;
+		}
+		if (lower.startsWith("<!--", lt)) {
+			const commentEnd = skipHtmlComment(rawBody, lt);
+			i = commentEnd >= 0 ? commentEnd : n;
+			continue;
+		}
+		const nextCode = lower.charCodeAt(lt + 1);
+		if (nextCode === 47) {
+			if (isAsciiAlpha(lower.charCodeAt(lt + 2))) {
+				const tagEnd = findTagEnd(rawBody, lt);
+				if (tagEnd < 0) break;
+				const tagName = extractTagNameLower(lower.slice(lt, tagEnd + 1), 2);
+				if (top !== undefined) {
+					if (!inInnerHtml) {
+						if (tagName === "br" || tagName === "p") {
+							while (childStack.length > 0) {
+								const f = childStack.at(-1)!;
+								if (f.ns === "html" || f.isHtmlIp || f.isMathTextIp) break;
+								childStack.pop();
+							}
+						} else {
+							for (let idx = childStack.length - 1; idx >= 0; idx--) {
+								const frame = childStack[idx]!;
+								if (frame.ns === "html") {
+									for (let j = idx; j >= 0; j--) {
+										const hf = childStack[j]!;
+										if (hf.ns === "html" && hf.tag === tagName) {
+											childStack.length = j;
+											break;
+										}
+										if (hf.ns !== "html" || HTML_SPECIAL_ELEMENTS.has(hf.tag)) break;
+									}
+									break;
+								}
+								if (frame.tag === tagName) {
+									childStack.length = idx;
+									break;
+								}
+								if (frame.isHtmlIp || frame.isMathTextIp) break;
+							}
+						}
+					} else if (top.ns !== "html" && top.tag === tagName) {
+						childStack.pop();
+					} else if (top.ns === "html") {
+						for (let idx = childStack.length - 1; idx >= 0; idx--) {
+							const hf = childStack[idx]!;
+							if (hf.ns === "html" && hf.tag === tagName) {
+								childStack.length = idx;
+								break;
+							}
+							if (hf.ns !== "html" || HTML_SPECIAL_ELEMENTS.has(hf.tag)) break;
+						}
+					}
+				}
+				i = tagEnd + 1;
+				continue;
+			}
+			const gt = rawBody.indexOf(">", lt + 2);
+			i = gt >= 0 ? gt + 1 : n;
+			continue;
+		}
+		if (isAsciiAlpha(nextCode)) {
+			const tagEnd = findTagEnd(rawBody, lt);
+			if (tagEnd < 0) break;
+			const openTag = rawBody.slice(lt, tagEnd + 1);
+			const tagName = extractTagNameLower(openTag, 1);
+			collectEventHandlers(openTag);
+			const processInHtml =
+				top !== undefined &&
+				inInnerHtml &&
+				!(top.isMathTextIp && (tagName === "mglyph" || tagName === "malignmark")) &&
+				!(top.ns === "math" && top.tag === "annotation-xml" && tagName !== "svg" && !top.isHtmlIp);
+			if (
+				processInHtml ||
+				(top !== undefined && top.ns === "math" && top.tag === "annotation-xml" && tagName === "svg")
+			) {
+				if (tagName === "script") {
+					const nestedEnd = findScriptEnd(rawBody, lower, tagEnd + 1, false);
+					const srcAttr = readTagAttr(openTag, "src");
+					const hasExternalSrc = srcAttr !== null && srcAttr.trim() !== "";
+					const rawType = parseScriptType(readTagAttr(openTag, "type"));
+					const isModule = rawType === "module";
+					if (!hasExternalSrc && (isModule || isExecutableScriptType(rawType))) {
+						const body =
+							nestedEnd !== null ? rawBody.slice(tagEnd + 1, nestedEnd.closeStart) : rawBody.slice(tagEnd + 1);
+						nestedScripts.push({ code: body, offset: tagEnd + 1, isModule });
+					}
+					if (nestedEnd === null) break;
+					i = nestedEnd.closeEnd;
+					continue;
+				}
+				const rawEnd = skipRawHtmlElement(rawBody, lower, lt);
+				if (rawEnd >= 0) {
+					i = rawEnd;
+					continue;
+				}
+				if (tagName === "svg" || tagName === "math") {
+					if (!isSelfClosingTag(openTag) && childStack.length < MAX_FOREIGN_STACK_DEPTH) {
+						childStack.push({ ns: tagName, tag: tagName, isHtmlIp: false, isMathTextIp: false });
+					}
+				} else if (!HTML_VOID_ELEMENTS.has(tagName) && childStack.length < MAX_FOREIGN_STACK_DEPTH) {
+					childStack.push({ ns: "html", tag: tagName, isHtmlIp: false, isMathTextIp: false });
+				}
+				i = tagEnd + 1;
+				continue;
+			}
+			if (isForeignBreakoutStartTag(tagName, openTag)) {
+				while (childStack.length > 0) {
+					const f = childStack.at(-1)!;
+					if (f.ns === "html" || f.isHtmlIp || f.isMathTextIp) break;
+					childStack.pop();
+				}
+				if (
+					childStack.length > 0 &&
+					!HTML_VOID_ELEMENTS.has(tagName) &&
+					childStack.length < MAX_FOREIGN_STACK_DEPTH
+				) {
+					childStack.push({ ns: "html", tag: tagName, isHtmlIp: false, isMathTextIp: false });
+				}
+				i = tagEnd + 1;
+				continue;
+			}
+			if (!isSelfClosingTag(openTag)) {
+				const childNs: "svg" | "math" = top !== undefined && top.ns !== "html" ? top.ns : baseNs;
+				if (tagName === "script" && depth < 8) {
+					const nestedEnd = findScriptEnd(rawBody, lower, tagEnd + 1, true);
+					const nestedBody =
+						nestedEnd !== null ? rawBody.slice(tagEnd + 1, nestedEnd.closeStart) : rawBody.slice(tagEnd + 1);
+					const nestedParts = extractForeignScriptParts(nestedBody, childNs, depth + 1);
+					const hrefAttr = readTagAttr(openTag, "href") ?? readTagAttr(openTag, "xlink:href");
+					const hasExternalHref = hrefAttr !== null && hrefAttr.trim() !== "";
+					const rawType = parseScriptType(readTagAttr(openTag, "type"));
+					const isModule = rawType === "module";
+					if (!hasExternalHref && (isModule || isExecutableScriptType(rawType)) && nestedParts.directJs) {
+						nestedScripts.push({ code: nestedParts.directJs, offset: tagEnd + 1, isModule });
+					}
+					for (const h of nestedParts.eventHandlers) eventHandlers.push(h);
+					for (const ns of nestedParts.nestedScripts) {
+						nestedScripts.push({ code: ns.code, offset: tagEnd + 1 + ns.offset, isModule: ns.isModule });
+					}
+					if (nestedEnd === null) break;
+					i = nestedEnd.closeEnd;
+					continue;
+				}
+				if (childStack.length < MAX_FOREIGN_STACK_DEPTH) {
+					childStack.push(makeForeignChildFrame(childNs, tagName, openTag));
+				}
+			}
+			i = tagEnd + 1;
+			continue;
+		}
+		if (nextCode === 33 || nextCode === 63) {
+			const gt = rawBody.indexOf(">", lt + 2);
+			i = gt >= 0 ? gt + 1 : n;
+			continue;
+		}
+		if (childStack.length === 0) directParts.push("<");
+		i = lt + 1;
+	}
+
+	return { directJs: directParts.join(""), eventHandlers, nestedScripts };
+}
+
+/** Returns true if `html` contains any `<script>` element inside `<svg>` or `<math>` foreign content. */
+export function hasForeignScriptElement(html: string): boolean {
+	const n = html.length;
+	const lower = toAsciiLower(html);
+	const foreign = new HtmlForeignContext();
+	let pos = 0;
+	while (pos < n) {
+		const lt = html.indexOf("<", pos);
+		if (lt < 0) break;
+		if (lower.startsWith("<!--", lt)) {
+			const commentEnd = skipHtmlComment(html, lt);
+			if (commentEnd < 0) break;
+			pos = commentEnd;
+			continue;
+		}
+		if (lower.startsWith("<script", lt) && isTagNameBoundary(lower.charCodeAt(lt + 7))) {
+			if (foreign.inForeignNamespace) return true;
+			const openEnd = findTagEnd(html, lt);
+			if (openEnd < 0) break;
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1, false);
+			if (scriptEnd === null) break;
+			pos = scriptEnd.closeEnd;
+			continue;
+		}
+		const rawEnd = skipRawHtmlElement(html, lower, lt, "script", foreign);
+		if (rawEnd >= 0) {
+			pos = rawEnd;
+			continue;
+		}
+		const tag = skipHtmlTagOrMarkup(html, lt, foreign);
+		if (tag !== null) {
+			if (!tag.closed) break;
+			pos = tag.end;
+			continue;
+		}
+		pos = lt + 1;
+	}
+	return false;
 }
 
 /** Extracts executable JS (inline `<script>` blocks + HTML `on*` handler attributes) in O(N) time and strips comments/strings. */
@@ -1855,18 +2825,33 @@ export function extractJsForAudit(html: string, stripStrings: boolean): string {
 			if (openEnd < 0) break;
 			const openTag = html.slice(lt, openEnd + 1);
 			extractEventHandlers(openTag);
-			if (foreign.suppressHtmlRawTags && isSelfClosingTag(openTag)) {
+			const inForeign = foreign.suppressHtmlRawTags;
+			if (inForeign && isSelfClosingTag(openTag)) {
 				pos = openEnd + 1;
 				continue;
 			}
-			const scriptEnd = findScriptEnd(html, lower, openEnd + 1, foreign.suppressHtmlRawTags);
-			const srcAttr = readTagAttr(openTag, "src");
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1, inForeign, foreign);
+			const srcAttr = inForeign
+				? (readTagAttr(openTag, "href") ?? readTagAttr(openTag, "xlink:href"))
+				: readTagAttr(openTag, "src");
 			const hasExternalSrc = srcAttr !== null && srcAttr.trim() !== "";
 			const rawType = parseScriptType(readTagAttr(openTag, "type"));
+			const isModule = rawType === "module";
 			const isJsType = isExecutableScriptType(rawType);
-			if (!hasExternalSrc && isJsType) {
-				const body = scriptEnd !== null ? html.slice(openEnd + 1, scriptEnd.closeStart) : html.slice(openEnd + 1);
-				chunks.push(stripJsComments(body, stripStrings));
+			const rawBody = scriptEnd !== null ? html.slice(openEnd + 1, scriptEnd.closeStart) : html.slice(openEnd + 1);
+			if (inForeign) {
+				const parts = extractForeignScriptParts(rawBody, foreign.currentForeignNamespace ?? "svg");
+				if (!hasExternalSrc && isJsType) {
+					chunks.push(stripJsComments(parts.directJs, stripStrings, isModule));
+				}
+				for (const handler of parts.eventHandlers) {
+					chunks.push(stripJsComments(handler, stripStrings));
+				}
+				for (const nested of parts.nestedScripts) {
+					chunks.push(stripJsComments(nested.code, stripStrings, nested.isModule));
+				}
+			} else if (!hasExternalSrc && isJsType) {
+				chunks.push(stripJsComments(rawBody, stripStrings, isModule));
 			}
 			if (scriptEnd === null) break;
 			pos = scriptEnd.closeEnd;
@@ -1902,7 +2887,7 @@ export function extractJsForAudit(html: string, stripStrings: boolean): string {
 export const SANDBOX_TRAPS: readonly {
 	readonly re: RegExp;
 	readonly msg: string;
-	readonly scope?: "js" | "html" | "meta";
+	readonly scope?: "js" | "html" | "meta" | "foreign-script";
 	readonly check?: (match: string) => boolean;
 }[] = [
 	{
@@ -1930,6 +2915,11 @@ export const SANDBOX_TRAPS: readonly {
 		re: /<\s*(?:iframe|object|embed)\b/i,
 		msg: "Embeds <iframe>/<object>/<embed> inside a game page (disallowed).",
 		scope: "html",
+	},
+	{
+		re: /<script\b/i,
+		msg: "Embeds <script> inside <svg>/<math> foreign content (disallowed; use standard HTML <script> tags).",
+		scope: "foreign-script",
 	},
 ];
 
@@ -2001,8 +2991,11 @@ export function stripCspAndRefreshMeta(html: string): string {
 export function matchesSandboxTrap(
 	trap: (typeof SANDBOX_TRAPS)[number],
 	html: string,
-	precomputed?: { readonly jsCode?: string; readonly nonRawHtml?: string },
+	precomputed?: { readonly jsCode?: string; readonly nonRawHtml?: string; readonly hasForeignScript?: boolean },
 ): boolean {
+	if (trap.scope === "foreign-script") {
+		return precomputed?.hasForeignScript ?? hasForeignScriptElement(html);
+	}
 	if (trap.check !== undefined || trap.scope === "meta") {
 		let hit = false;
 		forEachMetaTag(html, (tag) => {
@@ -2127,7 +3120,7 @@ const DATA_URI_PARAMS = `(?:;\\s*[a-z0-9_-]{1,32}=(?:[a-z0-9._+-]{1,64}|"[^"\\\\
 const B64_LEADING_WS = `[\\t\\n\\f\\r ]{0,64}`;
 const B64_WITH_WS_CAPTURE = `([A-Za-z0-9+/]+(?:[\\t\\n\\f\\r ]{1,64}[A-Za-z0-9+/]+)*(?:[\\t\\n\\f\\r ]{0,64}=){0,2})`;
 const SAFE_BINARY_DATA_URI_RE = new RegExp(
-	`data:(?:image\\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon)|audio\\/[a-z0-9.+-]{1,32}|font\\/[a-z0-9.+-]{1,32}|application\\/octet-stream)${DATA_URI_PARAMS};\\s*base64,${B64_LEADING_WS}${B64_WITH_WS_CAPTURE}`,
+	`(data:(?:image\\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon)|audio\\/[a-z0-9.+-]{1,32}|font\\/[a-z0-9.+-]{1,32}|application\\/octet-stream)${DATA_URI_PARAMS};\\s*base64,)${B64_LEADING_WS}${B64_WITH_WS_CAPTURE}`,
 	"gi",
 );
 const TEXTUAL_MIME =
@@ -2429,43 +3422,46 @@ export function scanPrivacyLeaks(
 		}
 		return "";
 	};
-	const stripped = html.replace(SAFE_BINARY_DATA_URI_RE, (fullMatch, b64: string, offset: number, src: string) => {
-		const prev = offset > 0 ? src[offset - 1] : "";
-		const isQuoted = prev === '"' || prev === "'" || prev === "`";
-		const wsIdx = b64.search(/[\t\n\f\r ]/);
-		// In unquoted HTML/prose, ASCII whitespace terminates the data URI; never redact trailing space-separated text!
-		const activeB64 = !isQuoted && wsIdx >= 0 ? b64.slice(0, wsIdx) : b64;
-		const unquotedTail = !isQuoted && wsIdx >= 0 ? b64.slice(wsIdx) : "";
-		const cleanB64 = activeB64.replace(/[\t\n\f\r ]+/g, "");
-		try {
-			const headBytes = Buffer.from(cleanB64.slice(0, 24), "base64");
-			if (hasValidBinaryMediaMagic(headBytes)) {
-				if (isPngSignature(headBytes)) {
-					const pngBytes = Buffer.from(cleanB64, "base64");
-					const { texts, endOffset, hasIend } = extractPngTextChunks(pngBytes);
-					for (const chunkText of texts) {
-						if (chunkText.trim()) decodedTextUris.push(chunkText);
-					}
-					if (hasIend) {
-						if (endOffset < pngBytes.byteLength) {
-							const iendB64Chars = Math.floor((endOffset * 4) / 3);
-							const trailingRaw = sliceRawAfterB64Count(activeB64, iendB64Chars);
-							if (trailingRaw.trim()) decodedTextUris.push(trailingRaw);
-							const trailingUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(
-								pngBytes.subarray(endOffset),
-							);
-							if (trailingUtf8.trim()) decodedTextUris.push(trailingUtf8);
+	const stripped = html.replace(
+		SAFE_BINARY_DATA_URI_RE,
+		(fullMatch, prefix: string, b64: string, offset: number, src: string) => {
+			const prev = offset > 0 ? src[offset - 1] : "";
+			const isQuoted = prev === '"' || prev === "'" || prev === "`";
+			const wsIdx = b64.search(/[\t\n\f\r ]/);
+			// In unquoted HTML/prose, ASCII whitespace terminates the data URI; never redact trailing space-separated text!
+			const activeB64 = !isQuoted && wsIdx >= 0 ? b64.slice(0, wsIdx) : b64;
+			const unquotedTail = !isQuoted && wsIdx >= 0 ? b64.slice(wsIdx) : "";
+			const cleanB64 = activeB64.replace(/[\t\n\f\r ]+/g, "");
+			try {
+				const headBytes = Buffer.from(cleanB64.slice(0, 24), "base64");
+				if (hasValidBinaryMediaMagic(headBytes)) {
+					if (isPngSignature(headBytes)) {
+						const pngBytes = Buffer.from(cleanB64, "base64");
+						const { texts, endOffset, hasIend } = extractPngTextChunks(pngBytes);
+						for (const chunkText of texts) {
+							if (chunkText.trim()) decodedTextUris.push(chunkText);
 						}
-						return `data:binary;base64,REDACTED${unquotedTail}`;
+						if (hasIend) {
+							if (endOffset < pngBytes.byteLength) {
+								const iendB64Chars = Math.floor((endOffset * 4) / 3);
+								const trailingRaw = sliceRawAfterB64Count(activeB64, iendB64Chars);
+								if (trailingRaw.trim()) decodedTextUris.push(trailingRaw);
+								const trailingUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(
+									pngBytes.subarray(endOffset),
+								);
+								if (trailingUtf8.trim()) decodedTextUris.push(trailingUtf8);
+							}
+							return `${prefix}REDACTED${unquotedTail}`;
+						}
+						return isCleanNewlineWrappedB64(activeB64) ? `${prefix}REDACTED${unquotedTail}` : fullMatch;
 					}
-					return isCleanNewlineWrappedB64(activeB64) ? `data:binary;base64,REDACTED${unquotedTail}` : fullMatch;
+					return isCleanNewlineWrappedB64(activeB64) ? `${prefix}REDACTED${unquotedTail}` : fullMatch;
 				}
-				return isCleanNewlineWrappedB64(activeB64) ? `data:binary;base64,REDACTED${unquotedTail}` : fullMatch;
-			}
-			decodedTextUris.push(Buffer.from(cleanB64, "base64").toString("utf8"));
-		} catch {}
-		return fullMatch;
-	});
+				decodedTextUris.push(Buffer.from(cleanB64, "base64").toString("utf8"));
+			} catch {}
+			return fullMatch;
+		},
+	);
 	const combined = decodedTextUris.length > 0 ? `${stripped}\n${decodedTextUris.join("\n")}` : stripped;
 	let text = combined;
 	for (let pass = 0; pass < 3; pass++) {
