@@ -277,7 +277,7 @@ export function VoiceHero({
 				magic={magic}
 				onShowGame={onShowGame}
 				settings={settings}
-				voiceActive={effectivePhase !== "off"}
+				voiceActive={effectivePhase !== "off" && effectivePhase !== "error"}
 			/>
 			{friendlyVoiceError === undefined ? null : (
 				<div className={styles.error} role="alert">

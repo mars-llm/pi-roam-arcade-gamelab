@@ -218,6 +218,7 @@ function KidScreen({
 	const voiceActionsRef = useRef<VoiceActionsHandle>({ surprise: () => {}, unlock: () => {} });
 	const guardSeqRef = useRef(0);
 	const activeGuardRef = useRef<number | null>(null);
+	const pendingSelfBackRef = useRef(0);
 
 	const openDrawer = useCallback((explicitOpener?: HTMLElement | null) => {
 		drawerOpenerRef.current =
@@ -371,7 +372,12 @@ function KidScreen({
 			activeGuardRef.current = null;
 			const state = window.history.state as { arcadeGuard?: number } | null;
 			if (state?.arcadeGuard === closingSeq) {
-				window.history.back();
+				pendingSelfBackRef.current += 1;
+				try {
+					window.history.back();
+				} catch {
+					pendingSelfBackRef.current = Math.max(0, pendingSelfBackRef.current - 1);
+				}
 			}
 		}
 	}, [hasOverlay]);
@@ -393,6 +399,10 @@ function KidScreen({
 
 	useEffect(() => {
 		const onPopState = () => {
+			if (pendingSelfBackRef.current > 0) {
+				pendingSelfBackRef.current -= 1;
+				return;
+			}
 			const active = activeGuardRef.current;
 			const state = window.history.state as { arcadeGuard?: number } | null;
 			if (active === null || state?.arcadeGuard === active) return;

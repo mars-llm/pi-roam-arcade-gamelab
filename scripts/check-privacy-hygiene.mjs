@@ -65,9 +65,13 @@ const FORBIDDEN = [
 const staticRuleCount = FORBIDDEN.length;
 const dynamicTerms = new Set();
 
+function normalizeForScan(value) {
+	return value.normalize("NFKC").replace(/(?:\p{Cf}|\u00ad|\u034f)/gu, "");
+}
+
 function addDynamicTerm(raw) {
 	if (typeof raw !== "string") return;
-	const clean = raw.trim().normalize("NFKC");
+	const clean = normalizeForScan(raw.trim());
 	if (clean.length < 3) return;
 	if (SAFE_GENERIC_TERMS.has(clean.toLowerCase())) return;
 	dynamicTerms.add(clean);
@@ -247,7 +251,7 @@ function walk(dir) {
 		if (BINARY_EXTS.has(path.extname(entry.name).toLowerCase())) continue;
 		const rel = path.relative(SCAN_ROOT, full).replaceAll("\\", "/");
 		if (rel === "scripts/check-privacy-hygiene.mjs") continue;
-		const relNorm = rel.normalize("NFKC");
+		const relNorm = normalizeForScan(rel);
 		for (const rule of FORBIDDEN) {
 			if (rule.re.test(relNorm)) {
 				findings.push(`${rel}:0: [${rule.name}] forbidden path segment`);
@@ -256,7 +260,7 @@ function walk(dir) {
 		const text = fs.readFileSync(full, "utf8");
 		const lines = text.split("\n");
 		for (let i = 0; i < lines.length; i++) {
-			const lineNorm = lines[i].normalize("NFKC");
+			const lineNorm = normalizeForScan(lines[i]);
 			for (const rule of FORBIDDEN) {
 				if (rule.re.test(lineNorm)) {
 					findings.push(`${rel}:${i + 1}: [${rule.name}]`);

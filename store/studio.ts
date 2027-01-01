@@ -83,7 +83,6 @@ const MAX_IDEAS_PER_STUDIO = 300;
 const MAX_PREFERENCES_PER_STUDIO = 400;
 const ACTIVE_SURPRISE_WINDOW_MS = 4 * 60_000;
 const OVERNIGHT_SNAPSHOT_SLOT = "overnight";
-const OVERNIGHT_SNAPSHOT_GRACE_MS = 45 * 60_000;
 
 function definedPatch<T extends object>(changes: T): Partial<T> {
 	return Object.fromEntries(Object.entries(changes).filter(([, v]) => v !== undefined)) as Partial<T>;
@@ -522,12 +521,14 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 				const shouldRestore =
 					restoreSnapshot === true && snap !== undefined && snap.beforeHtml !== "" && row.html !== snap.beforeHtml;
 				const restoredAt = shouldRestore ? await nextAt(tx, robot) : undefined;
-				// Atomically restore pre-upgrade snapshot BEFORE deleting it on failed/idle aborts.
+				const now = epochNow();
+				const recordedRunAt = now >= row.updatedAt ? now : row.updatedAt;
+				// Atomically restore pre-upgrade snapshot BEFORE deleting it on failed/idle aborts (keeping undo history!).
 				tx.update(
 					games,
 					{ robot, game },
 					{
-						lastRunAt: epochNow(),
+						lastRunAt: recordedRunAt,
 						lastRunDateKey: dateKey,
 						lastRunOutcome: outcome,
 						lastRunNote: note.slice(0, 240),
@@ -535,16 +536,26 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 						...(shouldRestore && snap !== undefined && restoredAt !== undefined
 							? {
 									html: snap.beforeHtml,
-									previous: "",
+									previous: row.html,
 									size: Buffer.byteLength(snap.beforeHtml, "utf8"),
-									undo: false,
+									undo: true,
 									errors: { lines: [] },
 									updatedAt: restoredAt,
 								}
 							: {}),
 					},
 				);
-				if (keepSnapshot !== true && (restoreSnapshot === true || (disarm && outcome !== "succeeded"))) {
+				if (keepSnapshot === true && snap !== undefined) {
+					// Record the post-timeout HTML hash so `restoreOvernightSnapshot` can detect any later interactive edits.
+					tx.put(upgradeSnapshots, {
+						robot,
+						game,
+						slot: OVERNIGHT_SNAPSHOT_SLOT,
+						beforeHtml: snap.beforeHtml,
+						afterHash: sha256Hex(row.html),
+						createdAt: snap.createdAt,
+					});
+				} else if (keepSnapshot !== true && (restoreSnapshot === true || (disarm && outcome !== "succeeded"))) {
 					tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
 				}
 				return true;
@@ -554,7 +565,6 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 			self.tx(async (tx) => {
 				const now = Date.now();
 				const cutoff = now - Math.max(0, maxAgeMs);
-				const snapshotGraceCutoff = now - Math.max(Math.max(0, maxAgeMs), OVERNIGHT_SNAPSHOT_GRACE_MS);
 				const dispatched = (
 					await tx.page(
 						games,
@@ -570,9 +580,9 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 						seenKeys.add(`${g.robot}\0${g.game}`);
 					}
 				}
-				// Preserve kept `"overnight"` snapshots across a 45-min grace window (> STALE_BUSY_HARD_CAP_MS),
-				// and surface expired non-dispatched snapshots without pending upgrades so reconciliation can atomically
-				// restore `beforeHtml` once the agent is idle/failed instead of leaking partial edits.
+				// Surface kept non-dispatched `"overnight"` snapshots immediately (without blind deletion!) so
+				// `reconcileStaleOvernightRuns` preserves them while `runKind === "busy"` and reconciles them promptly
+				// once `runKind !== "busy"` instead of leaving them lingering after idle.
 				const snaps = (
 					await tx.page(
 						upgradeSnapshots,
@@ -593,8 +603,6 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 						}
 						continue;
 					}
-					// Kept snapshot (e.g. `failed_error` after busy timeout): keep intact during the grace window.
-					if (s.createdAt > snapshotGraceCutoff) continue;
 					const gameUpgrades = (
 						await tx.page(
 							upgrades,
@@ -695,19 +703,28 @@ export function buildStudioMethods(self: StoreSelf, tables: StoreTables, helpers
 					)
 				).items;
 				const hasPending = gameUpgrades.some((u) => u.status === "pending");
-				if (hasPending || gRow?.lastRunOutcome === "succeeded" || snap.beforeHtml === "") {
+				if (hasPending || gRow === undefined || gRow.lastRunOutcome === "succeeded" || snap.beforeHtml === "") {
 					tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
 					return false;
 				}
-				if (gRow !== undefined && gRow.html !== snap.beforeHtml) {
+				// Guard against post-timeout interactive edits so reconciliation never overwrites newer user/agent edits.
+				const modifiedAfterTimeout =
+					(gRow.lastRunOutcome !== "dispatched" && gRow.lastRunAt > 0 && gRow.updatedAt > gRow.lastRunAt) ||
+					(snap.afterHash !== "" && sha256Hex(gRow.html) !== snap.afterHash);
+				if (modifiedAfterTimeout) {
+					tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+					return false;
+				}
+				if (gRow.html !== snap.beforeHtml) {
+					// Preserve `previous: gRow.html, undo: true` so nothing is ever irreversibly destroyed.
 					tx.update(
 						games,
 						{ robot, game },
 						{
 							html: snap.beforeHtml,
-							previous: "",
+							previous: gRow.html,
 							size: Buffer.byteLength(snap.beforeHtml, "utf8"),
-							undo: false,
+							undo: true,
 							errors: { lines: [] },
 							updatedAt: await nextAt(tx, robot),
 						},

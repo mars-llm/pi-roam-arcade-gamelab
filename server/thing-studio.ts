@@ -81,7 +81,7 @@ function sameRobotIds(a: readonly RobotId[], b: readonly RobotId[]): boolean {
  * (including child `Lab` workspaces when Studio is held at `PI_WORKSPACE` or a parent workspace),
  * disposing removed workspaces cleanly and failing closed to empty answers on error/end.
  */
-class PersonRobotAccess {
+export class PersonRobotAccess {
 	readonly #host: Host<PiRoamPrincipal>;
 	readonly #targets: Watchable<readonly RobotTarget[]>;
 	readonly #callerKey: CallerKey;
@@ -93,6 +93,7 @@ class PersonRobotAccess {
 	#context: Context | undefined;
 	#attached = false;
 	#stopped = false;
+	#targetsClosed = false;
 
 	constructor(
 		host: Host<PiRoamPrincipal>,
@@ -126,9 +127,23 @@ class PersonRobotAccess {
 			}
 			this.#told = this.#allowed();
 			this.#attached = true;
+			const failClosed = () => {
+				if (this.#targetsClosed || this.#stopped) return;
+				this.#targetsClosed = true;
+				this.#robots = [];
+				for (const held of this.#held.values()) held.release();
+				this.#held.clear();
+				this.#tell();
+			};
 			targetsWatch.start(async (call) => {
+				if (this.#targetsClosed || this.#stopped) return;
 				if (call.kind === "value") this.#change(call.value);
+				else failClosed();
 			});
+			void targetsWatch.closed.then(
+				() => failClosed(),
+				() => failClosed(),
+			);
 			return { value: this.#told, detach };
 		} catch (error) {
 			detach();
@@ -139,14 +154,16 @@ class PersonRobotAccess {
 	#change(next: readonly RobotTarget[]): void {
 		this.#changing = this.#changing
 			.then(async () => {
-				if (this.#stopped) return;
+				if (this.#stopped || this.#targetsClosed) return;
 				await this.#take(next);
+				if (this.#stopped || this.#targetsClosed) return;
 				this.#tell();
 			})
 			.catch(() => {});
 	}
 
 	async #take(robots: readonly RobotTarget[]): Promise<void> {
+		if (this.#stopped || this.#targetsClosed) return;
 		this.#robots = robots;
 		const workspaces = new Set(robots.map((r) => r.workspace));
 		const added: HeldWorkspaceGives[] = [];
@@ -157,7 +174,13 @@ class PersonRobotAccess {
 			added.push(held);
 		}
 		if (added.length > 0) await Promise.all(added.map((h) => h.settled));
-		if (this.#stopped) return;
+		if (this.#stopped || this.#targetsClosed) {
+			for (const held of added) held.release();
+			for (const [ws, held] of this.#held) {
+				if (added.includes(held)) this.#held.delete(ws);
+			}
+			return;
+		}
 		for (const [ws, held] of this.#held) {
 			if (workspaces.has(ws)) continue;
 			held.release();
@@ -185,7 +208,7 @@ class PersonRobotAccess {
 	}
 }
 
-class HeldWorkspaceGives {
+export class HeldWorkspaceGives {
 	answers: GivesAnswers = EMPTY_ANSWERS;
 	readonly settled: Promise<void>;
 	readonly #ref: GivesRef;
@@ -193,6 +216,8 @@ class HeldWorkspaceGives {
 	readonly #settle: () => void;
 	#answersWatch: AnswersWatch | undefined;
 	#stateWatch: StateWatch | undefined;
+	#answersClosed = false;
+	#stateFailed = false;
 	#failed = false;
 	#released = false;
 
@@ -220,6 +245,13 @@ class HeldWorkspaceGives {
 		this.#ref.release();
 	}
 
+	#closeAnswersWatch(): void {
+		this.#answersClosed = true;
+		this.#answersWatch = undefined;
+		this.#failed = true;
+		this.#set(EMPTY_ANSWERS);
+	}
+
 	async #followState(context: Context): Promise<void> {
 		try {
 			const watch = await this.#ref.state.watch(context);
@@ -230,7 +262,13 @@ class HeldWorkspaceGives {
 			this.#stateWatch = watch;
 			this.#onState(watch.value);
 			watch.start(async (call) => {
-				if (call.kind === "value") this.#onState(call.value);
+				if (call.kind === "value") {
+					this.#onState(call.value);
+				} else {
+					this.#stateFailed = true;
+					this.#failed = true;
+					this.#set(EMPTY_ANSWERS);
+				}
 			});
 		} catch {
 			// Context aborted or reference released before state watch attached.
@@ -239,11 +277,15 @@ class HeldWorkspaceGives {
 
 	#onState(state: RefState): void {
 		if (state.kind === "failed" || state.kind === "ended") {
+			this.#stateFailed = true;
 			this.#failed = true;
 			this.#set(EMPTY_ANSWERS);
-		} else if (state.kind === "live" && this.#answersWatch !== undefined && this.#failed) {
-			this.#failed = false;
-			this.#set(this.#answersWatch.value);
+		} else if (state.kind === "live") {
+			this.#stateFailed = false;
+			if (!this.#answersClosed && this.#answersWatch !== undefined && this.#failed) {
+				this.#failed = false;
+				this.#set(this.#answersWatch.value);
+			}
 		}
 	}
 
@@ -252,30 +294,40 @@ class HeldWorkspaceGives {
 		try {
 			watch = await this.#ref.answers.watch(context);
 		} catch {
-			this.#failed = true;
-			this.#set(EMPTY_ANSWERS);
+			this.#closeAnswersWatch();
 			return;
 		}
-		this.#answersWatch = watch;
 		if (this.#released) {
 			await watch.stop();
 			return;
 		}
-		this.#failed = false;
-		this.#set(watch.value);
+		this.#answersWatch = watch;
+		const stateKind = this.#stateWatch?.value.kind;
+		if (this.#stateFailed || stateKind === "failed" || stateKind === "ended") {
+			this.#failed = true;
+			this.#set(EMPTY_ANSWERS);
+		} else {
+			this.#failed = false;
+			this.#set(watch.value);
+		}
 		watch.start(async (call) => {
+			if (this.#answersClosed || this.#released) return;
 			if (call.kind === "value") {
-				this.#failed = false;
-				this.#set(call.value);
+				const curState = this.#stateWatch?.value.kind;
+				if (this.#stateFailed || curState === "failed" || curState === "ended") {
+					this.#failed = true;
+					this.#set(EMPTY_ANSWERS);
+				} else {
+					this.#failed = false;
+					this.#set(call.value);
+				}
 			} else {
-				this.#failed = true;
-				this.#set(EMPTY_ANSWERS);
+				this.#closeAnswersWatch();
 			}
 		});
 		void watch.closed.then((end) => {
 			if (end.kind !== "stopped" && end.kind !== "aborted") {
-				this.#failed = true;
-				this.#set(EMPTY_ANSWERS);
+				this.#closeAnswersWatch();
 			}
 		});
 	}
@@ -303,21 +355,26 @@ export function serveStudioThing(
 			const healthRow = () => self.liveQuery(store.health.one, { studio: thing }, { first: 1 });
 			const allRobotsLive = () => self.liveQuery(store.robots.all, {}, { first: 100 });
 			const piInfo = self.get(Workspace, { workspace: PI_WORKSPACE }).info;
-			const isPersonCaller = caller.kind !== "server" && caller.kind !== "agent";
-			let personAllowed: Watchable<RobotId[]> | undefined;
-			const getPersonAllowedRobots = (): Watchable<RobotId[]> => {
-				if (personAllowed === undefined) {
+			const isScopedCaller = caller.kind !== "server";
+			let callerAllowed: Watchable<RobotId[]> | undefined;
+			const getCallerAllowedRobots = (): Watchable<RobotId[]> => {
+				if (callerAllowed === undefined) {
 					const targets = self.derive([allRobotsLive(), piInfo], ([robotsPage, pi]) => {
+						if (caller.kind === "agent") {
+							return robotsPage.rows
+								.filter((r) => r.session !== "" && r.session === caller.session)
+								.map((r) => ({ robot: r.robot, workspace: r.workspace }));
+						}
 						const isHome = studioHomeByThing.get(thing) === workspace || pi.workspace === workspace;
 						const localRobots = robotsPage.rows.filter((r) => r.workspace === workspace);
 						const candidates = !isHome && localRobots.length > 0 ? localRobots : robotsPage.rows;
 						return candidates.map((r) => ({ robot: r.robot, workspace: r.workspace }));
 					});
-					personAllowed = self.follow<RobotId[]>((observer, context) =>
+					callerAllowed = self.follow<RobotId[]>((observer, context) =>
 						new PersonRobotAccess(runtime.value.host, targets, callerKeyOf(caller), observer).attach(context),
 					);
 				}
-				return personAllowed;
+				return callerAllowed;
 			};
 
 			let ideaList: ReturnType<typeof makeIdeas> | undefined;
@@ -354,17 +411,6 @@ export function serveStudioThing(
 			const isRootStudioAdmin = async (ctx: Ctx): Promise<boolean> => {
 				if (caller.kind === "server") return true;
 				return granted.has("manage") && (await isStudioHome(ctx));
-			};
-
-			const filterAgentRows = <T extends { robot: RobotId }>(
-				rows: readonly T[],
-				robotsPage: { readonly rows: readonly { readonly robot: RobotId; readonly session: string }[] },
-			): T[] => {
-				if (caller.kind !== "agent") return [...rows];
-				const allowed = new Set(
-					robotsPage.rows.filter((r) => r.session !== "" && r.session === caller.session).map((r) => r.robot),
-				);
-				return rows.filter((row) => allowed.has(row.robot));
 			};
 
 			const currentSettings = async (ctx: Ctx): Promise<PipelineSettings> => {
@@ -433,14 +479,8 @@ export function serveStudioThing(
 			const scopeList = <T extends { robot: RobotId } & JsonValue>(
 				src: Watchable<{ rows: T[]; moreAfter: boolean }>,
 			): Watchable<{ rows: T[]; moreAfter: boolean }> => {
-				if (caller.kind === "agent") {
-					return self.derive([src, allRobotsLive()], ([p, r]) => ({
-						...p,
-						rows: filterAgentRows(p.rows, r),
-					}));
-				}
-				if (isPersonCaller) {
-					return self.derive([src, getPersonAllowedRobots()], ([p, allowed]) => {
+				if (isScopedCaller) {
+					return self.derive([src, getCallerAllowedRobots()], ([p, allowed]) => {
 						if (allowed.length === 0) return { ...p, rows: [] };
 						const set = new Set(allowed);
 						return { ...p, rows: p.rows.filter((row) => set.has(row.robot)) };
@@ -472,18 +512,8 @@ export function serveStudioThing(
 							}),
 				health: () => {
 					const hSrc = healthRow();
-					if (caller.kind === "agent") {
-						return self.derive([hSrc, allRobotsLive()], ([{ rows }, r]) => {
-							const h = rows[0]?.health ?? HEALTHY_STUDIO;
-							if (h.robot === null) return h;
-							const allowed = r.rows.some(
-								(row) => row.robot === h.robot && row.session !== "" && row.session === caller.session,
-							);
-							return allowed ? h : HEALTHY_STUDIO;
-						});
-					}
-					if (isPersonCaller) {
-						return self.derive([hSrc, getPersonAllowedRobots()], ([{ rows }, allowed]) => {
+					if (isScopedCaller) {
+						return self.derive([hSrc, getCallerAllowedRobots()], ([{ rows }, allowed]) => {
 							const h = rows[0]?.health ?? HEALTHY_STUDIO;
 							if (h.robot === null) return h;
 							return allowed.includes(h.robot) ? h : HEALTHY_STUDIO;
@@ -629,7 +659,19 @@ export function serveStudioThing(
 					);
 				},
 				decideUpgrade: async ({ robot, upgrade, keep }, ctx) => {
-					await requireRobotTick(robot, "participate", ctx);
+					const { canConfigure } = await requireRobotTick(robot, "participate", ctx);
+					if (!canConfigure) {
+						const uRow = (await store.upgrades.ofStudio.page({ studio: thing }, 250, ctx)).items.find(
+							(u) => u.robot === robot && u.upgrade === upgrade,
+						);
+						if (uRow === undefined) {
+							throw invalid("args", `arcade.gamelab: no upgrade ${upgrade}`);
+						}
+						const page = await store.page({ robot, game: uRow.game }, ctx);
+						if (page === null || page.hidden) {
+							throw invalid("args", `arcade.gamelab: no upgrade ${upgrade}`);
+						}
+					}
 					return store.decideUpgrade({ studio: thing, robot, upgrade, keep }, ctx);
 				},
 				recordPreference: async ({ robot, tag, delta }, ctx) => {

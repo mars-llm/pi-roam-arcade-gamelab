@@ -229,6 +229,16 @@ export class SpeechPlayback {
 		this.#armWatchdog(stream, ctx);
 	}
 
+	/** Keeps an active playback stream open across a pending finish so new audio is not dropped. */
+	keepStreamOpen(): void {
+		const stream = this.#stream;
+		if (!stream) return;
+		stream.finishRequested = false;
+		const resolve = stream.resolveFinish;
+		stream.resolveFinish = undefined;
+		resolve?.();
+	}
+
 	/** Marks the active stream finished and resolves once all scheduled chunks finish playing. */
 	async finishPcmStream(): Promise<void> {
 		const stream = this.#stream;
@@ -239,7 +249,13 @@ export class SpeechPlayback {
 			return;
 		}
 		await new Promise<void>((resolve) => {
-			stream.resolveFinish = resolve;
+			const prev = stream.resolveFinish;
+			stream.resolveFinish = prev
+				? () => {
+						prev();
+						resolve();
+					}
+				: resolve;
 		});
 	}
 

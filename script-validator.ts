@@ -12,12 +12,14 @@
 // 3. Detects known broken sprite-sheet slicing anti-patterns (e.g. Ninja Adventure 64x112 16x16 sliced as 16x28).
 
 import {
+	findScriptEnd,
 	findTagEnd,
 	isExecutableScriptType,
 	isTagNameBoundary,
 	parseScriptType,
 	readTagAttr,
 	skipHtmlComment,
+	skipHtmlTagOrMarkup,
 	skipRawHtmlElement,
 } from "./audit.ts";
 
@@ -135,7 +137,26 @@ const REGEX_PREV_PUNCT = new Set([
 	"=>",
 ]);
 
-const REGEX_PREV_KW = new Set(["return", "throw", "case", "in", "of", "typeof", "void", "delete", "new", "else"]);
+const REGEX_PREV_KW = new Set([
+	"return",
+	"throw",
+	"case",
+	"in",
+	"of",
+	"typeof",
+	"void",
+	"delete",
+	"new",
+	"else",
+	"yield",
+	"await",
+	"do",
+	"instanceof",
+]);
+
+function isJsLineTerminator(code: number): boolean {
+	return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
+}
 const OBJ_OPEN_PREV_PUNCT = new Set([
 	"=",
 	"==",
@@ -213,26 +234,11 @@ function scanHtmlScripts(html: string): {
 			const openEnd = findTagEnd(html, pos);
 			if (openEnd < 0) return { blocks, unclosedLine: startLine };
 			const openTag = html.slice(pos, openEnd + 1);
-			// Find matching `</script` followed by HTML5 tag boundary (`>`, whitespace, or `/`)
-			let searchFrom = openEnd + 1;
-			let closeStart = -1;
-			let closeEnd = -1;
-			while (searchFrom < n) {
-				const cand = lower.indexOf("</script", searchFrom);
-				if (cand < 0) break;
-				if (isTagNameBoundary(lower.charCodeAt(cand + 8))) {
-					const closeGt = html.indexOf(">", cand + 8);
-					if (closeGt >= 0) {
-						closeStart = cand;
-						closeEnd = closeGt + 1;
-					}
-					break;
-				}
-				searchFrom = cand + 8;
-			}
-			if (closeStart < 0) return { blocks, unclosedLine: startLine };
+			// Find matching `</script` using canonical HTML5 §13.2.5.15–31 escaped/double-escaped state scanner
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1);
+			if (scriptEnd === null) return { blocks, unclosedLine: startLine };
 
-			const code = html.slice(openEnd + 1, closeStart);
+			const code = html.slice(openEnd + 1, scriptEnd.closeStart);
 			const srcAttr = readTagAttr(openTag, "src");
 			const hasExternalSrc = srcAttr !== null && srcAttr.trim() !== "";
 			if (!hasExternalSrc) {
@@ -248,16 +254,15 @@ function scanHtmlScripts(html: string): {
 					blocks.push({ code, startLine: codeLine, isModule });
 				}
 			}
-			advanceTo(closeEnd);
+			advanceTo(scriptEnd.closeEnd);
 			continue;
 		}
 
-		// Skip non-script opening tags quote-aware so `<div title="<script>...">` never false-positives
-		const nextCode = html.charCodeAt(pos + 1);
-		if ((nextCode >= 65 && nextCode <= 90) || (nextCode >= 97 && nextCode <= 122)) {
-			const tagEnd = findTagEnd(html, pos);
-			if (tagEnd < 0) break;
-			advanceTo(tagEnd + 1);
+		// Skip non-script opening/closing tags & bogus comments quote-aware so `<div title="<script>...">` never false-positives
+		const tag = skipHtmlTagOrMarkup(html, pos);
+		if (tag !== null) {
+			if (!tag.closed) break;
+			advanceTo(tag.end);
 			continue;
 		}
 
@@ -286,8 +291,10 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 	const controlParenStack: boolean[] = [];
 	let lastClosedControlParen = false;
 	let braceDepth = 0;
+	let atLineStart = true;
 
 	const pushTok = (kind: TokenKind, text: string, tokLine: number) => {
+		atLineStart = false;
 		if (kind === "punct" && text === "(") {
 			const prev = tokens.at(-1);
 			const isCtrl =
@@ -316,9 +323,15 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 	const readTemplateChunk = () => {
 		while (i < n) {
 			const ch = code[i]!;
+			const chCode = code.charCodeAt(i);
 			if (ch === "\\") {
-				if (code[i + 1] === "\n") line++;
-				i += 2;
+				const nextCode = code.charCodeAt(i + 1);
+				if (isJsLineTerminator(nextCode)) {
+					line++;
+					i += nextCode === 13 && code.charCodeAt(i + 2) === 10 ? 3 : 2;
+				} else {
+					i += 2;
+				}
 				continue;
 			}
 			if (ch === "`") {
@@ -334,31 +347,53 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 				braceDepth++;
 				return;
 			}
-			if (ch === "\n") line++;
+			if (isJsLineTerminator(chCode)) {
+				line++;
+				i += chCode === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
+				continue;
+			}
 			i++;
 		}
 	};
 
 	while (i < n) {
 		const ch = code[i]!;
-		if (ch === "\n") {
+		const chCode = code.charCodeAt(i);
+		if (isJsLineTerminator(chCode)) {
 			line++;
-			i++;
+			atLineStart = true;
+			i += chCode === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
 			continue;
 		}
-		if (ch === " " || ch === "\t" || ch === "\r") {
+		if (ch === " " || ch === "\t" || ch === "\v" || ch === "\f" || chCode === 0x00a0 || chCode === 0xfeff) {
 			i++;
 			continue;
 		}
 		if (ch === "/" && code[i + 1] === "/") {
 			i += 2;
-			while (i < n && code[i] !== "\n") i++;
+			while (i < n && !isJsLineTerminator(code.charCodeAt(i))) i++;
+			continue;
+		}
+		if (ch === "<" && code.startsWith("<!--", i)) {
+			i += 4;
+			while (i < n && !isJsLineTerminator(code.charCodeAt(i))) i++;
+			continue;
+		}
+		if (atLineStart && ch === "-" && code.startsWith("-->", i)) {
+			i += 3;
+			while (i < n && !isJsLineTerminator(code.charCodeAt(i))) i++;
 			continue;
 		}
 		if (ch === "/" && code[i + 1] === "*") {
 			i += 2;
 			while (i < n && !(code[i] === "*" && code[i + 1] === "/")) {
-				if (code[i] === "\n") line++;
+				const bc = code.charCodeAt(i);
+				if (isJsLineTerminator(bc)) {
+					line++;
+					atLineStart = true;
+					i += bc === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
+					continue;
+				}
 				i++;
 			}
 			i += 2;
@@ -369,15 +404,22 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 			const startLine = line;
 			i++;
 			while (i < n && code[i] !== quote) {
-				if (code[i] === "\\") {
-					if (code[i + 1] === "\n") line++;
-					i += 2;
+				const sc = code.charCodeAt(i);
+				if (sc === 92) {
+					const nextCode = code.charCodeAt(i + 1);
+					if (isJsLineTerminator(nextCode)) {
+						line++;
+						i += nextCode === 13 && code.charCodeAt(i + 2) === 10 ? 3 : 2;
+					} else {
+						i += 2;
+					}
 					continue;
 				}
-				if (code[i] === "\n") line++;
+				if (sc === 10 || sc === 13) break;
+				if (sc === 0x2028 || sc === 0x2029) line++;
 				i++;
 			}
-			i++;
+			if (i < n && code[i] === quote) i++;
 			pushTok("str", `${quote}...${quote}`, startLine);
 			continue;
 		}
@@ -392,7 +434,9 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 			let inClass = false;
 			while (i < n) {
 				const c = code[i]!;
+				const rc = code.charCodeAt(i);
 				if (c === "\\") {
+					if (i + 1 < n && isJsLineTerminator(code.charCodeAt(i + 1))) break;
 					i += 2;
 					continue;
 				}
@@ -402,8 +446,7 @@ function tokenizeJs(code: string, baseLine: number): Token[] {
 					i++;
 					while (i < n && /[a-z]/i.test(code[i]!)) i++;
 					break;
-				} else if (c === "\n") {
-					line++;
+				} else if (isJsLineTerminator(rc)) {
 					break;
 				}
 				i++;
@@ -1303,17 +1346,48 @@ export function detectTdzDefects(code: string, baseLine = 1): readonly ScriptDef
 	return defects;
 }
 
-/** Replaces JS comments and string/template text with spaces while preserving line numbers (`\n`). */
+/** Replaces JS comments and string/template text with spaces while preserving line numbers (handling all ECMAScript LineTerminators). */
 function stripJsCommentsAndStringsPreserveLines(code: string): string {
 	const out: string[] = [];
 	let i = 0;
 	const n = code.length;
+	let atLineStart = true;
 	while (i < n) {
 		const ch = code[i]!;
+		const chCode = code.charCodeAt(i);
+		if (isJsLineTerminator(chCode)) {
+			out.push("\n");
+			atLineStart = true;
+			i += chCode === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
+			continue;
+		}
+		if (ch === " " || ch === "\t" || ch === "\v" || ch === "\f" || chCode === 0x00a0 || chCode === 0xfeff) {
+			out.push(ch);
+			i++;
+			continue;
+		}
 		if (ch === "/" && code[i + 1] === "/") {
 			out.push("  ");
 			i += 2;
-			while (i < n && code[i] !== "\n") {
+			while (i < n && !isJsLineTerminator(code.charCodeAt(i))) {
+				out.push(" ");
+				i++;
+			}
+			continue;
+		}
+		if (ch === "<" && code.startsWith("<!--", i)) {
+			out.push("    ");
+			i += 4;
+			while (i < n && !isJsLineTerminator(code.charCodeAt(i))) {
+				out.push(" ");
+				i++;
+			}
+			continue;
+		}
+		if (atLineStart && ch === "-" && code.startsWith("-->", i)) {
+			out.push("   ");
+			i += 3;
+			while (i < n && !isJsLineTerminator(code.charCodeAt(i))) {
 				out.push(" ");
 				i++;
 			}
@@ -1323,7 +1397,14 @@ function stripJsCommentsAndStringsPreserveLines(code: string): string {
 			out.push("  ");
 			i += 2;
 			while (i < n && !(code[i] === "*" && code[i + 1] === "/")) {
-				out.push(code[i] === "\n" ? "\n" : " ");
+				const bc = code.charCodeAt(i);
+				if (isJsLineTerminator(bc)) {
+					out.push("\n");
+					atLineStart = true;
+					i += bc === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
+					continue;
+				}
+				out.push(" ");
 				i++;
 			}
 			if (i < n) {
@@ -1334,24 +1415,41 @@ function stripJsCommentsAndStringsPreserveLines(code: string): string {
 		}
 		if (ch === "'" || ch === '"' || ch === "`") {
 			const quote = ch;
+			atLineStart = false;
 			out.push(" ");
 			i++;
 			while (i < n && code[i] !== quote) {
-				if (code[i] === "\\") {
+				const sc = code.charCodeAt(i);
+				if (sc === 92) {
 					out.push(" ");
-					if (i + 1 < n) out.push(code[i + 1] === "\n" ? "\n" : " ");
+					if (i + 1 < n) {
+						const nextCode = code.charCodeAt(i + 1);
+						if (isJsLineTerminator(nextCode)) {
+							out.push("\n");
+							i += nextCode === 13 && code.charCodeAt(i + 2) === 10 ? 3 : 2;
+							continue;
+						}
+						out.push(" ");
+					}
 					i += 2;
 					continue;
 				}
-				out.push(code[i] === "\n" ? "\n" : " ");
+				if (quote !== "`" && (sc === 10 || sc === 13)) break;
+				if (isJsLineTerminator(sc)) {
+					out.push("\n");
+					i += sc === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
+					continue;
+				}
+				out.push(" ");
 				i++;
 			}
-			if (i < n) {
+			if (i < n && code[i] === quote) {
 				out.push(" ");
 				i++;
 			}
 			continue;
 		}
+		atLineStart = false;
 		out.push(ch);
 		i++;
 	}

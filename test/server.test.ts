@@ -14,11 +14,18 @@ import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+	type CallerKey,
 	BACKGROUND_CONTEXT as context,
+	type FollowObserver,
+	type Host,
+	type PiRoamPrincipal,
+	type RefState,
 	type SessionId,
 	ThingsList,
 	until,
+	type Watchable,
 	Workspace,
+	type WorkspaceId,
 	withTicks,
 } from "@earendil-works/pi-roam/v1";
 import { OneThing, type ServerRuntime } from "@earendil-works/pi-roam/v1/server";
@@ -33,6 +40,7 @@ import {
 	runResetLabContexts,
 	runScheduledDailyReset,
 } from "../server/automation.ts";
+import { HeldWorkspaceGives, PersonRobotAccess } from "../server/thing-studio.ts";
 import arcadeServer from "../server.ts";
 import { ArcadeStore } from "../store.ts";
 
@@ -1346,21 +1354,51 @@ requestAnimationFrame(() => render([]));
 		}, context);
 	});
 
-	it("preserves kept overnight snapshots during 45-min grace window and restores beforeHtml on expiry (SEC-08)", async () => {
+	it("preserves kept overnight snapshots while busy, reconciles promptly when idle with undo, and protects post-timeout interactive edits (SEC-08 / H4)", async () => {
 		const studio = await seededStudio();
 		const r1 = await createRobot("Ada", "Byte", 8, "cyber");
 		const origDateNow = Date.now;
 		try {
 			await k.host.root(async (ctx) => {
 				const store = await ctx.get(ArcadeStore, {});
+				await store.setSession({ robot: r1, session: "sess-h4" }, ctx);
 				const ref = await ctx.get(RobotKind.contract, { workspace: k.pi, thing: r1 });
 				const g1 = (
 					await withTicks(ref, "build")!.saveGame({ title: "Grace Test", emoji: "⏳", html: VALID_GAME_HTML }, ctx)
 				).game;
 
+				let agentRunKind: "busy" | "idle" = "busy";
+				const watchOf = <T>(value: T) => ({
+					watch: async () => ({ value, stop: async () => {} }),
+				});
+				const mockRuntime = {
+					value: {
+						host: {
+							root: async <T>(fn: (root: never) => Promise<T>) =>
+								fn({
+									get: async (contract: unknown) => {
+										if (contract === ThingsList) {
+											return { list: watchOf({ rows: [{ thing: "agent-h4" }] }) };
+										}
+										if (contract === AgentKind.contract) {
+											return {
+												main: watchOf("main"),
+												conversations: watchOf({
+													rows: [{ conversation: "main", lastActivityAt: 1, run: { kind: agentRunKind } }],
+												}),
+											};
+										}
+										throw new Error(`Unexpected contract: ${String(contract)}`);
+									},
+								} as never),
+						},
+					} as unknown as ServerRuntime,
+				};
+
 				const baseNow = origDateNow();
 				Date.now = () => baseNow;
 
+				// 1. Busy timeout keeps snapshot while agent stays busy, then reconciles promptly on idle WITH undo: true!
 				await store.setAutoImprove({ robot: r1, game: g1, enabled: true, tags: ["arcade"] }, ctx);
 				const claim = await store.claimOvernightRun(
 					{ studio, robot: r1, game: g1, windowKey: "2026-06-20@03" },
@@ -1368,7 +1406,6 @@ requestAnimationFrame(() => render([]));
 				);
 				assert.equal(claim.claimed, true);
 
-				// Overnight agent applies a partial edit, then watchdog times out while busy (`keepSnapshot: true`)
 				await store.editGame(
 					{ robot: r1, game: g1, oldText: "function loop()", newText: "// partial-overnight\nfunction loop()" },
 					ctx,
@@ -1388,37 +1425,328 @@ requestAnimationFrame(() => render([]));
 				);
 				assert.equal(timedOut, true);
 
-				// At t + 20 min (< 45 min grace): staleOvernightRuns MUST NOT delete the kept snapshot or surface it early!
-				Date.now = () => baseNow + 20 * 60_000;
-				const earlyStale = await store.staleOvernightRuns({ maxAgeMs: 15 * 60_000 }, ctx);
-				assert.deepEqual(earlyStale, [], "Kept overnight snapshot must survive during the 45-min grace window");
+				// While agent is STILL busy: reconcileStaleOvernightRuns preserves the kept snapshot (reconciles 0)
+				Date.now = () => baseNow + 12 * 60_000;
+				assert.equal(await reconcileStaleOvernightRuns(mockRuntime, studio, ctx), 0);
 				assert.ok((await store.page({ robot: r1, game: g1 }, ctx))!.html.includes("// partial-overnight"));
 
-				// At t + 50 min (> 45 min grace): staleOvernightRuns surfaces the expired snapshot without blind deletion,
-				// and reconcileStaleOvernightRuns atomically restores `beforeHtml` and deletes the snapshot!
-				Date.now = () => baseNow + 50 * 60_000;
-				const expiredStale = await store.staleOvernightRuns({ maxAgeMs: 15 * 60_000 }, ctx);
-				assert.equal(expiredStale.length, 1);
-				assert.equal(expiredStale[0]!.game, g1);
-
-				const mockRuntime = { value: { host: k.host } as unknown as ServerRuntime };
-				const reconciled = await reconcileStaleOvernightRuns(mockRuntime, studio, ctx);
-				assert.equal(reconciled, 1);
+				// Once agent becomes idle (even at t + 13m, NOT waiting 45m!): reconciles promptly AND preserves undo!
+				agentRunKind = "idle";
+				Date.now = () => baseNow + 13 * 60_000;
+				assert.equal(await reconcileStaleOvernightRuns(mockRuntime, studio, ctx), 1);
 
 				const restoredPage = (await store.page({ robot: r1, game: g1 }, ctx))!;
 				assert.equal(
 					restoredPage.html,
 					VALID_GAME_HTML,
-					"Expired kept overnight snapshot must atomically restore beforeHtml",
+					"Reconciled kept overnight snapshot must restore beforeHtml",
+				);
+				const gameRow = (await store.games.ofRobot.page({ robot: r1 }, 10, ctx)).items.find((g) => g.game === g1);
+				assert.equal(
+					gameRow?.undo,
+					true,
+					"restoreOvernightSnapshot must preserve previous/undo so nothing is lost",
+				);
+				assert.deepEqual(await store.staleOvernightRuns({ maxAgeMs: 15 * 60_000 }, ctx), []);
+
+				// Undo recovers the partial edit cleanly
+				await store.undoGame({ robot: r1, game: g1 }, ctx);
+				assert.ok((await store.page({ robot: r1, game: g1 }, ctx))!.html.includes("// partial-overnight"));
+
+				// 2. H4 regression: human interactive edit after timeout clears kept snapshot & is NEVER overwritten!
+				await store.saveGame(
+					{
+						robot: r1,
+						game: g1,
+						title: "Grace Test",
+						emoji: "⏳",
+						html: VALID_GAME_HTML,
+						tags: [],
+						enforceQuota: false,
+					},
+					ctx,
+				);
+				await store.setAutoImprove({ robot: r1, game: g1, enabled: true, tags: ["arcade"] }, ctx);
+				assert.equal(
+					(await store.claimOvernightRun({ studio, robot: r1, game: g1, windowKey: "2026-06-21@03" }, ctx))
+						.claimed,
+					true,
+				);
+				await store.editGame(
+					{ robot: r1, game: g1, oldText: "function loop()", newText: "// overnight-v1b\nfunction loop()" },
+					ctx,
+				);
+				assert.equal(
+					await store.recordOvernightRun(
+						{
+							robot: r1,
+							game: g1,
+							dateKey: "2026-06-21@03",
+							outcome: "failed_error",
+							note: "Overnight run timed out while still busy",
+							disarm: true,
+							onlyIfDispatched: true,
+							keepSnapshot: true,
+						},
+						ctx,
+					),
+					true,
+				);
+
+				// Human edits the game interactively after timeout -> clears non-dispatched overnight snapshot!
+				const parentPerson = await k.person("ParentEditor");
+				Date.now = () => baseNow + 16 * 60_000;
+				await k.host.root(
+					async (personCtx) => {
+						const st = await personCtx.get(ArcadeStore, {});
+						await st.editGame(
+							{ robot: r1, game: g1, oldText: "// overnight-v1b", newText: "// human-interactive-v2" },
+							personCtx,
+						);
+					},
+					context,
+					{ principal: parentPerson },
 				);
 				assert.deepEqual(
 					await store.staleOvernightRuns({ maxAgeMs: 15 * 60_000 }, ctx),
 					[],
-					"Snapshot must be deleted after atomic restore",
+					"Human interactive edit must clear non-dispatched overnight snapshot",
 				);
+				assert.equal(await reconcileStaleOvernightRuns(mockRuntime, studio, ctx), 0);
+				assert.ok(
+					(await store.page({ robot: r1, game: g1 }, ctx))!.html.includes("// human-interactive-v2"),
+					"Human interactive edit must never be overwritten by overnight reconciliation",
+				);
+
+				// 3. H4 defense-in-depth: even a non-person post-timeout edit is protected by restoreOvernightSnapshot guard!
+				await store.saveGame(
+					{
+						robot: r1,
+						game: g1,
+						title: "Grace Test",
+						emoji: "⏳",
+						html: VALID_GAME_HTML,
+						tags: [],
+						enforceQuota: false,
+					},
+					ctx,
+				);
+				await store.setAutoImprove({ robot: r1, game: g1, enabled: true, tags: ["arcade"] }, ctx);
+				assert.equal(
+					(await store.claimOvernightRun({ studio, robot: r1, game: g1, windowKey: "2026-06-22@03" }, ctx))
+						.claimed,
+					true,
+				);
+				await store.editGame(
+					{ robot: r1, game: g1, oldText: "function loop()", newText: "// overnight-v1c\nfunction loop()" },
+					ctx,
+				);
+				assert.equal(
+					await store.recordOvernightRun(
+						{
+							robot: r1,
+							game: g1,
+							dateKey: "2026-06-22@03",
+							outcome: "failed_error",
+							note: "Timed out while busy",
+							disarm: true,
+							onlyIfDispatched: true,
+							keepSnapshot: true,
+						},
+						ctx,
+					),
+					true,
+				);
+				Date.now = () => baseNow + 20 * 60_000;
+				await store.editGame(
+					{ robot: r1, game: g1, oldText: "// overnight-v1c", newText: "// post-timeout-edit-v3" },
+					ctx,
+				);
+				assert.equal(
+					await store.restoreOvernightSnapshot({ robot: r1, game: g1 }, ctx),
+					false,
+					"restoreOvernightSnapshot must refuse to clobber post-timeout edits",
+				);
+				assert.ok((await store.page({ robot: r1, game: g1 }, ctx))!.html.includes("// post-timeout-edit-v3"));
 			}, context);
 		} finally {
 			Date.now = origDateNow;
 		}
+	});
+
+	it("blocks participants from decideUpgrade on hidden games (M3) and fails closed in HeldWorkspaceGives / PersonRobotAccess (M1)", async () => {
+		const studio = await seededStudio();
+		const r1 = await createRobot("Ada", "Byte", 8, "cyber");
+		const adminUser = await k.person("AdminM3");
+		const partUser = await k.person("KidM3");
+		await k.role(k.pi, studio, { kind: "person", person: adminUser.person }, "admin");
+		await k.role(k.pi, r1, { kind: "person", person: adminUser.person }, "admin");
+		await k.role(k.pi, studio, { kind: "person", person: partUser.person }, "participant");
+		await k.role(k.pi, r1, { kind: "person", person: partUser.person }, "participant");
+
+		// M3: Create game, apply edit, propose upgrade, then parent hides game -> participant cannot decideUpgrade!
+		const { gameId, upgradeId } = await k.host.root(async (ctx) => {
+			const store = await ctx.get(ArcadeStore, {});
+			const ref = await ctx.get(RobotKind.contract, { workspace: k.pi, thing: r1 });
+			const g = (
+				await withTicks(ref, "build")!.saveGame({ title: "Secret Maze", emoji: "🗝️", html: VALID_GAME_HTML }, ctx)
+			).game;
+			await store.editGame(
+				{ robot: r1, game: g, oldText: "function loop()", newText: "// upgraded\nfunction loop()" },
+				ctx,
+			);
+			const upg = await store.proposeUpgrade(
+				{
+					studio,
+					robot: r1,
+					game: g,
+					gameTitle: "Secret Maze",
+					featureTitle: "Power Shield",
+					featureSummary: "Adds a power shield.",
+					featureTags: ["shield"],
+				},
+				ctx,
+			);
+			await withTicks(ref, "configure")!.hideGame({ game: g, hidden: true }, ctx);
+			return { gameId: g, upgradeId: upg.upgrade };
+		}, context);
+
+		await k.holding(partUser, k.pi, studio, async (ref, ctx) => {
+			await assert.rejects(
+				ref.decideUpgrade!({ robot: r1, upgrade: upgradeId, keep: false }, ctx),
+				/no upgrade/i,
+				"Participant must not decideUpgrade on a parent-hidden game",
+			);
+		});
+
+		// Verify HTML was NOT reverted and Admin with configure CAN still decide it
+		await k.host.root(async (ctx) => {
+			const store = await ctx.get(ArcadeStore, {});
+			assert.ok((await store.page({ robot: r1, game: gameId }, ctx))!.html.includes("// upgraded"));
+		}, context);
+		await k.holding(adminUser, k.pi, studio, async (ref, ctx) => {
+			const decided = await ref.decideUpgrade!({ robot: r1, upgrade: upgradeId, keep: true }, ctx);
+			assert.equal(decided.status, "kept");
+		});
+
+		// M1: Unit regression tests on HeldWorkspaceGives & PersonRobotAccess fail-closed edge cases
+		const makeFakeWatch = <T>(initial: T) => {
+			let handler: ((call: { kind: string; value?: T }) => Promise<void> | void) | undefined;
+			const closed = Promise.withResolvers<{ kind: string }>();
+			const watch = {
+				value: initial,
+				start: (cb: (call: { kind: string; value?: T }) => Promise<void> | void) => {
+					handler = cb;
+				},
+				stop: async () => {
+					closed.resolve({ kind: "stopped" });
+				},
+				closed: closed.promise,
+			};
+			return {
+				watch,
+				emit: async (call: { kind: string; value?: T }) => {
+					if (call.kind === "value") watch.value = call.value as T;
+					await handler?.(call);
+				},
+				closeWith: (kind: string) => closed.resolve({ kind }),
+			};
+		};
+
+		// M1a: Dead #answersWatch MUST NOT be resurrected by a subsequent `state.kind === "live"` (via error OR closed)
+		const answersW1 = makeFakeWatch<Record<string, { ticks: string[] }>>({ [r1]: { ticks: ["play"] } });
+		const stateW1 = makeFakeWatch<RefState>({ kind: "live" } as unknown as RefState);
+		const fakeHost1 = {
+			hold: () => ({
+				answers: { watch: async () => answersW1.watch },
+				state: { watch: async () => stateW1.watch },
+				release: () => {},
+			}),
+		} as unknown as Host<PiRoamPrincipal>;
+		const held1 = new HeldWorkspaceGives(fakeHost1, k.pi, "p:test" as unknown as CallerKey, () => {}, context);
+		await held1.settled;
+		assert.deepEqual(held1.answers[r1]?.ticks, ["play"]);
+		await answersW1.emit({ kind: "error" });
+		assert.deepEqual(held1.answers, {}, "answersWatch error must fail closed to EMPTY_ANSWERS");
+		await stateW1.emit({ kind: "value", value: { kind: "failed" } as unknown as RefState });
+		await stateW1.emit({ kind: "value", value: { kind: "live" } as unknown as RefState });
+		assert.deepEqual(
+			held1.answers,
+			{},
+			"Subsequent state.kind === 'live' must NOT resurrect dead #answersWatch stale value",
+		);
+		held1.release();
+
+		// Also verify watch.closed (non-stopped/non-aborted) clears #answersWatch and blocks resurrection
+		const answersW1b = makeFakeWatch<Record<string, { ticks: string[] }>>({ [r1]: { ticks: ["play"] } });
+		const stateW1b = makeFakeWatch<RefState>({ kind: "live" } as unknown as RefState);
+		const fakeHost1b = {
+			hold: () => ({
+				answers: { watch: async () => answersW1b.watch },
+				state: { watch: async () => stateW1b.watch },
+				release: () => {},
+			}),
+		} as unknown as Host<PiRoamPrincipal>;
+		const held1b = new HeldWorkspaceGives(fakeHost1b, k.pi, "p:test" as unknown as CallerKey, () => {}, context);
+		await held1b.settled;
+		answersW1b.closeWith("ended");
+		await new Promise((r) => setTimeout(r, 10));
+		assert.deepEqual(held1b.answers, {}, "answersWatch closed must fail closed to EMPTY_ANSWERS");
+		await stateW1b.emit({ kind: "value", value: { kind: "failed" } as unknown as RefState });
+		await stateW1b.emit({ kind: "value", value: { kind: "live" } as unknown as RefState });
+		assert.deepEqual(held1b.answers, {}, "state live after answersWatch closed must stay EMPTY_ANSWERS");
+		held1b.release();
+
+		// M1b: #followAnswers MUST NOT publish initial watch.value when #stateWatch is already `failed`
+		const answersReady = Promise.withResolvers<typeof answersW1.watch>();
+		const stateW2 = makeFakeWatch<RefState>({ kind: "failed" } as unknown as RefState);
+		const fakeHost2 = {
+			hold: () => ({
+				answers: { watch: () => answersReady.promise },
+				state: { watch: async () => stateW2.watch },
+				release: () => {},
+			}),
+		} as unknown as Host<PiRoamPrincipal>;
+		const held2 = new HeldWorkspaceGives(fakeHost2, k.pi, "p:test" as unknown as CallerKey, () => {}, context);
+		await new Promise((r) => setTimeout(r, 10));
+		const answersW2 = makeFakeWatch<Record<string, { ticks: string[] }>>({ [r1]: { ticks: ["play"] } });
+		answersReady.resolve(answersW2.watch);
+		await held2.settled;
+		await new Promise((r) => setTimeout(r, 10));
+		assert.deepEqual(
+			held2.answers,
+			{},
+			"#followAnswers must stay fail-closed when #stateWatch is already failed/ended",
+		);
+		held2.release();
+
+		// M1c: targetsWatch error/close in PersonRobotAccess must clear #robots and notify observer with `[]`
+		const targetsW = makeFakeWatch<readonly { robot: RobotId; workspace: WorkspaceId }[]>([
+			{ robot: r1, workspace: k.pi },
+		]);
+		const answersW3 = makeFakeWatch<Record<string, { ticks: string[] }>>({ [r1]: { ticks: ["play"] } });
+		const stateW3 = makeFakeWatch<RefState>({ kind: "live" } as unknown as RefState);
+		const fakeHost3 = {
+			hold: () => ({
+				answers: { watch: async () => answersW3.watch },
+				state: { watch: async () => stateW3.watch },
+				release: () => {},
+			}),
+		} as unknown as Host<PiRoamPrincipal>;
+		const observed: RobotId[][] = [];
+		const fakeObserver = {
+			advance: (ev: { value: RobotId[] }) => {
+				observed.push(ev.value);
+			},
+		} as unknown as FollowObserver<unknown>;
+		const fakeTargets = {
+			watch: async () => targetsW.watch,
+		} as unknown as Watchable<readonly { robot: RobotId; workspace: WorkspaceId }[]>;
+		const access = new PersonRobotAccess(fakeHost3, fakeTargets, "p:test" as unknown as CallerKey, fakeObserver);
+		const attachment = await access.attach(context);
+		assert.deepEqual(attachment.value, [r1]);
+		await targetsW.emit({ kind: "error" });
+		assert.deepEqual(observed.at(-1), [], "targetsWatch error must fail closed to empty robot list");
+		attachment.detach();
 	});
 });

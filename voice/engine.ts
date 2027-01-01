@@ -446,17 +446,19 @@ export class VoiceEngine {
 			this.unlockAudio();
 			return;
 		}
+		const seq = ++this.#fillerSeq;
+		clearTimeout(this.#fillerTimer);
 		const ctx = this.#playback.context();
 		void ctx
 			.resume()
 			.catch(() => {})
 			.then(() => {
-				if (!this.#speechOutputEnabled) return;
+				if (!this.#running || seq !== this.#fillerSeq || !this.#speechOutputEnabled) return;
 				playVoiceChime(ctx, "surprise");
 				if (this.#getSettings().instantReactions !== true) return;
-				const seq = this.#fillerSeq;
-				window.setTimeout(() => {
-					if (seq !== this.#fillerSeq || !this.#speechOutputEnabled) return;
+				clearTimeout(this.#fillerTimer);
+				this.#fillerTimer = setTimeout(() => {
+					if (!this.#running || seq !== this.#fillerSeq || !this.#speechOutputEnabled) return;
 					void this.#playInstantClip("surprise");
 				}, 220);
 			});
@@ -1370,7 +1372,8 @@ export class VoiceEngine {
 		this.#trackInflight(id);
 		this.#utteranceRates.set(id, sampleRate);
 		this.saying = this.#sentenceLabels.get(id) ?? this.saying;
-		if (!this.#playback.speaking) this.#playback.startPcmStream(sampleRate);
+		if (this.#playback.speaking) this.#playback.keepStreamOpen();
+		else this.#playback.startPcmStream(sampleRate);
 		this.#refreshPhase();
 	}
 
@@ -1435,13 +1438,28 @@ export class VoiceEngine {
 	}
 
 	async #playInstantClip(category: InstantCategory): Promise<void> {
-		if (!this.#instant || !this.#speechOutputEnabled || this.#getSettings().instantReactions !== true) return;
+		if (
+			!this.#running ||
+			!this.#instant ||
+			!this.#speechOutputEnabled ||
+			this.#getSettings().instantReactions !== true
+		) {
+			return;
+		}
 		const seq = ++this.#fillerSeq;
 		const ctx = this.#playback.context();
 		if (ctx.state !== "running") await ctx.resume().catch(() => {});
-		if (seq !== this.#fillerSeq || !this.#speechOutputEnabled) return;
+		if (!this.#running || seq !== this.#fillerSeq || !this.#speechOutputEnabled) return;
 		const clip = await this.#instant.pick(category, ctx);
-		if (!clip || seq !== this.#fillerSeq || !this.#speechOutputEnabled || this.#inflightTts.size > 0) return;
+		if (
+			!clip ||
+			!this.#running ||
+			seq !== this.#fillerSeq ||
+			!this.#speechOutputEnabled ||
+			this.#inflightTts.size > 0
+		) {
+			return;
+		}
 
 		this.saying = clip.phrase.text;
 		this.#playback.playInstantFiller(clip.buffer);
@@ -1449,7 +1467,7 @@ export class VoiceEngine {
 		clearTimeout(this.#fillerTimer);
 		this.#fillerTimer = setTimeout(
 			() => {
-				if (seq !== this.#fillerSeq) return;
+				if (!this.#running || seq !== this.#fillerSeq) return;
 				if (this.#inflightTts.size === 0 && this.#queuedSentences.length === 0 && this.#playback.speaking) {
 					void this.#playback.finishPcmStream();
 				}

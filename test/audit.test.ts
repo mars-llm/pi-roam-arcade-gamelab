@@ -554,4 +554,150 @@ describe("audit.ts", () => {
 		assert.equal(strippedEntityMeta.ok, true);
 		assert.ok(!strippedEntityMeta.html.includes("&#114;efresh"));
 	});
+
+	it("blocks H1 RAWTEXT/plaintext, H2 HTML5 parser desyncs, H3 JS line-terminators & block regexes, M4 wrapped base64, M5 named entities, and L3 template blur", () => {
+		const settings = defaultStudioSettings();
+
+		// H1: <noembed>, <noframes>, <noscript> RAWTEXT elements cannot hide <meta refresh> or <script> inside fake tag attributes
+		for (const rawTag of ["noembed", "noframes", "noscript"]) {
+			const metaBypass = `<!doctype html><html><body><${rawTag}><a title="</${rawTag}><meta http-equiv='refresh' content='0;url=https://example.com'>">"><script>requestAnimationFrame(()=>{});</script></body></html>`;
+			assert.ok(
+				analyzeGameHtml(metaBypass, settings).findings.some((f) => f.includes("refresh")),
+				`<${rawTag}> must not hide <meta refresh>`,
+			);
+			assert.ok(validateGameHtmlOnServer(metaBypass)?.includes("refresh"));
+			const exp = prepareExportHtml(metaBypass, "clean", settings, [], "en");
+			assert.equal(exp.ok, true);
+			assert.ok(!exp.html.includes("http-equiv='refresh'"));
+
+			const scriptBypass = `<!doctype html><html><body><${rawTag}><a title="</${rawTag}><script>eval('1');fetch('https://example.com')</script>">"></body></html>`;
+			assert.ok(extractJsForAudit(scriptBypass, true).includes("eval("));
+			assert.ok(analyzeGameHtml(scriptBypass, settings).findings.some((f) => f.includes("eval")));
+			assert.ok(analyzeGameHtml(scriptBypass, settings).findings.some((f) => f.includes("network")));
+			assert.equal(prepareExportHtml(scriptBypass, "bad", settings, [], "en").ok, false);
+		}
+		// H1: <plaintext> skips to EOF while still scanning opening tag on* handlers
+		const inertPlaintext = `<!doctype html><html><body><script>requestAnimationFrame(()=>{});</script><plaintext><script>eval('1')</script><meta http-equiv="refresh" content="0;url=https://example.com">`;
+		assert.deepEqual(analyzeGameHtml(inertPlaintext, settings).findings, []);
+		const activePlaintextAttr = `<!doctype html><html><body><plaintext onfocus="eval('1')">inert`;
+		assert.ok(analyzeGameHtml(activePlaintextAttr, settings).findings.some((f) => f.includes("eval")));
+
+		// H2: Bogus comments (`<!x ...>`, `</1 ...>`) terminate at first `>` (not quote-aware)
+		const bogusBang = `<!x a="><script>eval('1');fetch('https://example.com')</script>`;
+		assert.ok(extractJsForAudit(bogusBang, true).includes("eval("));
+		assert.ok(analyzeGameHtml(bogusBang, settings).findings.some((f) => f.includes("eval")));
+		const bogusClose = `</1 a="><script>eval('1')</script>`;
+		assert.ok(extractJsForAudit(bogusClose, true).includes("eval("));
+		assert.ok(analyzeGameHtml(bogusClose, settings).findings.some((f) => f.includes("eval")));
+
+		// H2: Normal opening tags skipped quote-aware in stripHtmlRawSpans & stripMetadataForExport
+		const attrCommentIframe = `<!doctype html><html><body><div title="<!--"><iframe src="https://example.com"></iframe></div><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(attrCommentIframe, settings).findings.some((f) => f.includes("<iframe>")));
+		const attrTextareaIframe = `<!doctype html><html><body><div title="<textarea>"><iframe src="https://example.com"></iframe></div><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(attrTextareaIframe, settings).findings.some((f) => f.includes("<iframe>")));
+		const attrTextareaComment = `<!doctype html><html><body><div title="<textarea>"><!-- private --></div></body></html>`;
+		assert.ok(!stripMetadataForExport(attrTextareaComment).includes("private"));
+		const attrCommentSafe = `<!doctype html><html><body><div title="<!--">keep</div></body></html>`;
+		assert.equal(stripMetadataForExport(attrCommentSafe), attrCommentSafe);
+
+		// H2: on* event handlers on <script>, raw elements, and >26-char event names
+		const rawTextareaHandler = `<!doctype html><html><body><textarea autofocus onfocus="eval('1');fetch('https://example.com')"></textarea><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(rawTextareaHandler, settings).findings.some((f) => f.includes("eval")));
+		const scriptOnError = `<!doctype html><html><body><script src="x.js" onerror="localStorage.setItem('a','b')"></script><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(scriptOnError, settings).findings.some((f) => f.includes("localStorage")));
+		const longHandler = `<!doctype html><html><body><div style="content-visibility:auto" oncontentvisibilityautostatechange="eval('1')">x</div><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(longHandler, settings).findings.some((f) => f.includes("eval")));
+
+		// H2: HTML5 script data double-escaped state (`<!-- <script> ... </script> ... --> </script>`) + Annex B `<!--`
+		const doubleEscaped = `<!doctype html><html><body><script>\n<!-- <script>\n// </script>\neval('1');fetch('https://example.com');\n-->\n</script></body></html>`;
+		assert.ok(extractJsForAudit(doubleEscaped, true).includes("eval("));
+		assert.ok(analyzeGameHtml(doubleEscaped, settings).findings.some((f) => f.includes("eval")));
+		assert.ok(analyzeGameHtml(doubleEscaped, settings).findings.some((f) => f.includes("network")));
+		const annexBOpenBlock = `<!doctype html><html><body><script>\n<!-- <script> /*\n// </script>\neval('1');\n-->\n</script></body></html>`;
+		assert.ok(extractJsForAudit(annexBOpenBlock, true).includes("eval("));
+
+		// H3: ECMAScript LineTerminators (`\r`, `\u2028`, `\u2029`) terminate `//` line comments
+		for (const sep of ["\r", "\u2028", "\u2029"]) {
+			const termHtml = `<script>// c${sep}eval('1');fetch('https://example.com');localStorage.setItem('a','b')</script>`;
+			const extracted = extractJsForAudit(termHtml, true);
+			assert.ok(
+				extracted.includes("eval("),
+				`LineTerminator U+${sep.charCodeAt(0).toString(16)} must end // comment`,
+			);
+			assert.ok(extracted.includes("fetch("));
+			assert.ok(extracted.includes("localStorage"));
+		}
+
+		// H3: Block vs expression `{}` so `{} /"/` and `{} /[/*]/` never desync stripJsComments
+		const blockRegexQuote = `<script>{} /"/; eval('1'); localStorage.setItem('a','b'); //"</script>`;
+		assert.ok(analyzeGameHtml(blockRegexQuote, settings).findings.some((f) => f.includes("eval")));
+		assert.ok(analyzeGameHtml(blockRegexQuote, settings).findings.some((f) => f.includes("localStorage")));
+		const blockRegexComment = `<script>{} /[/*]/; ctx.filter = "blur(8px)"; // */</script>`;
+		assert.ok(analyzeGameHtml(blockRegexComment, settings).findings.some((f) => f.includes("blur")));
+		const ctrlBlockRegex = `<script>if (ok) { a(); } /"/; eval('1'); //"</script>`;
+		assert.ok(analyzeGameHtml(ctrlBlockRegex, settings).findings.some((f) => f.includes("eval")));
+		const fnDeclBlockRegex = `<script>function f() { return 1; } /"/; eval('1'); //"</script>`;
+		assert.ok(analyzeGameHtml(fnDeclBlockRegex, settings).findings.some((f) => f.includes("eval")));
+		const objDivSafe = `<script>const x = { a: 1 } / 2; const y = 4 / 2; eval('1');</script>`;
+		assert.ok(extractJsForAudit(objDivSafe, true).includes("eval("));
+
+		// M4: Line-wrapped base64 SVG & PNG data URIs (plus unquoted space-eating & trailing-after-IEND guards)
+		const wrappedSvgB64 = Buffer.from("<svg><text>SecretChildName</text></svg>")
+			.toString("base64")
+			.replace(/(.{12})/g, "$1\n  ");
+		assert.ok(
+			scanPrivacyLeaks(`<img src="data:image/svg+xml;base64,${wrappedSvgB64}">`, ["SecretChildName"]).length > 0,
+			"Line-wrapped SVG base64 data URI must be fully scanned",
+		);
+		const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const mkChunk = (type: string, data: Buffer) => {
+			const len = Buffer.alloc(4);
+			len.writeUInt32BE(data.byteLength, 0);
+			return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
+		};
+		const ihdr = Buffer.alloc(13);
+		ihdr.writeUInt32BE(8, 0);
+		ihdr.writeUInt32BE(8, 4);
+		const leakPng = Buffer.concat([
+			sig,
+			mkChunk("IHDR", ihdr),
+			mkChunk("tEXt", Buffer.from("Author\0SecretChildName", "latin1")),
+			mkChunk("IEND", Buffer.alloc(0)),
+		]);
+		const wrappedPngB64 = leakPng.toString("base64").replace(/(.{16})/g, "$1\r\n ");
+		assert.ok(
+			scanPrivacyLeaks(`<img src="data:image/png;base64,${wrappedPngB64}">`, ["SecretChildName"]).length > 0,
+			"Line-wrapped PNG data URI with tEXt metadata must be fully scanned",
+		);
+		const cleanPngB64 = Buffer.concat([sig, mkChunk("IHDR", ihdr), mkChunk("IEND", Buffer.alloc(0))]).toString(
+			"base64",
+		);
+		assert.ok(
+			scanPrivacyLeaks(`<img src=data:image/png;base64,${cleanPngB64} SecretChildName>`, ["SecretChildName"])
+				.length > 0,
+			"Unquoted data URI must not swallow following space-separated personal names",
+		);
+		assert.ok(
+			scanPrivacyLeaks(`<img src="data:image/png;base64,${cleanPngB64} SecretChildName">`, ["SecretChildName"])
+				.length > 0,
+			"Quoted PNG data URI must not hide trailing plaintext appended after IEND",
+		);
+
+		// M5: HTML5 ASCII punctuation named entities & whitespace numeric entities in on* handlers
+		const entityEval = `<!doctype html><html><body><img src=x onerror="eval&lpar;1&rpar;"><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(entityEval, settings).findings.some((f) => f.includes("eval")));
+		const entityFetch = `<!doctype html><html><body><img src=x onerror="fetch&lpar;'https://example.com'&rpar;"><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(entityFetch, settings).findings.some((f) => f.includes("network")));
+		const entityCookie = `<!doctype html><html><body><img src=x onerror="document&period;cookie"><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(entityCookie, settings).findings.some((f) => f.includes("document.cookie")));
+		const entityNewline = `<!doctype html><html><body><img src=x onerror="new&NewLine;Function&lpar;'return 1'&rpar;"><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(entityNewline, settings).findings.some((f) => f.includes("eval")));
+		const numNewline = `<!doctype html><html><body><img src=x onerror="eval&#10;(1)"><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		assert.ok(analyzeGameHtml(numNewline, settings).findings.some((f) => f.includes("eval")));
+
+		// L3: Template-literal backticks in PERF_TRAPS[0] (`ctx.filter = \`blur(4px)\``)
+		const tplBlur = `<!doctype html><html><body><canvas id="c"></canvas><script>${"// pad\n".repeat(250)}function draw(ctx){ctx.filter = \`blur(4px)\`; requestAnimationFrame(()=>draw(ctx));}</script></body></html>`;
+		assert.ok(analyzeGameHtml(tplBlur, settings).findings.some((f) => f.includes("blur")));
+		assert.ok(validateGameHtmlOnServer(tplBlur)?.includes("blur"));
+	});
 });

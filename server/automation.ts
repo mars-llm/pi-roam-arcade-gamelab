@@ -8,6 +8,7 @@ import {
 	BACKGROUND_CONTEXT,
 	type Ctx,
 	contribute,
+	type EpochMs,
 	type FacetHost,
 	type PiRoamPrincipal,
 	type SessionId,
@@ -27,6 +28,8 @@ import {
 import {
 	ageBandOf,
 	type ContextResetResult,
+	type GameId,
+	type GameRow,
 	type ModelApplyResult,
 	type OvernightOutcome,
 	type OvernightRunResult,
@@ -232,7 +235,51 @@ const STALE_DISPATCH_MS = 15 * 60_000;
 const STALE_BUSY_HARD_CAP_MS = 30 * 60_000;
 const MAX_RESET_FAILURES_PER_WINDOW = 3;
 
-/** Reconciles stale `"dispatched"` overnight rows (>15 min) AND expired kept `"overnight"` snapshots (>45 min). */
+type GamesStoreReader = {
+	readonly games: {
+		readonly ofRobot: {
+			page: (args: { robot: RobotId }, limit: number, ctx: Ctx) => Promise<{ readonly items: readonly GameRow[] }>;
+		};
+		readonly before: {
+			page: (
+				args: { robot: RobotId; before: EpochMs },
+				limit: number,
+				ctx: Ctx,
+			) => Promise<{ readonly items: readonly GameRow[] }>;
+		};
+	};
+};
+
+/** Looks up specific games for a robot via cursor-paginated `store.games` metadata (no 200-row cap, zero HTML reads). */
+async function lookupRobotGameRows(
+	store: GamesStoreReader,
+	robot: RobotId,
+	needed: ReadonlySet<GameId>,
+	ctx: Ctx,
+): Promise<Map<GameId, GameRow>> {
+	const remaining = new Set(needed);
+	const found = new Map<GameId, GameRow>();
+	let cursor: EpochMs | undefined;
+	for (let round = 0; round < 50 && remaining.size > 0; round++) {
+		const page =
+			cursor === undefined
+				? (await store.games.ofRobot.page({ robot }, 200, ctx)).items
+				: (await store.games.before.page({ robot, before: cursor }, 200, ctx)).items;
+		for (const g of page) {
+			if (remaining.has(g.game)) {
+				found.set(g.game, g);
+				remaining.delete(g.game);
+			}
+		}
+		if (page.length < 200) break;
+		const nextCursor = page.at(-1)!.updatedAt;
+		if (cursor !== undefined && nextCursor >= cursor) break;
+		cursor = nextCursor;
+	}
+	return found;
+}
+
+/** Reconciles stale `"dispatched"` overnight rows (>15 min) AND kept `"overnight"` snapshots promptly once `runKind !== "busy"`. */
 export async function reconcileStaleOvernightRuns(
 	runtime: { readonly value: ServerRuntime },
 	studio: StudioId,
@@ -247,12 +294,22 @@ export async function reconcileStaleOvernightRuns(
 	const pendingUpgrades = (await store.upgrades.ofStudio.page({ studio }, 200, ctx)).items.filter(
 		(u) => u.status === "pending",
 	);
+	const staleGamesByRobot = new Map<RobotId, Set<GameId>>();
+	for (const item of stale) {
+		if (allowedRobots !== undefined && !allowedRobots.has(item.robot)) continue;
+		let set = staleGamesByRobot.get(item.robot);
+		if (set === undefined) {
+			set = new Set();
+			staleGamesByRobot.set(item.robot, set);
+		}
+		set.add(item.game);
+	}
 	const gameMetaByKey = new Map<string, { readonly lastRunOutcome: OvernightOutcome }>();
-	const staleRobots = new Set(stale.map((s) => s.robot));
-	for (const robot of staleRobots) {
-		if (allowedRobots !== undefined && !allowedRobots.has(robot)) continue;
-		const metas = (await store.gameMeta.ofRobot.page({ robot }, 200, ctx)).items;
-		for (const m of metas) gameMetaByKey.set(`${robot}\0${m.game}`, { lastRunOutcome: m.lastRunOutcome });
+	for (const [robot, needed] of staleGamesByRobot) {
+		const rows = await lookupRobotGameRows(store, robot, needed, ctx);
+		for (const [game, row] of rows) {
+			gameMetaByKey.set(`${robot}\0${game}`, { lastRunOutcome: row.lastRunOutcome });
+		}
 	}
 	let reconciled = 0;
 	const now = Date.now();
@@ -270,8 +327,8 @@ export async function reconcileStaleOvernightRuns(
 		}
 		const meta = gameMetaByKey.get(`${item.robot}\0${item.game}`);
 		if (meta === undefined || meta.lastRunOutcome !== "dispatched") {
-			// Expired kept `"overnight"` snapshot (e.g. after busy timeout) with no pending upgrade:
-			// wait if agent is still busy, otherwise atomically restore `beforeHtml` before deleting the snapshot.
+			// Kept `"overnight"` snapshot (e.g. after busy timeout) with no pending upgrade:
+			// preserve while agent is still busy, and reconcile promptly once `runKind !== "busy"`.
 			if (runKind === "busy") continue;
 			const restored = await store.restoreOvernightSnapshot({ robot: item.robot, game: item.game }, ctx);
 			if (restored) reconciled++;
@@ -428,8 +485,8 @@ export async function dispatchOvernightUpgrades(
 							if (state.disposed) return;
 							const st = await root.get(ArcadeStore, {});
 							// Guard ALL watchdog actions on the game STILL being dispatched for this exact windowKey.
-							const curMeta = (await st.gameMeta.ofRobot.page({ robot: r.robot }, 200, root)).items.find(
-								(g) => g.game === meta.game,
+							const curMeta = (await lookupRobotGameRows(st, r.robot, new Set([meta.game]), root)).get(
+								meta.game,
 							);
 							if (
 								curMeta === undefined ||

@@ -1405,6 +1405,439 @@ describe("voice/playback.ts, voice/instant-cache.ts & voice.ts helpers", () => {
 			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
 		}
 	});
+
+	it("watches 'show' for participant role and 'voiceUrl' for viewer role in voice bridge (M2)", async () => {
+		class FakeBridgeSocket extends EventEmitter {
+			readonly OPEN = 1;
+			readyState = 1;
+			closedCalls: Array<{ code?: number; reason?: string }> = [];
+			send() {}
+			close(code?: number, reason?: string) {
+				this.readyState = 3;
+				this.closedCalls.push({ code, reason });
+				this.emit("close");
+			}
+		}
+
+		class OpenUpstreamWs {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readyState = 1;
+			binaryType = "arraybuffer";
+			bufferedAmount = 0;
+			closeCalls = 0;
+			addEventListener() {}
+			send() {}
+			close() {
+				this.closeCalls += 1;
+				this.readyState = 3;
+			}
+		}
+
+		const prevWs = globalThis.WebSocket;
+		(globalThis as { WebSocket: unknown }).WebSocket = OpenUpstreamWs;
+		try {
+			const makeCtx = (person: string) => ({ principal: { kind: "person", person } }) as unknown as Ctx;
+			const makeReq = (robot: string) => ({ params: { workspace: "ws-m2", robot } }) as unknown as HttpRequest;
+			const watched: Array<{ prop: string; ctrl: AbortController }> = [];
+			const sharedDeps = {
+				speechAt: async () => ({ speech: "sp-m2", url: "https://speech.example", token: "tok" }),
+				withToken: async <T>(_speech: unknown, _ctx: Ctx, use: (t: string) => Promise<T>) => use("tok"),
+				resolveSafeOutboundUrl: async (url: string) => url,
+				personName: async () => "Player",
+				abortWhenLost: (_ref: unknown, prop: PropertyKey, ctrl: AbortController) => {
+					watched.push({ prop: String(prop), ctrl });
+				},
+			};
+
+			const ownerSock = new FakeBridgeSocket();
+			await bridge(ownerSock, makeReq("r-m2-owner"), makeCtx("p-m2-owner"), {
+				...sharedDeps,
+				authorize: async () => ({ ref: {} as never, canParticipate: true }),
+			});
+			assert.equal(watched.length, 1);
+			assert.equal(watched[0]!.prop, "show");
+			watched[0]!.ctrl.abort();
+			assert.equal(ownerSock.closedCalls[0]?.code, 1008);
+
+			const viewerSock = new FakeBridgeSocket();
+			await bridge(viewerSock, makeReq("r-m2-viewer"), makeCtx("p-m2-viewer"), {
+				...sharedDeps,
+				authorize: async () => ({ ref: {} as never, canParticipate: false }),
+			});
+			assert.equal(watched.length, 2);
+			assert.equal(watched[1]!.prop, "voiceUrl");
+			viewerSock.close(1000, "done");
+		} finally {
+			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
+		}
+	});
+
+	it("keeps active stream open across keepStreamOpen() when prior buffer ends before new audio arrives", async () => {
+		const scheduledSources: Array<{ onended: (() => void) | null; started: boolean }> = [];
+		class MockAudioContext {
+			state: AudioContextState = "running";
+			onstatechange: (() => void) | null = null;
+			currentTime = 1.0;
+			destination = { connect() {}, disconnect() {} };
+			async resume() {}
+			async close() {
+				this.state = "closed";
+			}
+			createGain() {
+				return {
+					gain: { value: 1, cancelScheduledValues() {}, setValueAtTime() {}, linearRampToValueAtTime() {} },
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createBiquadFilter() {
+				return { type: "highpass", frequency: { value: 0 }, connect() {}, disconnect() {} };
+			}
+			createDynamicsCompressor() {
+				return {
+					threshold: { value: 0 },
+					knee: { value: 0 },
+					ratio: { value: 0 },
+					attack: { value: 0 },
+					release: { value: 0 },
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createScriptProcessor() {
+				return { onaudioprocess: null, connect() {}, disconnect() {} };
+			}
+			createBuffer(_ch: number, frames: number, rate: number) {
+				const data = new Float32Array(frames);
+				return { sampleRate: rate, length: frames, duration: frames / rate, getChannelData: () => data };
+			}
+			createBufferSource() {
+				const src = {
+					buffer: null as unknown,
+					onended: null as (() => void) | null,
+					started: false,
+					connect() {},
+					disconnect() {},
+					start() {
+						src.started = true;
+					},
+					stop() {},
+				};
+				scheduledSources.push(src);
+				return src;
+			}
+		}
+
+		class MockWebSocket {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readonly OPEN = 1;
+			readyState = 1;
+			binaryType = "arraybuffer";
+			onopen: (() => void) | null = null;
+			onmessage: ((ev: { data: string | ArrayBuffer }) => void) | null = null;
+			onerror: (() => void) | null = null;
+			onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+			constructor(_url: string) {
+				queueMicrotask(() => {
+					lastWs = this;
+					wsWaiter?.(this);
+				});
+			}
+			send() {}
+			close() {
+				this.readyState = 3;
+			}
+			emit(msg: unknown) {
+				this.onmessage?.({ data: JSON.stringify(msg) });
+			}
+			emitBinary(frame: Uint8Array) {
+				this.onmessage?.({ data: frame.slice().buffer });
+			}
+		}
+
+		let lastWs: MockWebSocket | undefined;
+		let wsWaiter: ((ws: MockWebSocket) => void) | undefined;
+		const waitWs = () =>
+			lastWs
+				? Promise.resolve(lastWs)
+				: new Promise<MockWebSocket>((resolve) => {
+						wsWaiter = resolve;
+					});
+
+		const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+		const prevWs = globalThis.WebSocket;
+		const prevLoc = (globalThis as { location?: unknown }).location;
+		(globalThis as { AudioContext: unknown }).AudioContext = MockAudioContext;
+		(globalThis as { WebSocket: unknown }).WebSocket = MockWebSocket;
+		(globalThis as { location: unknown }).location = { origin: "https://example.test" };
+		try {
+			// Part 1: Direct SpeechPlayback keepStreamOpen() resolves pending finish and keeps stream alive
+			const speakingEvents: boolean[] = [];
+			const pb = new SpeechPlayback({
+				log: () => {},
+				setMicInputBlockedUntil: () => {},
+				onSpeakingChange: (s) => speakingEvents.push(s),
+				onPlaybackAudio: () => {},
+				onStalled: () => {},
+				onContextState: () => {},
+			});
+			const fillerBuf = { sampleRate: 24000, length: 2400, duration: 0.1 } as AudioBuffer;
+			pb.playInstantFiller(fillerBuf);
+			assert.equal(pb.speaking, true);
+			assert.equal(scheduledSources.length, 1);
+
+			const finishP = pb.finishPcmStream();
+			pb.keepStreamOpen();
+			await finishP;
+			scheduledSources[0]!.onended?.();
+			assert.equal(pb.speaking, true, "stream must stay open after keepStreamOpen() when prior source ends");
+			assert.deepEqual(speakingEvents, [true]);
+
+			pb.pushAudioBuffer({ sampleRate: 24000, length: 2400, duration: 0.1 } as AudioBuffer);
+			assert.equal(scheduledSources.length, 2);
+			assert.equal(scheduledSources[1]!.started, true);
+			const finish2 = pb.finishPcmStream();
+			scheduledSources[1]!.onended?.();
+			await finish2;
+			assert.equal(pb.speaking, false);
+			pb.close();
+
+			// Part 2: VoiceEngine #onTtsStart calls keepStreamOpen() so sentence 1 ending does not drop sentence 2 audio
+			scheduledSources.length = 0;
+			lastWs = undefined;
+			const engine = new VoiceEngine(
+				{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-keep" },
+				() => undefined,
+				() => ({ engine: "supertonic", voice: "supertonic-F2", speed: 1, language: "en" }),
+				() => {},
+				() => true,
+			);
+			engine.startSpeakerOnly();
+			const ws = await waitWs();
+			ws.emit({
+				type: "welcome",
+				room: "p2-arcade-r-keep",
+				you: { id: "p1", name: "Kid", role: "owner", connections: 1, connectionId: "c1" },
+				members: [{ id: "p1", name: "Kid", role: "owner", connections: 1 }],
+				tts: { engine: "supertonic", voice: "supertonic-F1", speed: null, language: "en" },
+				current: null,
+				micSampleRate: 16000,
+			});
+
+			const makeAudioFrame = (id: string) => {
+				const idBytes = [...Buffer.from(id, "ascii")];
+				const headerLen = 2 + idBytes.length;
+				const pad = headerLen & 1 ? [0] : [];
+				return new Uint8Array([AGENT_AUDIO, idBytes.length, ...idBytes, ...pad, ...new Uint8Array(960)]);
+			};
+
+			ws.emit({ type: "tts_start", id: "s0-0", engine: "supertonic", voice: "v1", sampleRate: 24000 });
+			ws.emitBinary(makeAudioFrame("s0-0"));
+			assert.equal(scheduledSources.length, 1);
+			assert.equal(engine.phase, "speaking");
+
+			// Sentence 1 finishes on server while its buffer is still playing -> arms finishPcmStream()
+			ws.emit({ type: "tts_done", id: "s0-0", cancelled: false });
+			// Sentence 2 starts before sentence 1 buffer drains -> must call keepStreamOpen()
+			ws.emit({ type: "tts_start", id: "s0-1", engine: "supertonic", voice: "v1", sampleRate: 24000 });
+			// Sentence 1 buffer ends BEFORE sentence 2 first audio chunk arrives
+			scheduledSources[0]!.onended?.();
+			assert.equal(engine.phase, "speaking", "stream must remain active between tts_start and first audio chunk");
+
+			ws.emitBinary(makeAudioFrame("s0-1"));
+			assert.equal(scheduledSources.length, 2, "new sentence audio must be scheduled instead of dropped");
+			assert.equal(scheduledSources[1]!.started, true);
+
+			ws.emit({ type: "tts_done", id: "s0-1", cancelled: false });
+			scheduledSources[1]!.onended?.();
+			assert.equal(engine.phase, "listening");
+			engine.stop();
+		} finally {
+			(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
+			(globalThis as { location: unknown }).location = prevLoc;
+		}
+	});
+
+	it("cancels playSurpriseReaction() cleanly when stop() fires during resume() or the 220 ms filler timer", async () => {
+		let ctxCreations = 0;
+		let oscillatorCalls = 0;
+		let resumeGate = deferred<void>();
+		class GatedAudioContext {
+			state: AudioContextState = "suspended";
+			onstatechange: (() => void) | null = null;
+			currentTime = 0;
+			destination = { connect() {}, disconnect() {} };
+			constructor() {
+				ctxCreations += 1;
+			}
+			async resume() {
+				await resumeGate.promise;
+				this.state = "running";
+			}
+			async close() {
+				this.state = "closed";
+			}
+			createOscillator() {
+				oscillatorCalls += 1;
+				return {
+					type: "sine",
+					frequency: { setValueAtTime() {} },
+					onended: null,
+					connect() {},
+					disconnect() {},
+					start() {},
+					stop() {},
+				};
+			}
+			createGain() {
+				return {
+					gain: {
+						value: 1,
+						cancelScheduledValues() {},
+						setValueAtTime() {},
+						linearRampToValueAtTime() {},
+						exponentialRampToValueAtTime() {},
+					},
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createBiquadFilter() {
+				return { type: "highpass", frequency: { value: 0 }, connect() {}, disconnect() {} };
+			}
+			createDynamicsCompressor() {
+				return {
+					threshold: { value: 0 },
+					knee: { value: 0 },
+					ratio: { value: 0 },
+					attack: { value: 0 },
+					release: { value: 0 },
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createScriptProcessor() {
+				return { onaudioprocess: null, connect() {}, disconnect() {} };
+			}
+		}
+
+		class StubWebSocket {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readonly OPEN = 1;
+			readyState = 1;
+			binaryType = "arraybuffer";
+			send() {}
+			close() {
+				this.readyState = 3;
+			}
+		}
+
+		const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+		const prevWs = globalThis.WebSocket;
+		const prevLoc = (globalThis as { location?: unknown }).location;
+		const origSetTimeout = globalThis.setTimeout;
+		const origClearTimeout = globalThis.clearTimeout;
+		const timers220: Array<{ fn: () => void; cleared: boolean }> = [];
+		(globalThis as { setTimeout: unknown }).setTimeout = (fn: () => void, ms = 0) => {
+			if (ms === 220) {
+				const entry = { fn, cleared: false };
+				timers220.push(entry);
+				return entry as unknown as ReturnType<typeof setTimeout>;
+			}
+			return origSetTimeout(fn, ms);
+		};
+		(globalThis as { clearTimeout: unknown }).clearTimeout = (id?: ReturnType<typeof setTimeout>) => {
+			const entry = id as unknown as { cleared?: boolean } | undefined;
+			if (entry && typeof entry === "object" && "cleared" in entry) {
+				entry.cleared = true;
+				return;
+			}
+			origClearTimeout(id);
+		};
+		(globalThis as { AudioContext: unknown }).AudioContext = GatedAudioContext;
+		(globalThis as { WebSocket: unknown }).WebSocket = StubWebSocket;
+		(globalThis as { location: unknown }).location = { origin: "https://example.test" };
+		try {
+			let pickCalls = 0;
+			const fakeInstant = {
+				pick: async () => {
+					pickCalls += 1;
+					return undefined;
+				},
+				dropDecoded: () => {},
+				warm: () => {},
+				dispose: () => {},
+			} as unknown as InstantVoiceCache;
+
+			const engine = new VoiceEngine(
+				{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-surprise" },
+				() => undefined,
+				() => ({ engine: "supertonic", voice: "v1", speed: 1, language: "en", instantReactions: true }),
+				() => {},
+				() => true,
+				fakeInstant,
+			);
+
+			const drainAsync = () => new Promise<void>((r) => origSetTimeout(r, 0));
+
+			try {
+				// Case 1: stop() while ctx.resume() is pending -> neither chime nor 220 ms timer nor AudioContext leak occurs
+				engine.playSurpriseReaction();
+				assert.equal(ctxCreations, 1);
+				engine.stop();
+				resumeGate.resolve();
+				await drainAsync();
+				assert.equal(oscillatorCalls, 0, "chime must not play after stop()");
+				assert.equal(timers220.length, 0, "220 ms timer must not be scheduled after stop()");
+				assert.equal(pickCalls, 0);
+				assert.equal(ctxCreations, 1);
+
+				// Case 2: stop() followed immediately by startSpeakerOnly() before stale ctx.resume() resolves
+				resumeGate = deferred<void>();
+				engine.playSurpriseReaction();
+				assert.equal(ctxCreations, 2);
+				engine.stop();
+				engine.startSpeakerOnly();
+				resumeGate.resolve();
+				await drainAsync();
+				assert.equal(oscillatorCalls, 0, "stale ctx.resume() must be rejected by #fillerSeq across restart");
+				assert.equal(timers220.length, 0);
+				engine.stop();
+
+				// Case 3: stop() while 220 ms timer is pending -> timer is cleared AND stale callback is a no-op
+				resumeGate = deferred<void>();
+				resumeGate.resolve();
+				engine.playSurpriseReaction();
+				await drainAsync();
+				assert.equal(timers220.length, 1);
+				engine.stop();
+				assert.equal(timers220[0]!.cleared, true, "stop() must clear #fillerTimer");
+				const ctxCountAtStop = ctxCreations;
+				timers220[0]!.fn();
+				await drainAsync();
+				assert.equal(pickCalls, 0, "stale 220 ms callback must not call #playInstantClip after stop()");
+				assert.equal(ctxCreations, ctxCountAtStop, "must not recreate AudioContext after stop()");
+			} finally {
+				engine.stop();
+			}
+		} finally {
+			(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
+			(globalThis as { location: unknown }).location = prevLoc;
+			globalThis.setTimeout = origSetTimeout;
+			globalThis.clearTimeout = origClearTimeout;
+		}
+	});
 });
 
 describe("lab-route.ts", () => {

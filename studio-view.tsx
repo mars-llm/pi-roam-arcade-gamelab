@@ -3,18 +3,20 @@
 // Generalized N-Lab Arcade Studio view (100% Elanor design tokens, 100% `messages.ts` i18n, zero hardcoded kids!).
 
 import { Button, Card, Chip, Container, Tabs } from "@earendil-works/elanor-react";
-import { PI_WORKSPACE } from "@earendil-works/pi-roam/v1";
+import { PI_WORKSPACE, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import {
 	ArrowBackIcon,
 	ErrorLine,
 	type ThingViewProps,
 	TitleRow,
 	useAction,
+	useLinks,
 	useWorkspace,
 } from "@earendil-works/pi-roam/v1/web";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { LOCALE_SHORT_LABELS, themeLabel } from "./client-utils.ts";
 import { type AuditResult, LabApp, type PipelineSettings, type StudioKind, type StudioSnapshot } from "./contract.ts";
+import { labRoute, tabRoute } from "./lab-route.ts";
 import { SUPPORTED_LOCALES, type SupportedLocale } from "./messages.ts";
 import styles from "./studio.module.css";
 import { useLabMessages } from "./use-lab-messages.ts";
@@ -60,18 +62,20 @@ function loadStudioLang(): SupportedLocale | undefined {
 	return undefined;
 }
 
-export function StudioScreen({ held }: ThingViewProps<typeof StudioKind, typeof STUDIO_VIEW_READ>) {
-	return <StudioContent embedded={false} held={held} />;
+export function StudioScreen({ workspace, held }: ThingViewProps<typeof StudioKind, typeof STUDIO_VIEW_READ>) {
+	return <StudioContent embedded={false} held={held} workspace={workspace} />;
 }
 
 export function StudioContent({
 	held,
+	workspace,
 	embedded = false,
 	defaultLanguage,
 	controlledLocale,
 	onLocaleChange,
 }: {
 	readonly held: StudioHeld;
+	readonly workspace?: WorkspaceId;
 	readonly embedded?: boolean;
 	readonly defaultLanguage?: string;
 	readonly controlledLocale?: SupportedLocale;
@@ -81,8 +85,10 @@ export function StudioContent({
 		embedded ? undefined : loadStudioLang(),
 	);
 	const { t, locale } = useLabMessages(controlledLocale ?? overrideLang ?? defaultLanguage);
+	const links = useLinks();
 	const piHold = useWorkspace(PI_WORKSPACE, PI_INFO_READ);
 	const piWs = piHold.kind === "ready" ? piHold.held.data.info.workspace : undefined;
+	const isHome = workspace !== undefined && piWs !== undefined && workspace === piWs;
 	const action = useAction(held);
 	const overlap = useEffectEvent(action.overlap);
 	const [tab, setTab] = useState<"overview" | "overnight" | "pipeline" | "audits">("overview");
@@ -144,7 +150,7 @@ export function StudioContent({
 	}, [read, held.data.upgrades, held.data.preferences, held.data.audits, snapRetrySeq]);
 
 	const configure = held.can.configure;
-	const manage = held.can.manage;
+	const manage = isHome ? held.can.manage : undefined;
 
 	const validatePipelineDraft = (): { patch: Partial<PipelineSettings> } | { error: string } => {
 		const privacyBlocklist = draft.blocklist
@@ -354,42 +360,46 @@ export function StudioContent({
 												👍 {prefs.map((p) => `${p.tag} (+${p.affinity})`).join(", ")}
 											</div>
 										) : null}
-										{piWs ? (
-											<div className={`${styles.actionsRow} ${styles.cardActions}`}>
-												<Button
-													data-studio-open-lab={lab.workspace}
-													density="compact"
-													hierarchy="secondary"
-													nativeButton={false}
-													render={(props) => (
-														<a
-															{...props}
-															href={`/w/${piWs}/${lab.workspace}/-/~games?app=${encodeURIComponent(LabApp)}`}
-														>
-															{props.children}
-														</a>
-													)}
-												>
-													{t("studioOpenLab")}
-												</Button>
-												<Button
-													data-studio-open-child={lab.workspace}
-													density="compact"
-													hierarchy="secondary"
-													nativeButton={false}
-													render={(props) => (
-														<a
-															{...props}
-															href={`/w/${piWs}/${lab.workspace}/-/~child?app=${encodeURIComponent(LabApp)}`}
-														>
-															{props.children}
-														</a>
-													)}
-												>
-													{t("studioOpenChild")}
-												</Button>
-											</div>
-										) : null}
+										<div className={`${styles.actionsRow} ${styles.cardActions}`}>
+											<Button
+												data-studio-open-lab={lab.workspace}
+												density="compact"
+												hierarchy="secondary"
+												nativeButton={false}
+												render={(props) => (
+													<a
+														{...props}
+														href={links.href(
+															{ kind: "workspace", workspace: lab.workspace },
+															{ kind: "piece", piece: labRoute.format(tabRoute("games")) },
+														)}
+													>
+														{props.children}
+													</a>
+												)}
+											>
+												{t("studioOpenLab")}
+											</Button>
+											<Button
+												data-studio-open-child={lab.workspace}
+												density="compact"
+												hierarchy="secondary"
+												nativeButton={false}
+												render={(props) => (
+													<a
+														{...props}
+														href={links.href(
+															{ kind: "workspace", workspace: lab.workspace },
+															{ kind: "piece", piece: labRoute.format({ kind: "child" }) },
+														)}
+													>
+														{props.children}
+													</a>
+												)}
+											>
+												{t("studioOpenChild")}
+											</Button>
+										</div>
 									</Card>
 								);
 							})}

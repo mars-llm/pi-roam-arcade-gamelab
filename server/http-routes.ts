@@ -22,6 +22,7 @@ import { Http, type HttpRequest, type HttpResponse, ServerRuntime } from "@earen
 import {
 	escapeHtmlText,
 	escapeRegExp,
+	findScriptEnd,
 	findTagEnd,
 	injectDownloadButton,
 	injectIntoHead,
@@ -33,6 +34,7 @@ import {
 	safeLocalAssetRel,
 	scanPrivacyLeaks,
 	skipHtmlComment,
+	skipHtmlTagOrMarkup,
 	skipRawHtmlElement,
 	slugifyGameTitle,
 	stripCspAndRefreshMeta,
@@ -148,25 +150,13 @@ export function replaceExternalScriptTags(
 		if (lower.startsWith("<script", lt) && isTagNameBoundary(lower.charCodeAt(lt + 7))) {
 			const openEnd = findTagEnd(html, lt);
 			if (openEnd < 0) break;
-			let search = openEnd + 1;
-			let closeIdx = -1;
-			let closeGt = -1;
-			while (search < n) {
-				const idx = lower.indexOf("</script", search);
-				if (idx < 0) break;
-				if (isTagNameBoundary(lower.charCodeAt(idx + 8))) {
-					closeIdx = idx;
-					closeGt = html.indexOf(">", idx + 8);
-					break;
-				}
-				search = idx + 8;
-			}
-			if (closeIdx < 0 || closeGt < 0) break;
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1);
+			if (scriptEnd === null) break;
 			const openTag = html.slice(lt, openEnd + 1);
 			const src = readTagAttr(openTag, "src");
 			if (src !== null && matchSrc(src)) {
 				let wsOnly = true;
-				for (let k = openEnd + 1; k < closeIdx; k++) {
+				for (let k = openEnd + 1; k < scriptEnd.closeStart; k++) {
 					if (!isHtmlAsciiSpace(html.charCodeAt(k))) {
 						wsOnly = false;
 						break;
@@ -176,23 +166,29 @@ export function replaceExternalScriptTags(
 					if (cachedRepl === null) cachedRepl = buildReplacement();
 					if (maxBytes !== undefined) {
 						const delta =
-							Buffer.byteLength(cachedRepl, "utf8") - Buffer.byteLength(html.slice(lt, closeGt + 1), "utf8");
+							Buffer.byteLength(cachedRepl, "utf8") -
+							Buffer.byteLength(html.slice(lt, scriptEnd.closeEnd), "utf8");
 						if (projectedBytes + delta > maxBytes) {
 							return { html, replaced: 0, overflowed: true };
 						}
 						projectedBytes += delta;
 					}
 					out.push(html.slice(last, lt), cachedRepl);
-					last = closeGt + 1;
+					last = scriptEnd.closeEnd;
 					replaced++;
 				}
 			}
-			pos = closeGt + 1;
+			pos = scriptEnd.closeEnd;
 			continue;
 		}
 		const rawEnd = skipRawHtmlElement(html, lower, lt, "script");
 		if (rawEnd >= 0) {
 			pos = rawEnd;
+			continue;
+		}
+		const tag = skipHtmlTagOrMarkup(html, lt);
+		if (tag !== null) {
+			pos = tag.end;
 			continue;
 		}
 		pos = lt + 1;
@@ -242,7 +238,7 @@ export function replaceElementInner(
 				if (idx < 0) break;
 				if (isTagNameBoundary(lower.charCodeAt(idx + closeNeedle.length))) {
 					closeIdx = idx;
-					closeGt = html.indexOf(">", idx + closeNeedle.length);
+					closeGt = findTagEnd(html, idx);
 					break;
 				}
 				search = idx + closeNeedle.length;
@@ -260,6 +256,11 @@ export function replaceElementInner(
 		const rawEnd = skipRawHtmlElement(html, lower, lt, tagLower);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
+			continue;
+		}
+		const tag = skipHtmlTagOrMarkup(html, lt);
+		if (tag !== null) {
+			pos = tag.end;
 			continue;
 		}
 		pos = lt + 1;

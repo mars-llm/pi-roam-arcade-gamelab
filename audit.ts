@@ -393,7 +393,7 @@ export function slugifyGameTitle(title: string): string {
 export const OFFLINE_CSP_META =
 	"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline' data:; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none';\">";
 
-const HTML_RAW_SKIP_TAGS = ["script", "style", "textarea", "title", "xmp"] as const;
+const HTML_RAW_SKIP_TAGS = ["script", "style", "textarea", "title", "xmp", "noembed", "noframes", "noscript"] as const;
 
 const JS_SCRIPT_MIME_TYPES = new Set([
 	"",
@@ -422,6 +422,119 @@ export function isHtmlAsciiSpace(code: number): boolean {
 
 export function isTagNameBoundary(code: number): boolean {
 	return Number.isNaN(code) || isHtmlAsciiSpace(code) || code === 47 || code === 62;
+}
+
+function isAsciiAlpha(code: number): boolean {
+	return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isScriptStateBoundary(code: number): boolean {
+	return isHtmlAsciiSpace(code) || code === 47 || code === 62;
+}
+
+/**
+ * Linear O(N) HTML5 `<script>` end-tag scanner implementing HTML5 §13.2.5.15–31
+ * (script data, script data escaped, and script data double-escaped states).
+ * `start` must point immediately after the opening `<script ...>` tag's closing `>`.
+ */
+export function findScriptEnd(
+	html: string,
+	lower: string,
+	start: number,
+): { readonly closeStart: number; readonly closeEnd: number } | null {
+	const n = html.length;
+	// 0 = script data, 1 = script data escaped, 2 = script data double escaped
+	let state = 0;
+	let dashes = 0;
+	let i = start;
+
+	while (i < n) {
+		const c = lower.charCodeAt(i);
+		if (state === 0) {
+			if (c === 60) {
+				if (lower.startsWith("<!--", i)) {
+					state = 1;
+					dashes = 2;
+					i += 4;
+					continue;
+				}
+				if (lower.startsWith("</script", i) && isScriptStateBoundary(lower.charCodeAt(i + 8))) {
+					const closeGt = findTagEnd(html, i);
+					if (closeGt < 0) return null;
+					return { closeStart: i, closeEnd: closeGt + 1 };
+				}
+			}
+			i++;
+			continue;
+		}
+		if (c === 45) {
+			dashes = dashes < 2 ? dashes + 1 : 2;
+			i++;
+			continue;
+		}
+		if (c === 62) {
+			if (dashes === 2) {
+				state = 0;
+			}
+			dashes = 0;
+			i++;
+			continue;
+		}
+		if (c === 60) {
+			dashes = 0;
+			if (state === 1) {
+				if (lower.startsWith("</script", i) && isScriptStateBoundary(lower.charCodeAt(i + 8))) {
+					const closeGt = findTagEnd(html, i);
+					if (closeGt < 0) return null;
+					return { closeStart: i, closeEnd: closeGt + 1 };
+				}
+				if (lower.startsWith("<script", i) && isScriptStateBoundary(lower.charCodeAt(i + 7))) {
+					state = 2;
+					i += 8;
+					continue;
+				}
+			} else if (lower.startsWith("</script", i) && isScriptStateBoundary(lower.charCodeAt(i + 8))) {
+				state = 1;
+				i += 9;
+				continue;
+			}
+			i++;
+			continue;
+		}
+		dashes = 0;
+		i++;
+	}
+	return null;
+}
+
+/**
+ * Skips a single HTML start tag (`<tag ...>`), ASCII-alpha end tag (`</tag ...>`), or HTML5 bogus comment / DOCTYPE
+ * (`<!...>`, `<?...>`, non-alpha `</...>`) starting at `lt` (caller must handle `<!--` comments and raw elements first).
+ * Restricts quote-aware `findTagEnd` strictly to ASCII-alpha start/end tags per HTML5 §13.2.5.
+ */
+export function skipHtmlTagOrMarkup(
+	html: string,
+	lt: number,
+): { readonly end: number; readonly isStartTag: boolean; readonly closed: boolean } | null {
+	const nextCode = html.charCodeAt(lt + 1);
+	if (isAsciiAlpha(nextCode)) {
+		const tagEnd = findTagEnd(html, lt);
+		return { end: tagEnd >= 0 ? tagEnd + 1 : html.length, isStartTag: true, closed: tagEnd >= 0 };
+	}
+	if (nextCode === 47) {
+		const afterSlash = html.charCodeAt(lt + 2);
+		if (isAsciiAlpha(afterSlash)) {
+			const tagEnd = findTagEnd(html, lt);
+			return { end: tagEnd >= 0 ? tagEnd + 1 : html.length, isStartTag: false, closed: tagEnd >= 0 };
+		}
+		const gt = html.indexOf(">", lt + 2);
+		return { end: gt >= 0 ? gt + 1 : html.length, isStartTag: false, closed: gt >= 0 };
+	}
+	if (nextCode === 33 || nextCode === 63) {
+		const gt = html.indexOf(">", lt + 2);
+		return { end: gt >= 0 ? gt + 1 : html.length, isStartTag: false, closed: gt >= 0 };
+	}
+	return null;
 }
 
 /** Normalizes a `<script type="...">` attribute value (decoding HTML entities and stripping MIME parameters). */
@@ -593,9 +706,16 @@ export function readTagAttr(openTag: string, targetName: string): string | null 
 	return found;
 }
 
-/** Finds the end (exclusive) of a raw/RCDATA HTML element (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`) starting at `lt`. Returns -1 if not matched. */
+/** Finds the end (exclusive) of a raw/RCDATA/PLAINTEXT HTML element (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`, `<noembed>`, `<noframes>`, `<noscript>`, `<plaintext>`) starting at `lt`. Returns -1 if not matched. */
 export function skipRawHtmlElement(html: string, lower: string, lt: number, exceptTag?: string): number {
 	const n = html.length;
+	if (
+		exceptTag !== "plaintext" &&
+		lower.startsWith("<plaintext", lt) &&
+		isTagNameBoundary(lower.charCodeAt(lt + 10))
+	) {
+		return n;
+	}
 	for (const tag of HTML_RAW_SKIP_TAGS) {
 		if (tag === exceptTag) continue;
 		if (!lower.startsWith(`<${tag}`, lt)) continue;
@@ -603,6 +723,10 @@ export function skipRawHtmlElement(html: string, lower: string, lt: number, exce
 		if (!isTagNameBoundary(after)) continue;
 		const openEnd = findTagEnd(html, lt);
 		if (openEnd < 0) return n;
+		if (tag === "script") {
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1);
+			return scriptEnd !== null ? scriptEnd.closeEnd : n;
+		}
 		const closeNeedle = `</${tag}`;
 		let search = openEnd + 1;
 		while (search < n) {
@@ -610,7 +734,7 @@ export function skipRawHtmlElement(html: string, lower: string, lt: number, exce
 			if (closeIdx < 0) return n;
 			const closeAfter = lower.charCodeAt(closeIdx + closeNeedle.length);
 			if (isTagNameBoundary(closeAfter)) {
-				const closeGt = html.indexOf(">", closeIdx + closeNeedle.length);
+				const closeGt = findTagEnd(html, closeIdx);
 				return closeGt >= 0 ? closeGt + 1 : n;
 			}
 			search = closeIdx + closeNeedle.length;
@@ -680,7 +804,7 @@ export function injectIntoHead(html: string, snippet: string): string {
 	return `${html.slice(0, bomEnd)}<!DOCTYPE html>\n<head>\n${snippet}\n</head>\n${html.slice(bomEnd)}`;
 }
 
-/** Strips HTML comments and `<script>`/`<style>`/`<textarea>`/`<title>`/`<xmp>` spans in linear O(N) time. */
+/** Strips HTML comments and raw/RCDATA/PLAINTEXT element spans in linear O(N) time, skipping normal tags quote-aware. */
 function stripHtmlRawSpans(html: string): string {
 	const n = html.length;
 	const lower = html.toLowerCase();
@@ -705,6 +829,11 @@ function stripHtmlRawSpans(html: string): string {
 			last = rawEnd;
 			continue;
 		}
+		const tag = skipHtmlTagOrMarkup(html, lt);
+		if (tag !== null) {
+			pos = tag.end;
+			continue;
+		}
 		pos = lt + 1;
 	}
 	if (last === 0) return html;
@@ -726,44 +855,148 @@ const JS_REGEX_PREV_KEYWORDS = new Set([
 	"yield",
 	"await",
 	"do",
+	"instanceof",
 ]);
 
+const JS_EXPR_OPEN_KEYWORDS = new Set([
+	"return",
+	"throw",
+	"yield",
+	"await",
+	"of",
+	"in",
+	"typeof",
+	"void",
+	"delete",
+	"new",
+	"instanceof",
+	"default",
+]);
+
+const JS_EXPR_OPEN_PUNCT = new Set([
+	"=",
+	"(",
+	"[",
+	",",
+	"?",
+	"!",
+	"~",
+	"+",
+	"-",
+	"*",
+	"/",
+	"%",
+	"&",
+	"|",
+	"^",
+	"<",
+	">",
+	"${",
+]);
+
+function isJsLineTerminator(code: number): boolean {
+	return code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
+}
+
 /**
- * Single-pass O(N) JS comment (and optional string/regex) stripper that preserves `${...}` template expressions
- * and distinguishes regex literals (`/'/g`) from division (`i++ / 2`).
+ * Single-pass O(N) JS comment (and optional string/regex) stripper that preserves `${...}` template expressions,
+ * terminates line comments & regexes on all ECMAScript LineTerminators (`\n`, `\r`, `\u2028`, `\u2029`),
+ * handles Annex B `<!--` / line-start `-->` comments, and tracks block vs expression `{}` so block-closing `}`
+ * properly allows regex literals (`{} /"/`).
  */
 function stripJsComments(code: string, stripStrings: boolean): string {
 	const n = code.length;
 	const out: string[] = [];
-	const tplBraceDepth: number[] = [];
-	const parenIsCtrl: boolean[] = [];
+	const braceStack: { readonly isBlock: boolean; readonly isTemplate: boolean; readonly savedTernary: number }[] = [];
+	const parenStack: {
+		readonly isCtrl: boolean;
+		readonly fnExpr: boolean;
+		readonly savedTernary: number;
+	}[] = [];
 	let i = 0;
 	let canRegex = true;
 	let lastWord = "";
+	let lastTok = "";
+	let atLineStart = true;
+	let sawNewline = false;
+	let ternaryDepth = 0;
+	let prevWasTernaryColon = false;
+	let awaitingFnParen: "expr" | "decl" | null = null;
+	let awaitingClassBrace: { readonly isExpr: boolean; readonly parenDepth: number } | null = null;
+	let lastClosedParenFnExpr = false;
+	let wasExprBeforeAsync = false;
+
+	const isExpressionStart = (tok: string, word: string, newlineSince: boolean): boolean => {
+		if (tok === ":") {
+			return prevWasTernaryColon || braceStack.at(-1)?.isBlock === false;
+		}
+		if (JS_EXPR_OPEN_PUNCT.has(tok)) return true;
+		if (word !== "" && JS_EXPR_OPEN_KEYWORDS.has(word)) {
+			if ((word === "return" || word === "yield") && newlineSince) return false;
+			return true;
+		}
+		return false;
+	};
+
+	const skipLineComment = (startAt: number) => {
+		let j = startAt;
+		while (j < n && !isJsLineTerminator(code.charCodeAt(j))) j++;
+		if (j >= n) {
+			out.push(" ");
+			i = n;
+			return;
+		}
+		out.push(" \n");
+		i = code.charCodeAt(j) === 13 && code.charCodeAt(j + 1) === 10 ? j + 2 : j + 1;
+		atLineStart = true;
+		sawNewline = true;
+	};
 
 	const scanTemplateChunk = () => {
 		while (i < n) {
 			const ch = code.charCodeAt(i);
 			if (ch === 92 && i + 1 < n) {
-				if (!stripStrings) out.push(code[i]!, code[i + 1]!);
-				i += 2;
+				if (code.charCodeAt(i + 1) === 13 && code.charCodeAt(i + 2) === 10) {
+					if (!stripStrings) out.push("\\\r\n");
+					else out.push("\n");
+					i += 3;
+				} else {
+					if (!stripStrings) out.push(code[i]!, code[i + 1]!);
+					else if (isJsLineTerminator(code.charCodeAt(i + 1))) out.push("\n");
+					i += 2;
+				}
 				continue;
 			}
 			if (ch === 96) {
 				out.push(stripStrings ? '"' : "`");
 				i++;
 				canRegex = false;
+				lastWord = "";
+				lastTok = "str";
+				atLineStart = false;
+				sawNewline = false;
+				prevWasTernaryColon = false;
 				return;
 			}
 			if (ch === 36 && i + 1 < n && code.charCodeAt(i + 1) === 123) {
 				out.push(stripStrings ? " " : "${");
-				tplBraceDepth.push(0);
+				braceStack.push({ isBlock: false, isTemplate: true, savedTernary: ternaryDepth });
+				ternaryDepth = 0;
 				i += 2;
 				canRegex = true;
+				lastWord = "";
+				lastTok = "${";
+				atLineStart = false;
+				sawNewline = false;
+				prevWasTernaryColon = false;
 				return;
 			}
-			if (ch === 10) out.push("\n");
-			else if (!stripStrings) out.push(code[i]!);
+			if (isJsLineTerminator(ch)) {
+				out.push("\n");
+				i += ch === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
+				continue;
+			}
+			if (!stripStrings) out.push(code[i]!);
 			i++;
 		}
 	};
@@ -772,13 +1005,17 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 		const c = code.charCodeAt(i);
 		// Line comment `//`
 		if (c === 47 && i + 1 < n && code.charCodeAt(i + 1) === 47) {
-			const nl = code.indexOf("\n", i + 2);
-			if (nl < 0) {
-				out.push(" ");
-				break;
-			}
-			out.push(" \n");
-			i = nl + 1;
+			skipLineComment(i + 2);
+			continue;
+		}
+		// Annex B HTML-like open comment `<!--`
+		if (c === 60 && code.startsWith("<!--", i)) {
+			skipLineComment(i + 4);
+			continue;
+		}
+		// Annex B HTML-like close comment `-->` at start of line
+		if (atLineStart && c === 45 && code.startsWith("-->", i)) {
+			skipLineComment(i + 3);
 			continue;
 		}
 		// Block comment `/* ... */`
@@ -787,9 +1024,28 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			const stop = end >= 0 ? end + 2 : n;
 			out.push(" ");
 			for (let k = i + 2; k < stop; k++) {
-				if (code.charCodeAt(k) === 10) out.push("\n");
+				const kc = code.charCodeAt(k);
+				if (isJsLineTerminator(kc)) {
+					out.push("\n");
+					atLineStart = true;
+					sawNewline = true;
+					if (kc === 13 && k + 1 < stop && code.charCodeAt(k + 1) === 10) k++;
+				}
 			}
 			i = stop;
+			continue;
+		}
+		// Whitespace (including Unicode LineTerminators `\u2028` / `\u2029`)
+		if (c <= 32 || c === 0x2028 || c === 0x2029 || c === 0x00a0 || c === 0xfeff) {
+			if (isJsLineTerminator(c)) {
+				out.push("\n");
+				atLineStart = true;
+				sawNewline = true;
+				i += c === 13 && code.charCodeAt(i + 1) === 10 ? 2 : 1;
+			} else {
+				out.push(code[i]!);
+				i++;
+			}
 			continue;
 		}
 		// Single or double quoted string
@@ -799,24 +1055,34 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			while (i < n) {
 				const sc = code.charCodeAt(i);
 				if (sc === 92 && i + 1 < n) {
-					i += 2;
+					if (code.charCodeAt(i + 1) === 13 && code.charCodeAt(i + 2) === 10) i += 3;
+					else i += 2;
 					continue;
 				}
 				if (sc === c) {
 					i++;
 					break;
 				}
-				if (sc === 10) break;
+				if (sc === 10 || sc === 13) break;
 				i++;
 			}
 			out.push(stripStrings ? '""' : code.slice(start, i));
 			canRegex = false;
+			lastWord = "";
+			lastTok = "str";
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			lastClosedParenFnExpr = false;
 			continue;
 		}
 		// Template literal
 		if (c === 96) {
 			out.push(stripStrings ? '"' : "`");
 			i++;
+			awaitingFnParen = null;
+			lastClosedParenFnExpr = false;
 			scanTemplateChunk();
 			continue;
 		}
@@ -828,6 +1094,7 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			while (i < n) {
 				const rc = code.charCodeAt(i);
 				if (rc === 92 && i + 1 < n) {
+					if (isJsLineTerminator(code.charCodeAt(i + 1))) break;
 					i += 2;
 					continue;
 				}
@@ -837,30 +1104,71 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 					i++;
 					while (i < n && /[a-z]/i.test(code[i]!)) i++;
 					break;
-				} else if (rc === 10) {
+				} else if (isJsLineTerminator(rc)) {
 					break;
 				}
 				i++;
 			}
 			out.push(stripStrings ? " / / " : code.slice(start, i));
 			canRegex = false;
+			lastWord = "";
+			lastTok = "regex";
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			lastClosedParenFnExpr = false;
 			continue;
 		}
-		// Track `{` / `}` inside `${...}` template expressions
-		if (tplBraceDepth.length > 0) {
-			if (c === 123) {
-				tplBraceDepth[tplBraceDepth.length - 1]!++;
-			} else if (c === 125) {
-				const top = tplBraceDepth[tplBraceDepth.length - 1]!;
-				if (top === 0) {
-					tplBraceDepth.pop();
-					out.push(stripStrings ? " " : "}");
-					i++;
-					scanTemplateChunk();
-					continue;
-				}
-				tplBraceDepth[tplBraceDepth.length - 1] = top - 1;
+		// Opening `{`: track block vs expression so block-closing `}` sets `canRegex = true`
+		if (c === 123) {
+			let isBlock = true;
+			if (awaitingClassBrace !== null && parenStack.length === awaitingClassBrace.parenDepth) {
+				isBlock = !awaitingClassBrace.isExpr;
+				awaitingClassBrace = null;
+			} else if (lastTok === ")" && lastClosedParenFnExpr) {
+				isBlock = false;
+			} else if (isExpressionStart(lastTok, lastWord, sawNewline)) {
+				isBlock = false;
 			}
+			braceStack.push({ isBlock, isTemplate: false, savedTernary: ternaryDepth });
+			ternaryDepth = 0;
+			out.push("{");
+			i++;
+			canRegex = true;
+			lastWord = "";
+			lastTok = "{";
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			lastClosedParenFnExpr = false;
+			continue;
+		}
+		// Closing `}`: resume template literal if closing `${...}`, otherwise restore regex state from block vs expression
+		if (c === 125) {
+			const popped = braceStack.pop();
+			if (popped !== undefined) ternaryDepth = popped.savedTernary;
+			if (popped?.isTemplate) {
+				out.push(stripStrings ? " " : "}");
+				i++;
+				awaitingFnParen = null;
+				lastClosedParenFnExpr = false;
+				scanTemplateChunk();
+				continue;
+			}
+			out.push("}");
+			i++;
+			canRegex = popped === undefined ? true : popped.isBlock;
+			lastWord = "";
+			lastTok = "}";
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			awaitingClassBrace = null;
+			lastClosedParenFnExpr = false;
+			continue;
 		}
 		// Identifier / keyword
 		if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36) {
@@ -876,8 +1184,31 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			}
 			const word = code.slice(start, i);
 			out.push(word);
+			if (word === "async") {
+				wasExprBeforeAsync = isExpressionStart(lastTok, lastWord, sawNewline);
+				awaitingFnParen = null;
+			} else if (word === "function") {
+				const isExpr =
+					lastWord === "async" && !sawNewline
+						? wasExprBeforeAsync
+						: isExpressionStart(lastTok, lastWord, sawNewline);
+				awaitingFnParen = isExpr ? "expr" : "decl";
+			} else if (word === "class" && lastTok !== "." && lastTok !== "?.") {
+				const isExpr = isExpressionStart(lastTok, lastWord, sawNewline);
+				awaitingClassBrace = { isExpr, parenDepth: parenStack.length };
+				awaitingFnParen = null;
+			} else if (awaitingFnParen !== null) {
+				// Keep awaitingFnParen across optional function name identifier (`function foo(...)`)
+			} else {
+				awaitingFnParen = null;
+			}
 			lastWord = word;
+			lastTok = "id";
 			canRegex = JS_REGEX_PREV_KEYWORDS.has(word);
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			lastClosedParenFnExpr = false;
 			continue;
 		}
 		// Number
@@ -894,13 +1225,13 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			}
 			out.push(code.slice(start, i));
 			lastWord = "";
+			lastTok = "num";
 			canRegex = false;
-			continue;
-		}
-		// Whitespace
-		if (c <= 32) {
-			out.push(code[i]!);
-			i++;
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			lastClosedParenFnExpr = false;
 			continue;
 		}
 		// `++` / `--` do not permit a regex immediately after (e.g. `i++ / 2` is division)
@@ -908,36 +1239,104 @@ function stripJsComments(code: string, stripStrings: boolean): string {
 			out.push(code[i]!, code[i + 1]!);
 			i += 2;
 			lastWord = "";
+			lastTok = c === 43 ? "++" : "--";
 			canRegex = false;
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			lastClosedParenFnExpr = false;
 			continue;
 		}
-		// `=>` allows a regex immediately after
+		// `=>` allows a regex immediately after (and `{` after `=>` is a function body block)
 		if (c === 61 && code.charCodeAt(i + 1) === 62) {
 			out.push("=>");
 			i += 2;
 			lastWord = "";
+			lastTok = "=>";
 			canRegex = true;
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			lastClosedParenFnExpr = false;
+			continue;
+		}
+		// `?.` and `??` are NOT ternary `?`
+		if (c === 63 && (code.charCodeAt(i + 1) === 46 || code.charCodeAt(i + 1) === 63)) {
+			const two = code.slice(i, i + 2);
+			out.push(two);
+			i += 2;
+			lastWord = "";
+			lastTok = two === "??" ? "?" : "?.";
+			canRegex = two === "??";
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
+			lastClosedParenFnExpr = false;
 			continue;
 		}
 		if (c === 40) {
-			parenIsCtrl.push(lastWord === "if" || lastWord === "while" || lastWord === "for" || lastWord === "with");
+			parenStack.push({
+				isCtrl: lastWord === "if" || lastWord === "while" || lastWord === "for" || lastWord === "with",
+				fnExpr: awaitingFnParen === "expr",
+				savedTernary: ternaryDepth,
+			});
+			ternaryDepth = 0;
+			awaitingFnParen = null;
 			out.push("(");
 			lastWord = "";
+			lastTok = "(";
 			canRegex = true;
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			lastClosedParenFnExpr = false;
 			i++;
 			continue;
 		}
 		if (c === 41) {
-			const wasCtrl = parenIsCtrl.pop() === true;
+			const popped = parenStack.pop();
+			if (popped !== undefined) ternaryDepth = popped.savedTernary;
 			out.push(")");
 			lastWord = "";
-			canRegex = wasCtrl;
+			lastTok = ")";
+			canRegex = popped?.isCtrl === true;
+			lastClosedParenFnExpr = popped?.fnExpr === true;
+			atLineStart = false;
+			sawNewline = false;
+			prevWasTernaryColon = false;
+			awaitingFnParen = null;
 			i++;
 			continue;
 		}
-		out.push(code[i]!);
+		const ch = code[i]!;
+		out.push(ch);
+		if (ch === "?") {
+			ternaryDepth++;
+			prevWasTernaryColon = false;
+		} else if (ch === ":") {
+			if (ternaryDepth > 0) {
+				ternaryDepth--;
+				prevWasTernaryColon = true;
+			} else {
+				prevWasTernaryColon = false;
+			}
+		} else {
+			prevWasTernaryColon = false;
+		}
+		if (ch === ";") {
+			awaitingClassBrace = null;
+			ternaryDepth = 0;
+		}
+		if (ch !== "*") awaitingFnParen = null;
 		lastWord = "";
+		lastTok = ch;
 		canRegex = c !== 93 && c !== 125;
+		atLineStart = false;
+		sawNewline = false;
+		lastClosedParenFnExpr = false;
 		i++;
 	}
 	return out.join("");
@@ -950,6 +1349,15 @@ export function extractJsForAudit(html: string, stripStrings: boolean): string {
 	const chunks: string[] = [];
 	let sawHtmlTag = false;
 	let pos = 0;
+
+	const extractEventHandlers = (openTag: string) => {
+		forEachTagAttr(openTag, (name, value) => {
+			if (name.length >= 4 && name.startsWith("on") && /^on[a-z]+$/.test(name) && value) {
+				chunks.push(stripJsComments(decodeBasicHtmlEntities(value), stripStrings));
+			}
+			return false;
+		});
+	};
 
 	while (pos < n) {
 		const lt = html.indexOf("<", pos);
@@ -966,58 +1374,38 @@ export function extractJsForAudit(html: string, stripStrings: boolean): string {
 			const openEnd = findTagEnd(html, lt);
 			if (openEnd < 0) break;
 			const openTag = html.slice(lt, openEnd + 1);
-			let search = openEnd + 1;
-			let closeIdx = -1;
-			let closeGt = -1;
-			while (search < n) {
-				const idx = lower.indexOf("</script", search);
-				if (idx < 0) break;
-				if (isTagNameBoundary(lower.charCodeAt(idx + 8))) {
-					closeIdx = idx;
-					closeGt = html.indexOf(">", idx + 8);
-					break;
-				}
-				search = idx + 8;
-			}
+			extractEventHandlers(openTag);
+			const scriptEnd = findScriptEnd(html, lower, openEnd + 1);
 			const srcAttr = readTagAttr(openTag, "src");
 			const hasExternalSrc = srcAttr !== null && srcAttr.trim() !== "";
 			const rawType = parseScriptType(readTagAttr(openTag, "type"));
 			const isJsType = isExecutableScriptType(rawType);
 			if (!hasExternalSrc && isJsType) {
-				const body = closeIdx >= 0 ? html.slice(openEnd + 1, closeIdx) : html.slice(openEnd + 1);
+				const body = scriptEnd !== null ? html.slice(openEnd + 1, scriptEnd.closeStart) : html.slice(openEnd + 1);
 				chunks.push(stripJsComments(body, stripStrings));
 			}
-			if (closeGt < 0) break;
-			pos = closeGt + 1;
+			if (scriptEnd === null) break;
+			pos = scriptEnd.closeEnd;
 			continue;
 		}
 		const rawEnd = skipRawHtmlElement(html, lower, lt, "script");
 		if (rawEnd >= 0) {
 			sawHtmlTag = true;
+			const rawOpenEnd = findTagEnd(html, lt);
+			if (rawOpenEnd >= 0) {
+				extractEventHandlers(html.slice(lt, rawOpenEnd + 1));
+			}
 			pos = rawEnd;
 			continue;
 		}
-		const nextCode = html.charCodeAt(lt + 1);
-		if (
-			(nextCode >= 65 && nextCode <= 90) ||
-			(nextCode >= 97 && nextCode <= 122) ||
-			nextCode === 47 ||
-			nextCode === 33
-		) {
+		const tag = skipHtmlTagOrMarkup(html, lt);
+		if (tag !== null) {
 			sawHtmlTag = true;
-			const tagEnd = findTagEnd(html, lt);
-			if (tagEnd < 0) break;
-			// Inspect inline `on*` event handler attributes (quoted AND unquoted) on non-script HTML elements
-			if (nextCode !== 47 && nextCode !== 33) {
-				const tagText = html.slice(lt, tagEnd + 1);
-				forEachTagAttr(tagText, (name, value) => {
-					if (name.length >= 4 && name.length <= 26 && name.startsWith("on") && /^on[a-z]+$/.test(name) && value) {
-						chunks.push(stripJsComments(decodeBasicHtmlEntities(value), stripStrings));
-					}
-					return false;
-				});
+			if (!tag.closed) break;
+			if (tag.isStartTag) {
+				extractEventHandlers(html.slice(lt, tag.end));
 			}
-			pos = tagEnd + 1;
+			pos = tag.end;
 			continue;
 		}
 		pos = lt + 1;
@@ -1093,11 +1481,10 @@ export function forEachMetaTag(
 			pos = gt + 1;
 			continue;
 		}
-		const nextCode = html.charCodeAt(lt + 1);
-		if ((nextCode >= 65 && nextCode <= 90) || (nextCode >= 97 && nextCode <= 122)) {
-			const gt = findTagEnd(html, lt);
-			if (gt < 0) break;
-			pos = gt + 1;
+		const tag = skipHtmlTagOrMarkup(html, lt);
+		if (tag !== null) {
+			if (!tag.closed) break;
+			pos = tag.end;
 			continue;
 		}
 		pos = lt + 1;
@@ -1150,7 +1537,7 @@ export function matchesSandboxTrap(
 
 export const PERF_TRAPS: readonly { readonly re: RegExp; readonly msg: string }[] = [
 	{
-		re: /ctx\.filter\s*=\s*["'][^"']{0,120}blur/i,
+		re: /ctx\.filter\s*=\s*["'`][^"'`]{0,120}blur/i,
 		msg: "Uses ctx.filter blur() which causes frame drops on Chromebooks.",
 	},
 	{
@@ -1249,13 +1636,18 @@ const PRIVACY_PATTERNS: readonly { readonly re: RegExp; readonly msg: string }[]
 
 // Only redact genuinely binary media base64 blobs whose decoded magic header matches real image/audio/font bytes.
 const DATA_URI_PARAMS = `(?:;\\s*[a-z0-9_-]{1,32}=(?:[a-z0-9._+-]{1,64}|"[^"\\\\]{0,64}"|'[^'\\\\]{0,64}')){0,4}`;
+// Linear O(N) base64 capture allowing bounded ASCII whitespace (disjoint char classes -> zero backtracking).
+const B64_WITH_WS_CAPTURE = `([A-Za-z0-9+/]+(?:[\\t\\n\\r ]{1,64}[A-Za-z0-9+/]+)*(?:[\\t\\n\\r ]{0,64}=){0,2})`;
 const SAFE_BINARY_DATA_URI_RE = new RegExp(
-	`data:(?:image\\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon)|audio\\/[a-z0-9.+-]{1,32}|font\\/[a-z0-9.+-]{1,32}|application\\/octet-stream)${DATA_URI_PARAMS};\\s*base64,([A-Za-z0-9+/=]+)`,
+	`data:(?:image\\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon)|audio\\/[a-z0-9.+-]{1,32}|font\\/[a-z0-9.+-]{1,32}|application\\/octet-stream)${DATA_URI_PARAMS};\\s*base64,${B64_WITH_WS_CAPTURE}`,
 	"gi",
 );
 const TEXTUAL_MIME =
 	"(?:image\\/svg\\+xml|text\\/[a-z0-9.+-]{1,32}|application\\/(?:javascript|ecmascript|x-javascript|json|xml|xhtml\\+xml|[a-z0-9.+-]{1,24}\\+(?:xml|json)))";
-const TEXTUAL_DATA_URI_RE = new RegExp(`data:${TEXTUAL_MIME}${DATA_URI_PARAMS};\\s*base64,([A-Za-z0-9+/=]+)`, "gi");
+const TEXTUAL_DATA_URI_RE = new RegExp(
+	`data:${TEXTUAL_MIME}${DATA_URI_PARAMS};\\s*base64,${B64_WITH_WS_CAPTURE}`,
+	"gi",
+);
 const URLENC_TEXTUAL_DATA_URI_RE = new RegExp(`data:${TEXTUAL_MIME}${DATA_URI_PARAMS},([^"'\`\\s<>]+)`, "gi");
 
 function isPngSignature(bytes: Uint8Array): boolean {
@@ -1273,13 +1665,14 @@ function isPngSignature(bytes: Uint8Array): boolean {
 }
 
 /** Extracts text metadata from PNG `tEXt` and `iTXt` chunks without external dependencies (browser-bundle safe). */
-function extractPngTextChunks(pngBytes: Uint8Array): string[] {
-	if (!isPngSignature(pngBytes)) return [];
+function extractPngTextChunks(pngBytes: Uint8Array): { readonly texts: string[]; readonly endOffset: number } {
+	if (!isPngSignature(pngBytes)) return { texts: [], endOffset: pngBytes.byteLength };
 	const texts: string[] = [];
 	const view = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
 	const utf8 = new TextDecoder("utf-8", { fatal: false });
 	const latin1 = new TextDecoder("iso-8859-1");
 	let offset = 8;
+	let endOffset = pngBytes.byteLength;
 	while (offset + 12 <= pngBytes.byteLength) {
 		const len = view.getUint32(offset, false);
 		const t0 = pngBytes[offset + 4]!;
@@ -1312,11 +1705,12 @@ function extractPngTextChunks(pngBytes: Uint8Array): string[] {
 			}
 		} else if (t0 === 0x49 && t1 === 0x45 && t2 === 0x4e && t3 === 0x44) {
 			// `IEND`
+			endOffset = dataEnd + 4;
 			break;
 		}
 		offset = dataEnd + 4;
 	}
-	return texts;
+	return { texts, endOffset };
 }
 
 function hasValidBinaryMediaMagic(bytes: Uint8Array): boolean {
@@ -1382,26 +1776,76 @@ const NAMED_ENTITIES: Readonly<Record<string, string>> = {
 	oacute: "ó",
 	uacute: "ú",
 	ntilde: "ñ",
-	apos: "'",
+	Tab: "\t",
+	NewLine: "\n",
+	nbsp: "\u00a0",
+	NonBreakingSpace: "\u00a0",
+	excl: "!",
 	quot: '"',
+	QUOT: '"',
+	num: "#",
+	dollar: "$",
+	percnt: "%",
 	amp: "&",
+	AMP: "&",
+	apos: "'",
+	lpar: "(",
+	rpar: ")",
+	ast: "*",
+	plus: "+",
+	comma: ",",
+	period: ".",
+	sol: "/",
+	colon: ":",
+	semi: ";",
+	lt: "<",
+	LT: "<",
+	equals: "=",
+	gt: ">",
+	GT: ">",
+	quest: "?",
+	commat: "@",
+	lsqb: "[",
+	lbrack: "[",
+	bsol: "\\",
+	rsqb: "]",
+	rbrack: "]",
+	Hat: "^",
+	lowbar: "_",
+	grave: "`",
+	DiacriticalGrave: "`",
+	lcub: "{",
+	lbrace: "{",
+	verbar: "|",
+	vert: "|",
+	VerticalLine: "|",
+	rcub: "}",
+	rbrace: "}",
 	shy: "",
 	zwnj: "",
 	zwj: "",
 	lrm: "",
 	rlm: "",
+	ZeroWidthSpace: "",
+	NegativeVeryThinSpace: "",
+	NegativeThinSpace: "",
+	NegativeMediumSpace: "",
+	NegativeThickSpace: "",
+	NoBreak: "",
 };
 
 function decodeBasicHtmlEntities(input: string): string {
-	return input.replace(/&(?:#0*(\d{1,7})|#x0*([0-9a-f]{1,6})|([a-zA-Z]{2,8}));?/g, (m, dec, hex, name) => {
+	return input.replace(/&(?:#0*(\d{1,7})|#x0*([0-9a-f]{1,6})|([a-zA-Z]{2,22}));?/g, (m, dec, hex, name) => {
 		if (dec) {
 			const cp = Number.parseInt(dec, 10);
 			if (cp === 173) return "";
+			if (cp === 9 || cp === 10 || cp === 12 || cp === 13) return String.fromCodePoint(cp);
 			return cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
 		}
 		if (hex) {
 			const cp = Number.parseInt(hex, 16);
 			if (cp === 0xad) return "";
+			if (cp === 9 || cp === 10 || cp === 12 || cp === 13) return String.fromCodePoint(cp);
 			return cp >= 32 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
 		}
 		return name && Object.hasOwn(NAMED_ENTITIES, name) ? NAMED_ENTITIES[name]! : m;
@@ -1455,10 +1899,18 @@ export function scanPrivacyLeaks(
 	// Decode textual/SVG/JS/JSON/XML base64 and percent-encoded data URIs; only redact binary blobs with valid media magic headers.
 	const decodedTextUris: string[] = [];
 	const withDecodedText = html
-		.replace(TEXTUAL_DATA_URI_RE, (_m, b64: string) => {
+		.replace(TEXTUAL_DATA_URI_RE, (_m, b64: string, offset: number, src: string) => {
+			const cleanB64 = b64.replace(/[\t\n\r ]+/g, "");
 			try {
-				decodedTextUris.push(Buffer.from(b64, "base64").toString("utf8"));
+				decodedTextUris.push(Buffer.from(cleanB64, "base64").toString("utf8"));
 			} catch {}
+			// If unquoted and whitespace-separated, preserve trailing tokens after first space so plain text cannot be swallowed.
+			const prev = offset > 0 ? src[offset - 1] : "";
+			const isQuoted = prev === '"' || prev === "'" || prev === "`";
+			const wsIdx = b64.search(/[\t\n\r ]/);
+			if (!isQuoted && wsIdx >= 0) {
+				return `data:textual;base64,SCANNED${b64.slice(wsIdx)}`;
+			}
 			return "data:textual;base64,SCANNED";
 		})
 		.replace(URLENC_TEXTUAL_DATA_URI_RE, (_m, payload: string) => {
@@ -1469,21 +1921,36 @@ export function scanPrivacyLeaks(
 			}
 			return "data:textual,SCANNED";
 		});
-	const stripped = withDecodedText.replace(SAFE_BINARY_DATA_URI_RE, (_m, b64: string) => {
+	const stripped = withDecodedText.replace(SAFE_BINARY_DATA_URI_RE, (_m, b64: string, offset: number, src: string) => {
+		const prev = offset > 0 ? src[offset - 1] : "";
+		const isQuoted = prev === '"' || prev === "'" || prev === "`";
+		const wsIdx = b64.search(/[\t\n\r ]/);
+		// In unquoted HTML/prose, ASCII whitespace terminates the data URI; never redact trailing space-separated text!
+		const activeB64 = !isQuoted && wsIdx >= 0 ? b64.slice(0, wsIdx) : b64;
+		const unquotedTail = !isQuoted && wsIdx >= 0 ? b64.slice(wsIdx) : "";
+		const cleanB64 = activeB64.replace(/[\t\n\r ]+/g, "");
 		try {
-			const headBytes = Buffer.from(b64.slice(0, 24), "base64");
+			const headBytes = Buffer.from(cleanB64.slice(0, 24), "base64");
 			if (hasValidBinaryMediaMagic(headBytes)) {
 				if (isPngSignature(headBytes)) {
-					const pngBytes = Buffer.from(b64, "base64");
-					for (const chunkText of extractPngTextChunks(pngBytes)) {
+					const pngBytes = Buffer.from(cleanB64, "base64");
+					const { texts, endOffset } = extractPngTextChunks(pngBytes);
+					for (const chunkText of texts) {
 						if (chunkText.trim()) decodedTextUris.push(chunkText);
 					}
+					if (endOffset < pngBytes.byteLength) {
+						const iendB64Chars = Math.floor((endOffset * 4) / 3);
+						const trailingRaw = cleanB64.slice(iendB64Chars);
+						if (trailingRaw.trim()) decodedTextUris.push(trailingRaw);
+						const trailingUtf8 = new TextDecoder("utf-8", { fatal: false }).decode(pngBytes.subarray(endOffset));
+						if (trailingUtf8.trim()) decodedTextUris.push(trailingUtf8);
+					}
 				}
-				return "data:binary;base64,REDACTED";
+				return `data:binary;base64,REDACTED${unquotedTail}`;
 			}
-			decodedTextUris.push(Buffer.from(b64, "base64").toString("utf8"));
+			decodedTextUris.push(Buffer.from(cleanB64, "base64").toString("utf8"));
 		} catch {}
-		return "data:binary;base64,SCANNED";
+		return `data:binary;base64,SCANNED${unquotedTail}`;
 	});
 	const combined = decodedTextUris.length > 0 ? `${stripped}\n${decodedTextUris.join("\n")}` : stripped;
 	let text = combined;
@@ -1548,7 +2015,7 @@ export function scanPrivacyLeaks(
 
 /** Strips HTML comments outside raw spans (linear O(N) incl. `<!-->`, `<!--->`, `--!>`) and author/generator/creator/refresh meta tags. */
 export function stripMetadataForExport(html: string): string {
-	// Linear O(N) HTML comment strip outside raw `<script>`/`<style>`/`<textarea>`/`<title>`/`<xmp>` spans.
+	// Linear O(N) HTML comment strip outside raw spans and normal HTML tags.
 	const lower = html.toLowerCase();
 	const parts: string[] = [];
 	let pos = 0;
@@ -1567,6 +2034,11 @@ export function stripMetadataForExport(html: string): string {
 		const rawEnd = skipRawHtmlElement(html, lower, lt);
 		if (rawEnd >= 0) {
 			pos = rawEnd;
+			continue;
+		}
+		const tag = skipHtmlTagOrMarkup(html, lt);
+		if (tag !== null) {
+			pos = tag.end;
 			continue;
 		}
 		pos = lt + 1;
@@ -1824,11 +2296,10 @@ function findLastCloseBodyOutsideRaw(html: string): number {
 				continue;
 			}
 		}
-		const nextCode = html.charCodeAt(lt + 1);
-		if ((nextCode >= 65 && nextCode <= 90) || (nextCode >= 97 && nextCode <= 122)) {
-			const gt = findTagEnd(html, lt);
-			if (gt < 0) break;
-			pos = gt + 1;
+		const tag = skipHtmlTagOrMarkup(html, lt);
+		if (tag !== null) {
+			if (!tag.closed) break;
+			pos = tag.end;
 			continue;
 		}
 		pos = lt + 1;

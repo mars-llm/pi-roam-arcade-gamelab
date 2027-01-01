@@ -594,6 +594,26 @@ describe("http-routes.ts live & export handlers", () => {
 		assert.ok(renamed.includes("<h1>New</h1>"));
 		assert.ok(renamed.includes('const x = "<h1>Old</h1>";'), "Must not touch <h1> inside <script>");
 
+		// H2: Opening tags skipped quote-aware in replaceExternalScriptTags & replaceElementInner
+		const attrScriptHtml = `<div title="<script src='/x/arcade.gamelab/forge/pixel-forge.min.js'></script>">ok</div>`;
+		const attrScriptRes = replaceExternalScriptTags(
+			attrScriptHtml,
+			(src) => src.includes("pixel-forge.min.js"),
+			() => '<script>window.X="1";</script>',
+		);
+		assert.equal(attrScriptRes.replaced, 0, "Must not rewrite <script> inside an attribute value");
+		assert.equal(attrScriptRes.html, attrScriptHtml);
+
+		const attrCommentH1 = `<div title="<!--"><h1>Old</h1></div><div title="<title>Fake</title>"><title>Old</title></div>`;
+		assert.equal(
+			replaceElementInner(attrCommentH1, "h1", true, () => "New"),
+			`<div title="<!--"><h1>New</h1></div><div title="<title>Fake</title>"><title>Old</title></div>`,
+		);
+		assert.equal(
+			replaceElementInner(attrCommentH1, "title", false, () => "New"),
+			`<div title="<!--"><h1>Old</h1></div><div title="<title>Fake</title>"><title>New</title></div>`,
+		);
+
 		const escaped = escapeInlineJs('window.HELPER = "<!-- </script> ok";');
 		assert.ok(!escaped.includes("<!--"));
 		assert.ok(!escaped.includes("</script"));
@@ -1065,6 +1085,27 @@ describe("scripts/check-privacy-hygiene.mjs hardening", () => {
 			}
 			assert.ok(nfdLineErr.includes("learned-privacy-term-#"));
 			assert.ok(!nfdLineErr.includes(nfkcLineTerm));
+
+			// L4: Invisible Unicode format chars (\u200b ZWSP, \u00ad soft hyphen, \u034f CGJ, \u202e BiDi) stripped after NFKC
+			fs.writeFileSync(path.join(nfdDir, "notes.txt"), `Visit M\u200bü\u00adn\u034fchen\u202eLeak soon\n`);
+			let cfLineErr = "";
+			try {
+				execFileSync(process.execPath, [scriptPath], {
+					env: {
+						...process.env,
+						ARCADE_PRIVACY_SCAN_ROOT: nfdDir,
+						ARCADE_PRIVACY_STORE_DB: dbPath,
+						ARCADE_PRIVACY_EXTRA: `${nfkcFilenameTerm},${nfkcLineTerm}`,
+					},
+					encoding: "utf8",
+					stdio: "pipe",
+				});
+				assert.fail("Expected scanner to catch invisible Unicode format char obfuscation");
+			} catch (err) {
+				cfLineErr = String((err as { stderr?: string }).stderr ?? "");
+			}
+			assert.ok(cfLineErr.includes("learned-privacy-term-#"));
+			assert.ok(!cfLineErr.includes(nfkcLineTerm));
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}

@@ -159,17 +159,23 @@ function ParentOverlayRoute({
 }) {
 	const { lab, route } = at;
 	const hold = useThing(RobotKind, lab, robot, ROBOT_SETTINGS_READ);
+	const piHold = useWorkspace(PI_WORKSPACE, PI_INFO_READ);
+	const piWs = piHold.kind === "ready" ? piHold.held.data.info.workspace : undefined;
 	if (hold.kind === "failed" || hold.kind === "unavailable") return <BootStatus failed />;
 	if (hold.kind !== "ready") return <BootStatus failed={false} />;
 	const { settings } = hold.held.data;
 	if (route.value.kind === "studio") {
+		if (piWs === undefined && piHold.kind !== "failed" && piHold.kind !== "unavailable") {
+			return <BootStatus failed={false} />;
+		}
+		const studioWs = piWs ?? lab;
 		return (
 			<StudioInApp
 				backLabel={settings.robot}
 				defaultLanguage={settings.language}
-				key={lab}
+				key={studioWs}
 				onBack={() => route.replace(tabRoute("games"))}
-				workspace={lab}
+				workspace={studioWs}
 			/>
 		);
 	}
@@ -290,6 +296,7 @@ function StudioInApp({
 						embedded
 						held={hold.held}
 						onLocaleChange={setOverrideLocale}
+						workspace={workspace}
 					/>
 				) : hold.kind === "failed" || hold.kind === "unavailable" ? (
 					<div className={styles.line} role="alert">

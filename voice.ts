@@ -568,7 +568,7 @@ export async function bridge(
 		close(1011, "Speech service closed");
 		return;
 	}
-	watchLost(ref, "voiceUrl", lost, ctx);
+	watchLost(ref, canParticipate ? "show" : "voiceUrl", lost, ctx);
 }
 
 async function personName(ctx: Ctx, person: PersonId): Promise<string> {

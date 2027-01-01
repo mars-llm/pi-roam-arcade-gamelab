@@ -4,13 +4,15 @@
 // provider alert banner, learned player preferences, and one-click Studio shortcut.
 
 import { Button } from "@earendil-works/elanor-react";
-import type { SessionId, WorkspaceId } from "@earendil-works/pi-roam/v1";
-import { AutoAwesomeIcon, ErrorLine, useAction, useLinks } from "@earendil-works/pi-roam/v1/web";
+import { PI_WORKSPACE, type SessionId, type WorkspaceId } from "@earendil-works/pi-roam/v1";
+import { AutoAwesomeIcon, ErrorLine, useAction, useLinks, useWorkspace } from "@earendil-works/pi-roam/v1/web";
 import { localizedModelAlert } from "./audit.ts";
 import { type GameRow, type LabSettings, type RobotId, StudioView } from "./contract.ts";
 import styles from "./parent-lab.module.css";
 import { dailyQuotaFor, useActiveSessionAlert, useStudioForParent } from "./studio-hooks.ts";
 import { useLabMessages } from "./use-lab-messages.ts";
+
+const PI_INFO_READ = ["info"] as const;
 
 export function ParentInsightsBar({
 	lab,
@@ -29,6 +31,8 @@ export function ParentInsightsBar({
 }) {
 	const { t } = useLabMessages(settings.language);
 	const { studio, studioId } = useStudioForParent(lab);
+	const piHold = useWorkspace(PI_WORKSPACE, PI_INFO_READ);
+	const piWs = piHold.kind === "ready" ? piHold.held.data.info.workspace : undefined;
 	const links = useLinks();
 	const action = useAction(studio);
 	const liveAlert = useActiveSessionAlert(session, lab, studioId);
@@ -92,7 +96,7 @@ export function ParentInsightsBar({
 							<a
 								{...props}
 								href={links.href(
-									{ kind: "thing", workspace: lab, thing: studioId },
+									{ kind: "thing", workspace: piWs ?? lab, thing: studioId },
 									{ kind: "view", view: StudioView },
 								)}
 							>

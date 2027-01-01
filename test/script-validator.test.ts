@@ -353,4 +353,36 @@ describe("script-validator.ts & server-validator.ts", () => {
 		</script></body></html>`;
 		assert.ok(validateGameHtmlOnServer(activePerfSmuggled)?.includes("blur"));
 	});
+
+	it("handles H1 RAWTEXT <noembed>, H2 double-escaped <script>, and H3 \\r/\\u2028/\\u2029 line terminators", () => {
+		// H1: <noembed> RAWTEXT closes before <script> even inside fake attribute quotes
+		const noembedScript = `<!doctype html><html><body><noembed><a title="</noembed><script>const a = b; const b = 1;</script>">"></body></html>`;
+		assert.equal(extractInlineScripts(noembedScript).length, 1);
+		assert.ok(detectHtmlScriptDefects(noembedScript).some((d) => d.kind === "tdz"));
+		assert.ok(validateGameHtmlOnServer(noembedScript)?.includes("Temporal Dead Zone"));
+
+		// H2: HTML5 script data double-escaped state (`<!-- <script> // </script> ... --> </script>`)
+		const doubleEscapedTdz = `<!doctype html><html><body><script>\n<!-- <script>\n// </script>\nconst a = b; const b = 1;\n-->\n</script></body></html>`;
+		const blocks = extractInlineScripts(doubleEscapedTdz);
+		assert.equal(blocks.length, 1);
+		assert.ok(blocks[0]!.code.includes("const a = b;"));
+		assert.ok(detectHtmlScriptDefects(doubleEscapedTdz).some((d) => d.kind === "tdz" && d.message.includes('"b"')));
+
+		const doubleEscapedSyntax = `<!doctype html><html><body><script>\n<!-- <script>\n// </script>\nfunction broken( {\n-->\n</script></body></html>`;
+		assert.equal(checkScriptsSyntaxV8(doubleEscapedSyntax).length, 1);
+
+		// H3: ECMAScript LineTerminators (`\r`, `\u2028`, `\u2029`) terminate `//` comments in tokenizeJs & sprite-slicing
+		for (const sep of ["\r", "\u2028", "\u2029"]) {
+			const tdzCode = `// comment${sep}const a = b; const b = 1;`;
+			assert.ok(
+				detectTdzDefects(tdzCode).some((d) => d.kind === "tdz" && d.message.includes('"b"')),
+				`tokenizeJs must terminate // on U+${sep.charCodeAt(0).toString(16)}`,
+			);
+			const spriteHtml = `<!doctype html><html><body><script>const s = "/assets/packs/extra/ninja-adventure/content/character/samurai_blue/sprite.png"; // c${sep}const fh = 28;</script></body></html>`;
+			assert.ok(
+				detectHtmlScriptDefects(spriteHtml).some((d) => d.kind === "sprite-slicing"),
+				`stripJsCommentsAndStringsPreserveLines must terminate // on U+${sep.charCodeAt(0).toString(16)}`,
+			);
+		}
+	});
 });

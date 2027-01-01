@@ -39,6 +39,7 @@ import { DailyQuotas, Games, Surprises } from "./schema.ts";
 
 const ACTIVE_SURPRISE_WINDOW_MS = 4 * 60_000;
 const MAX_DAILY_QUOTAS_PER_STUDIO = 365;
+const OVERNIGHT_SNAPSHOT_SLOT = "overnight";
 
 function definedPatch<T extends object>(changes: T): Partial<T> {
 	return Object.fromEntries(Object.entries(changes).filter(([, v]) => v !== undefined)) as Partial<T>;
@@ -356,6 +357,9 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 						...(tags.length > 0 ? { tags: { items: [...tags] } } : {}),
 					},
 				);
+				if (row.lastRunOutcome !== "dispatched") {
+					tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+				}
 				return game;
 			}, ctx),
 
@@ -389,6 +393,9 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 						errors: { lines: [] },
 					},
 				);
+				if (row.lastRunOutcome !== "dispatched") {
+					tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+				}
 				return byteSize;
 			}, ctx),
 
@@ -408,6 +415,9 @@ export function buildRobotGameMethods(self: StoreSelf, tables: StoreTables, help
 						errors: { lines: [] },
 					},
 				);
+				if (row.lastRunOutcome !== "dispatched") {
+					tx.delete(upgradeSnapshots, { robot, game, slot: OVERNIGHT_SNAPSHOT_SLOT });
+				}
 				return null;
 			}, ctx),
 
