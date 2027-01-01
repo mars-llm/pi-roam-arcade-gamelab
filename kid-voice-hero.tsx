@@ -15,6 +15,7 @@ import {
 	type VoiceProfile,
 } from "./contract.ts";
 import { type AvatarState, KidAvatar } from "./kid-avatar.tsx";
+import { type BuilderActivity, type BuilderStage, IDLE_BUILDER_ACTIVITY } from "./kid-builder-activity.ts";
 import type { VoiceActionsHandle } from "./kid-prefs.ts";
 import styles from "./lab.module.css";
 import type { Play } from "./robot-held.ts";
@@ -24,6 +25,7 @@ import { type VoiceChat, VoiceEngine, type VoicePhase } from "./voice/engine.ts"
 import { InstantVoiceCache } from "./voice/instant-cache.ts";
 
 export function VoiceHero({
+	builderActivity = IDLE_BUILDER_ACTIVITY,
 	play,
 	lab,
 	robot,
@@ -42,6 +44,7 @@ export function VoiceHero({
 	voiceProfile,
 	onShowGame,
 }: {
+	readonly builderActivity?: BuilderActivity;
 	readonly play: Play;
 	readonly lab: WorkspaceId;
 	readonly robot: RobotId;
@@ -114,27 +117,39 @@ export function VoiceHero({
 		}
 	}, [showing, magic.liveAlert, effectivePhase]);
 
+	const builderBusy = builderActivity.busy;
+
+	useEffect(() => {
+		if (builderBusy) setBuildStartedAt((prev) => prev ?? builderActivity.startedAt ?? Date.now());
+	}, [builderBusy, builderActivity.startedAt]);
+
 	useEffect(() => {
 		if (voice.phase === "working") setBuildStartedAt((prev) => prev ?? Date.now());
 	}, [voice.phase]);
 
 	useEffect(() => {
 		if (buildStartedAt === null) return;
-		if (
-			!magic.isBuildingSurprise &&
-			(effectivePhase === "speaking" || effectivePhase === "listening" || effectivePhase === "hearing")
-		) {
+		// Keep build progress alive for the entire duration of a background builder subagent or Surprise Me! run,
+		// even while the main robot speaks, listens, or sits idle between messages.
+		if (builderBusy || magic.isBuildingSurprise) return;
+		if (effectivePhase === "speaking" || effectivePhase === "listening" || effectivePhase === "hearing") {
 			setBuildStartedAt(null);
 			return;
 		}
-		if (effectivePhase === "off" && !magic.isBuildingSurprise) {
+		if (effectivePhase === "off") {
 			const id = window.setTimeout(() => setBuildStartedAt(null), 4000);
 			return () => window.clearTimeout(id);
 		}
-	}, [buildStartedAt, effectivePhase, magic.isBuildingSurprise]);
+	}, [buildStartedAt, builderBusy, effectivePhase, magic.isBuildingSurprise]);
 
-	const buildActive = buildStartedAt !== null;
-	const state = buildActive && effectivePhase === "off" ? "tool" : faceState(effectivePhase);
+	const activeStartedAt = buildStartedAt ?? (builderBusy ? builderActivity.startedAt : null);
+	const buildActive = activeStartedAt !== null;
+	const state: AvatarState =
+		effectivePhase === "speaking" || effectivePhase === "hearing" || effectivePhase === "error"
+			? faceState(effectivePhase)
+			: buildActive
+				? "tool"
+				: faceState(effectivePhase);
 	const limitReached = magic.available && magic.limitReached;
 	const greeting = limitReached
 		? magic.younger
@@ -142,6 +157,8 @@ export function VoiceHero({
 			: t("kidGreetingLimitOlder", magic.quota.effective)
 		: t("kidGreeting", settings.child.trim());
 	const shownText = engine.saying ?? engine.heard ?? engine.lastReplyText ?? greeting;
+	const showBubble = !buildActive || Boolean(engine.saying || engine.heard);
+	const shownPhase: VoicePhase = buildActive && effectivePhase === "off" ? "working" : effectivePhase;
 	const friendlyVoiceError = speechReady ? friendlyKidError(engine.error, t) : undefined;
 	const sendingTypedRef = useRef(false);
 
@@ -163,7 +180,7 @@ export function VoiceHero({
 	};
 
 	const phaseLabel = (): string => {
-		switch (effectivePhase) {
+		switch (shownPhase) {
 			case "listening":
 			case "talking":
 				return t("kidListening");
@@ -206,7 +223,7 @@ export function VoiceHero({
 				state={state}
 				theme={settings.theme}
 			/>
-			{buildActive ? null : (
+			{showBubble ? (
 				<div
 					aria-live="polite"
 					className={`${styles.said} ${limitReached && !engine.saying && !engine.heard ? styles.saidLimitReached : ""}`}
@@ -215,18 +232,22 @@ export function VoiceHero({
 				>
 					{shownText}
 				</div>
-			)}
-			{effectivePhase !== "off" ? (
-				<div aria-live="polite" className={styles.state} data-phase={effectivePhase}>
+			) : null}
+			{shownPhase !== "off" ? (
+				<div aria-live="polite" className={styles.state} data-phase={shownPhase}>
 					{phaseLabel()}
+					{shownPhase === "thinking" || shownPhase === "working" ? (
+						<span aria-hidden="true" className={styles.buildCursor} />
+					) : null}
 				</div>
 			) : null}
-			{buildStartedAt !== null ? (
+			{activeStartedAt !== null ? (
 				<BuildProgressCard
 					language={settings.language}
+					liveStage={builderBusy ? builderActivity.stage : undefined}
 					onExpire={clearBuild}
 					robotName={settings.robot}
-					startedAt={buildStartedAt}
+					startedAt={activeStartedAt}
 				/>
 			) : null}
 			<div className={styles.kidActionRow} data-kid-actions="">
@@ -292,11 +313,13 @@ function BuildProgressCard({
 	startedAt,
 	robotName,
 	language,
+	liveStage,
 	onExpire,
 }: {
 	readonly startedAt: number;
 	readonly robotName: string;
 	readonly language: string;
+	readonly liveStage?: BuilderStage;
 	readonly onExpire: () => void;
 }) {
 	const { t } = useLabMessages(language);
@@ -305,10 +328,10 @@ function BuildProgressCard({
 		const id = window.setInterval(() => {
 			const cur = Date.now();
 			setNow(cur);
-			if (cur - startedAt > 240_000) onExpire();
+			if (liveStage === undefined && cur - startedAt > 240_000) onExpire();
 		}, 1000);
 		return () => window.clearInterval(id);
-	}, [startedAt, onExpire]);
+	}, [startedAt, liveStage, onExpire]);
 
 	const milestones = [
 		{ id: "plan", icon: "💡", title: t("kidBuildStepIdea"), label: `💡 ${t("kidBuildStepIdeaLabel")}` },
@@ -318,13 +341,21 @@ function BuildProgressCard({
 	] as const;
 
 	const elapsedSec = Math.max(0, Math.floor((now - startedAt) / 1000));
-	const percent = Math.min(96, Math.round(12 + 84 * (1 - Math.exp(-elapsedSec / 65))));
-	const stepIndex = elapsedSec < 12 ? 0 : elapsedSec < 38 ? 1 : elapsedSec < 82 ? 2 : 3;
+	const timeStepIndex: BuilderStage = elapsedSec < 12 ? 0 : elapsedSec < 38 ? 1 : elapsedSec < 82 ? 2 : 3;
+	const stepIndex: BuilderStage = liveStage !== undefined && liveStage > timeStepIndex ? liveStage : timeStepIndex;
+	const stageFloorPct = stepIndex === 0 ? 14 : stepIndex === 1 ? 36 : stepIndex === 2 ? 64 : 86;
+	const timePct = Math.round(12 + 84 * (1 - Math.exp(-elapsedSec / 65)));
+	const percent = Math.min(96, Math.max(stageFloorPct, timePct));
 	const m = Math.floor(elapsedSec / 60);
 	const s = elapsedSec % 60;
 
 	return (
-		<section aria-label={t("kidBuildHeading", robotName)} className={styles.buildCard} data-build-progress="">
+		<section
+			aria-label={t("kidBuildHeading", robotName)}
+			className={styles.buildCard}
+			data-build-progress=""
+			data-build-stage={String(stepIndex)}
+		>
 			<div className={styles.buildCardHead}>
 				<span className={styles.buildHeadTitle}>
 					<span aria-hidden="true" className={styles.buildPulseDot} />
@@ -359,6 +390,7 @@ function BuildProgressCard({
 			<div className={styles.buildCardFoot}>
 				<span aria-live="polite" className={styles.buildStep}>
 					{milestones[stepIndex]!.label}
+					<span aria-hidden="true" className={styles.buildCursor} />
 				</span>
 				<span className={styles.buildHint}>💡 {t("kidBuildHint")}</span>
 			</div>

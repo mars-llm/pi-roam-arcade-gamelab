@@ -22,6 +22,7 @@ import {
 import type { GameId, GameRow, RobotId, TtsPronunciationRule } from "./contract.ts";
 import { GameFrame } from "./game-frame.tsx";
 import { themeBadgeIcon } from "./kid-avatar.tsx";
+import { useActiveBuilder } from "./kid-builder-activity.ts";
 import { KidGamesDrawer, KidGamesShelf } from "./kid-games-shelf.tsx";
 import {
 	type KidPrefs,
@@ -314,6 +315,7 @@ function KidScreen({
 	);
 	const convHold = useHeld(AgentConversation, mainRef, NO_READ);
 	const conv = convHold.kind === "ready" ? convHold.held : undefined;
+	const builderActivity = useActiveBuilder(session, conversation);
 
 	const latestGameAt = useMemo(
 		() => games.rows.reduce((max, g) => (g.updatedAt > max ? g.updatedAt : max), 0),
@@ -732,6 +734,7 @@ function KidScreen({
 
 			<main className={styles.heroStage}>
 				<VoiceHero
+					builderActivity={builderActivity}
 					conv={conv}
 					lab={lab}
 					latestGameAt={latestGameAt}
