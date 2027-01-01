@@ -603,4 +603,106 @@ describe("script-validator.ts & server-validator.ts", () => {
 			);
 		}
 	});
+
+	it("blocks #97 H1 foreign/list/implicit-close/head TDZ bypasses and all H2 (2a-2g) JS lexer TDZ bypasses", () => {
+		// H1 1a/1b/1c/1d: TDZ inside `<title><script>` remains visible when unmatched HTML end tags are blocked
+		for (const [label, html] of [
+			[
+				"1a svg:desc barrier",
+				`<!doctype html><html><body><div><svg><desc><svg><g></div><title><script>const a = b; const b = 1;</script></title></svg></desc></svg></div></body></html>`,
+			],
+			[
+				"1a math:annotation-xml barrier",
+				`<!doctype html><html><body><div><math><annotation-xml><svg><g></div><title><script>const a = b; const b = 1;</script></title></svg></annotation-xml></math></div></body></html>`,
+			],
+			[
+				"1b ul list-item barrier",
+				`<!doctype html><html><body><li><ul><svg><g></li><title><script>const a = b; const b = 1;</script></title></svg></ul></li></body></html>`,
+			],
+			[
+				"1c implicit dd/dt close",
+				`<!doctype html><html><body><dd><dt><svg><g></dd><title><script>const a = b; const b = 1;</script></title></svg></dt></body></html>`,
+			],
+			[
+				"1d ignored head inside foreignObject",
+				`<!doctype html><html><body><svg><foreignObject><head><svg><g></head><title><script>const a = b; const b = 1;</script></title></svg></foreignObject></svg></body></html>`,
+			],
+		] as const) {
+			assert.ok(
+				detectHtmlScriptDefects(html).some((d) => d.kind === "tdz" && d.message.includes('"b"')),
+				`detectHtmlScriptDefects must catch TDZ for ${label}`,
+			);
+		}
+
+		// H2 2a-2g in tokenizeJs -> detectTdzDefects
+		const h2TdzCases: readonly { readonly label: string; readonly code: string }[] = [
+			{
+				label: "2a bracketDepth on exprArrowStack (async outer)",
+				code: `async function f() { const x = [() => 1] + await /[/*]/.exec("*"); const a = lateVar; const lateVar = 1; } // */`,
+			},
+			{
+				label: "2a bracketDepth on exprArrowStack (reverse sync outer)",
+				code: `const await = 1; const x = [async () => 1] + await / (lateVar) / 1; const lateVar = 1;`,
+			},
+			{
+				label: "2b for (let async of ...)",
+				code: `for (let async of /[/*]/.exec("*") ?? []) { const x = lateVar; const lateVar = 1; } // */`,
+			},
+			{
+				label: "2b for (const async of ...)",
+				code: `for (const async of /[/*]/.exec("*") ?? []) { const x = lateVar; const lateVar = 1; } // */`,
+			},
+			{
+				label: "2b for (var async of ...)",
+				code: `for (var async of /[/*]/.exec("*") ?? []) { const x = lateVar; const lateVar = 1; } // */`,
+			},
+			{
+				label: "2c newline + binary plus inside async expr arrow",
+				code: `const g = async () => 1\n+ await /[/*]/.exec("*"); const a = lateVar; const lateVar = 1; // */`,
+			},
+			{
+				label: "2c newline + binary minus inside async expr arrow",
+				code: `const g = async () => 1\n- await /[/*]/.exec("*"); const a = lateVar; const lateVar = 1; // */`,
+			},
+			{
+				label: "2d ES2020 ternary ?.1 function division",
+				code: `const f = false ?.1 : function() {} / (lateVar) / 1; const lateVar = 1;`,
+			},
+			{
+				label: "2d ES2020 ternary ?.1 class division",
+				code: `const f = false ?.1 : class {} / (lateVar) / 1; const lateVar = 1;`,
+			},
+			{
+				label: "2e object class property name before async method",
+				code: `const o = { class: 1, async m() { await /[/*]/.exec("*"); const a = lateVar; const lateVar = 1; } }; // */`,
+			},
+			{
+				label: "2e class field named class before async method",
+				code: `class C { class = 1\n async m() { await /[/*]/.exec("*"); const a = lateVar; const lateVar = 1; } } // */`,
+			},
+			{
+				label: "2e class extends call inside object literal stays expression",
+				code: `const o = { x: class extends foo() {} / (lateVar) / 1 }; const lateVar = 1;`,
+			},
+			{
+				label: "2f async generator method with newline after star",
+				code: `const o = { async *\nm() { await /[/*]/.exec("*"); const a = lateVar; const lateVar = 1; } }; // */`,
+			},
+			{
+				label: "2f async generator private method with newline after star",
+				code: `class C { async *\n#m() { await /[/*]/.exec("*"); const a = lateVar; const lateVar = 1; } } // */`,
+			},
+			{
+				label: "2g spread before regex literal",
+				code: `const a = [.../[/*]/.source]; const x = lateVar; const lateVar = 1; // */`,
+			},
+		];
+
+		for (const { label, code } of h2TdzCases) {
+			assert.ok(
+				detectTdzDefects(code).some((d) => d.kind === "tdz" && d.message.includes('"lateVar"')),
+				`detectTdzDefects must catch TDZ for: ${label}`,
+			);
+		}
+	});
 });

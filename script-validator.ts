@@ -141,6 +141,7 @@ const REGEX_PREV_PUNCT = new Set([
 	">>",
 	">>>",
 	"=>",
+	"...",
 ]);
 
 const REGEX_PREV_KW = new Set([
@@ -382,6 +383,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 		readonly isClassBody: boolean;
 		readonly inAsync: boolean;
 		readonly classOuterInAsync: boolean;
+		readonly parenDepth: number;
 		readonly bracketDepth: number;
 		readonly savedTernary: number;
 	}[] = [];
@@ -391,6 +393,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 		readonly braceDepth: number;
 		readonly bracketDepth: number;
 		forHeaderAllowsOf: boolean;
+		forHeaderHasDecl: boolean;
 		readonly fnExpr: boolean;
 		readonly fnAsync: boolean | null;
 		readonly asyncArrowParen: boolean;
@@ -405,11 +408,13 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 		readonly isExpr: boolean;
 		readonly parenDepth: number;
 		readonly braceDepth: number;
+		readonly bracketDepth: number;
 	}[] = [];
 	const exprArrowStack: {
 		readonly inAsync: boolean;
 		readonly parenDepth: number;
 		readonly braceDepth: number;
+		readonly bracketDepth: number;
 		readonly ternaryDepth: number;
 	}[] = [];
 	let canRegex = true;
@@ -426,6 +431,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 	let lastClosedParenAsyncArrow = false;
 	let wasExprBeforeAsync = false;
 	let pendingAsyncNoNewline = false;
+	let pendingAsyncStar = false;
 	let pendingMethodOrArrowAsync = false;
 	let pendingArrowAsync: boolean | null = null;
 	let lastWasForOf = false;
@@ -463,7 +469,11 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 		if (!prevCanEndExpr) return;
 		while (exprArrowStack.length > 0) {
 			const top = exprArrowStack.at(-1)!;
-			if (parenStack.length === top.parenDepth && braceStack.length === top.braceDepth) {
+			if (
+				parenStack.length === top.parenDepth &&
+				braceStack.length === top.braceDepth &&
+				bracketStack.length === top.bracketDepth
+			) {
 				exprArrowStack.pop();
 			} else {
 				break;
@@ -477,6 +487,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 				inAsync: pendingArrowAsync,
 				parenDepth: parenStack.length,
 				braceDepth: braceStack.length,
+				bracketDepth: bracketStack.length,
 				ternaryDepth,
 			});
 			pendingArrowAsync = null;
@@ -506,7 +517,10 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 			const prevTok = lastTok;
 			const hadNewline = sawNewline;
 			const hadPendingAsync = pendingAsyncNoNewline;
+			const hadPendingAsyncStar = pendingAsyncStar;
+			const isAsyncPending = (hadPendingAsync && !hadNewline) || hadPendingAsyncStar;
 			pendingAsyncNoNewline = false;
+			pendingAsyncStar = false;
 			pendingMethodOrArrowAsync = false;
 			lastWasForOf = false;
 			lastWasAwaitOp = false;
@@ -517,13 +531,22 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 					awaitingFnParen = null;
 					awaitingFnIsAsync = false;
 				}
-				if ((isPrivateName || (!isPropName && hasEscape)) && hadPendingAsync && !hadNewline) {
+				if ((isPrivateName || (!isPropName && hasEscape)) && isAsyncPending) {
 					pendingMethodOrArrowAsync = true;
 				}
 				lastWord = "";
 				canRegex = false;
 			} else {
 				const topParen = parenStack.at(-1);
+				if (
+					topParen?.isForHeader === true &&
+					topParen.forHeaderAllowsOf &&
+					braceStack.length === topParen.braceDepth &&
+					bracketStack.length === topParen.bracketDepth &&
+					(text === "let" || text === "const" || text === "var")
+				) {
+					topParen.forHeaderHasDecl = true;
+				}
 				const isForOf =
 					text === "of" &&
 					topParen?.isForHeader === true &&
@@ -534,7 +557,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 						prevWord !== "const" &&
 						prevWord !== "let" &&
 						prevWord !== "var" &&
-						prevWord !== "async") ||
+						(prevWord !== "async" || topParen.forHeaderHasDecl)) ||
 						prevTok === "]" ||
 						prevTok === "}" ||
 						prevTok === ")");
@@ -556,23 +579,49 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 				if (text === "await" && prevWord === "for") {
 					prevWasForBeforeAwait = true;
 				}
+				const topBraceForMember = braceStack.at(-1);
+				const isMemberNamePos =
+					topBraceForMember?.isTemplate === false &&
+					parenStack.length === topBraceForMember.parenDepth &&
+					bracketStack.length === topBraceForMember.bracketDepth &&
+					((!topBraceForMember.isBlock &&
+						(prevTok === "{" ||
+							prevTok === "," ||
+							prevTok === "*" ||
+							(prevTok === "id" && (prevWord === "get" || prevWord === "set" || prevWord === "async")))) ||
+						(topBraceForMember.isClassBody &&
+							(prevTok === "{" ||
+								prevTok === ";" ||
+								prevTok === "}" ||
+								prevTok === "*" ||
+								(prevTok === "id" &&
+									(prevWord === "static" ||
+										prevWord === "async" ||
+										prevWord === "get" ||
+										prevWord === "set")) ||
+								(hadNewline && !isExpressionStart(prevTok, prevWord, hadNewline)))));
 				if (text === "async") {
 					wasExprBeforeAsync = isExpressionStart(prevTok, prevWord, hadNewline);
 					awaitingFnParen = null;
 					awaitingFnIsAsync = false;
-					if (hadPendingAsync && !hadNewline) {
+					if (isAsyncPending) {
 						pendingMethodOrArrowAsync = true;
 					} else {
 						pendingAsyncNoNewline = true;
 					}
-				} else if (text === "function") {
+				} else if (text === "function" && !hadPendingAsyncStar) {
 					const isAsyncFn = prevWord === "async" && !hadNewline;
 					const isExpr = isAsyncFn ? wasExprBeforeAsync : isExpressionStart(prevTok, prevWord, hadNewline);
 					awaitingFnParen = isExpr ? "expr" : "decl";
 					awaitingFnIsAsync = isAsyncFn;
-				} else if (text === "class") {
+				} else if (text === "class" && !isMemberNamePos) {
 					const isExpr = isExpressionStart(prevTok, prevWord, hadNewline);
-					classBraceStack.push({ isExpr, parenDepth: parenStack.length, braceDepth: braceStack.length });
+					classBraceStack.push({
+						isExpr,
+						parenDepth: parenStack.length,
+						braceDepth: braceStack.length,
+						bracketDepth: bracketStack.length,
+					});
 					awaitingFnParen = null;
 					awaitingFnIsAsync = false;
 				} else if (awaitingFnParen !== null) {
@@ -580,7 +629,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 				} else {
 					awaitingFnParen = null;
 					awaitingFnIsAsync = false;
-					if (hadPendingAsync && !hadNewline) {
+					if (isAsyncPending) {
 						pendingMethodOrArrowAsync = true;
 					}
 				}
@@ -596,7 +645,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 			popExpiredExprArrowsOnNewline();
 			enterNonBraceAfterArrow();
 			const isMethodKeyLit = kind === "num" || text.startsWith('"') || text.startsWith("'");
-			const isAsyncKeyLit = isMethodKeyLit && pendingAsyncNoNewline && !sawNewline;
+			const isAsyncKeyLit = isMethodKeyLit && ((pendingAsyncNoNewline && !sawNewline) || pendingAsyncStar);
 			canRegex = false;
 			lastWord = "";
 			lastTok = isMethodKeyLit ? kind : "regex";
@@ -607,6 +656,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 			lastClosedParenFnAsync = null;
 			lastClosedParenAsyncArrow = false;
 			pendingAsyncNoNewline = false;
+			pendingAsyncStar = false;
 			pendingMethodOrArrowAsync = isAsyncKeyLit;
 			lastWasForOf = false;
 			lastWasAwaitOp = false;
@@ -627,19 +677,21 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 				if (lastClosedParenFnAsync !== null) nextInAsync = lastClosedParenFnAsync;
 			} else if (isExpressionStart(lastTok, lastWord, sawNewline)) {
 				isBlock = false;
+			} else if (lastTok === ")" && lastClosedParenFnAsync !== null) {
+				isBlock = true;
+				nextInAsync = lastClosedParenFnAsync;
 			} else {
 				const topCls = classBraceStack.at(-1);
 				if (
 					topCls !== undefined &&
 					parenStack.length === topCls.parenDepth &&
-					braceStack.length === topCls.braceDepth
+					braceStack.length === topCls.braceDepth &&
+					bracketStack.length === topCls.bracketDepth
 				) {
 					isBlock = !topCls.isExpr;
 					isClassBody = true;
 					nextInAsync = false;
 					classBraceStack.pop();
-				} else if (lastTok === ")" && lastClosedParenFnAsync !== null) {
-					nextInAsync = lastClosedParenFnAsync;
 				}
 			}
 			braceStack.push({
@@ -648,6 +700,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 				isClassBody,
 				inAsync: nextInAsync,
 				classOuterInAsync: isClassBody ? outerInAsync : false,
+				parenDepth: parenStack.length,
 				bracketDepth: bracketStack.length,
 				savedTernary: ternaryDepth,
 			});
@@ -662,6 +715,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 			lastClosedParenFnAsync = null;
 			lastClosedParenAsyncArrow = false;
 			pendingAsyncNoNewline = false;
+			pendingAsyncStar = false;
 			pendingMethodOrArrowAsync = false;
 			lastWasForOf = false;
 			lastWasAwaitOp = false;
@@ -677,7 +731,8 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 				classBraceStack.length > 0 &&
 				(braceStack.length < classBraceStack.at(-1)!.braceDepth ||
 					(braceStack.length === classBraceStack.at(-1)!.braceDepth &&
-						parenStack.length < classBraceStack.at(-1)!.parenDepth))
+						(parenStack.length < classBraceStack.at(-1)!.parenDepth ||
+							bracketStack.length < classBraceStack.at(-1)!.bracketDepth)))
 			) {
 				classBraceStack.pop();
 			}
@@ -691,6 +746,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 			lastClosedParenFnAsync = null;
 			lastClosedParenAsyncArrow = false;
 			pendingAsyncNoNewline = false;
+			pendingAsyncStar = false;
 			pendingMethodOrArrowAsync = false;
 			pendingArrowAsync = null;
 			lastWasForOf = false;
@@ -705,11 +761,18 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 			const isSwitchOrCatch = lastWord === "switch" || lastWord === "catch";
 			const topBrace = braceStack.at(-1);
 			const inMethodContainer = topBrace !== undefined && (!topBrace.isBlock || topBrace.isClassBody);
+			const topCls = classBraceStack.at(-1);
+			const hasPendingClassHeader =
+				topCls !== undefined &&
+				parenStack.length === topCls.parenDepth &&
+				braceStack.length === topCls.braceDepth &&
+				bracketStack.length === topCls.bracketDepth;
 			let fnAsync: boolean | null = null;
 			if (awaitingFnParen !== null) {
 				fnAsync = awaitingFnIsAsync;
 			} else if (
 				inMethodContainer &&
+				!hasPendingClassHeader &&
 				!isCtrl &&
 				!isSwitchOrCatch &&
 				(lastTok === "id" || lastTok === "]" || lastTok === "str" || lastTok === "num")
@@ -723,6 +786,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 				braceDepth: braceStack.length,
 				bracketDepth: bracketStack.length,
 				forHeaderAllowsOf: isForHeader,
+				forHeaderHasDecl: false,
 				fnExpr: awaitingFnParen === "expr",
 				fnAsync,
 				asyncArrowParen,
@@ -732,6 +796,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 			awaitingFnParen = null;
 			awaitingFnIsAsync = false;
 			pendingAsyncNoNewline = false;
+			pendingAsyncStar = false;
 			pendingMethodOrArrowAsync = false;
 			lastWasForOf = false;
 			lastWasAwaitOp = false;
@@ -763,6 +828,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 			awaitingFnParen = null;
 			awaitingFnIsAsync = false;
 			pendingAsyncNoNewline = false;
+			pendingAsyncStar = false;
 			pendingMethodOrArrowAsync = false;
 			lastWasForOf = false;
 			lastWasAwaitOp = false;
@@ -782,6 +848,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 			lastClosedParenFnAsync = null;
 			lastClosedParenAsyncArrow = false;
 			pendingAsyncNoNewline = false;
+			pendingAsyncStar = false;
 			pendingMethodOrArrowAsync = false;
 			lastWasForOf = false;
 			lastWasAwaitOp = false;
@@ -802,14 +869,16 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 				while (
 					exprArrowStack.length > 0 &&
 					parenStack.length <= exprArrowStack.at(-1)!.parenDepth &&
-					braceStack.length <= exprArrowStack.at(-1)!.braceDepth
+					braceStack.length <= exprArrowStack.at(-1)!.braceDepth &&
+					bracketStack.length <= exprArrowStack.at(-1)!.bracketDepth
 				) {
 					exprArrowStack.pop();
 				}
 				while (
 					classBraceStack.length > 0 &&
 					braceStack.length <= classBraceStack.at(-1)!.braceDepth &&
-					parenStack.length <= classBraceStack.at(-1)!.parenDepth
+					parenStack.length <= classBraceStack.at(-1)!.parenDepth &&
+					bracketStack.length <= classBraceStack.at(-1)!.bracketDepth
 				) {
 					classBraceStack.pop();
 				}
@@ -826,11 +895,28 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 				while (
 					exprArrowStack.length > 0 &&
 					parenStack.length === exprArrowStack.at(-1)!.parenDepth &&
-					braceStack.length === exprArrowStack.at(-1)!.braceDepth
+					braceStack.length === exprArrowStack.at(-1)!.braceDepth &&
+					bracketStack.length === exprArrowStack.at(-1)!.bracketDepth
 				) {
 					exprArrowStack.pop();
 				}
+				while (
+					classBraceStack.length > 0 &&
+					braceStack.length === classBraceStack.at(-1)!.braceDepth &&
+					parenStack.length === classBraceStack.at(-1)!.parenDepth &&
+					bracketStack.length === classBraceStack.at(-1)!.bracketDepth
+				) {
+					classBraceStack.pop();
+				}
 			} else if (text === "=") {
+				while (
+					classBraceStack.length > 0 &&
+					braceStack.length === classBraceStack.at(-1)!.braceDepth &&
+					parenStack.length === classBraceStack.at(-1)!.parenDepth &&
+					bracketStack.length === classBraceStack.at(-1)!.bracketDepth
+				) {
+					classBraceStack.pop();
+				}
 				const topParen = parenStack.at(-1);
 				if (
 					topParen?.isForHeader &&
@@ -855,22 +941,36 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 							(lastWord === "static" || lastWord === "async" || lastWord === "get" || lastWord === "set")) ||
 						(sawNewline && !EXPR_OPEN_PUNCT.has(lastTok)));
 				bracketStack.push({
-					isAsyncMethod: pendingAsyncNoNewline && !sawNewline,
+					isAsyncMethod: (pendingAsyncNoNewline && !sawNewline) || pendingAsyncStar,
 					restoreClassAsync: isClassComputedKey,
 					braceDepth: braceStack.length,
 				});
 				pendingAsyncNoNewline = false;
+				pendingAsyncStar = false;
 				pendingMethodOrArrowAsync = false;
 			} else if (text === "]") {
 				pendingMethodOrArrowAsync = bracketStack.pop()?.isAsyncMethod === true;
+				while (exprArrowStack.length > 0 && bracketStack.length < exprArrowStack.at(-1)!.bracketDepth) {
+					exprArrowStack.pop();
+				}
+				while (classBraceStack.length > 0 && bracketStack.length < classBraceStack.at(-1)!.bracketDepth) {
+					classBraceStack.pop();
+				}
 				pendingAsyncNoNewline = false;
+				pendingAsyncStar = false;
 			} else {
-				if (text === "++" || text === "--" || text === "!" || text === "~" || text === "+" || text === "-") {
+				if (text === "++" || text === "--" || text === "!" || text === "~") {
 					popExpiredExprArrowsOnNewline();
 				}
 				enterNonBraceAfterArrow();
-				if ((text !== "*" && text !== "#") || sawNewline) {
+				if (text === "*") {
+					pendingAsyncStar = pendingAsyncNoNewline && !sawNewline;
 					pendingAsyncNoNewline = false;
+				} else if (text === "#") {
+					if (sawNewline) pendingAsyncNoNewline = false;
+				} else {
+					pendingAsyncNoNewline = false;
+					pendingAsyncStar = false;
 				}
 				pendingMethodOrArrowAsync = false;
 			}
@@ -878,6 +978,14 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 				ternaryDepth++;
 				prevWasTernaryColon = false;
 			} else if (text === ":") {
+				while (
+					classBraceStack.length > 0 &&
+					braceStack.length === classBraceStack.at(-1)!.braceDepth &&
+					parenStack.length === classBraceStack.at(-1)!.parenDepth &&
+					bracketStack.length === classBraceStack.at(-1)!.bracketDepth
+				) {
+					classBraceStack.pop();
+				}
 				if (ternaryDepth > 0) {
 					ternaryDepth--;
 					prevWasTernaryColon = true;
@@ -886,6 +994,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 						if (
 							parenStack.length === topArrow.parenDepth &&
 							braceStack.length === topArrow.braceDepth &&
+							bracketStack.length === topArrow.bracketDepth &&
 							ternaryDepth < topArrow.ternaryDepth
 						) {
 							exprArrowStack.pop();
@@ -948,6 +1057,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 					isClassBody: false,
 					inAsync: currentInAsync(),
 					classOuterInAsync: false,
+					parenDepth: parenStack.length,
 					bracketDepth: bracketStack.length,
 					savedTernary: ternaryDepth,
 				});
@@ -1094,7 +1204,7 @@ function tokenizeJs(code: string, baseLine: number, isModule = false): Token[] {
 		const two = code.slice(i, i + 2);
 		if (
 			two === "=>" ||
-			two === "?." ||
+			(two === "?." && !(code.charCodeAt(i + 2) >= 48 && code.charCodeAt(i + 2) <= 57)) ||
 			two === "&&" ||
 			two === "||" ||
 			two === "??" ||

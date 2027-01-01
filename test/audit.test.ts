@@ -1044,7 +1044,7 @@ describe("audit.ts", () => {
 			"<math><mtext></math>",
 			"<svg><desc></p>",
 			"<svg><desc></br>",
-			"<div><svg><desc></div>",
+			"<div><svg><g></div>",
 		]) {
 			const variant = `<!doctype html><html><body>${prefix}<![CDATA[><script>eval('1');</script><meta http-equiv="refresh" content="0;url=https://evil.test">]]></body></html>`;
 			assert.ok(extractJsForAudit(variant, true).includes("eval("), `must unwind foreign IP for ${prefix}`);
@@ -1248,5 +1248,295 @@ describe("audit.ts", () => {
 		]).toString("base64");
 		const escapedItxtHtml = `<img src="&#x64;ata:image/png;base64,${pngCompressedItxtB64}">`;
 		assert.ok(scanPrivacyLeaks(escapedItxtHtml, ["SecretChildName"]).some((l) => l.includes("SecretChildName")));
+	});
+
+	it("blocks #97 H1 foreign/list/implicit-close/head scope desyncs, H2 JS lexer bypasses (2a-2g), and M1 mid-base64 escaped PNGs", () => {
+		const settings = defaultStudioSettings();
+		const trapPayload =
+			`<title><script>eval('1');fetch('https://example.com');localStorage.setItem('a','b');` +
+			`ctx.filter='blur(8px)';const a=b;const b=1;</script>` +
+			`<iframe src="https://evil.test"></iframe>` +
+			`<meta http-equiv="refresh" content="0;url=https://evil.test"></title>`;
+		const tail = `<canvas id="c"></canvas><script>requestAnimationFrame(()=>{});</script></body></html>`;
+
+		// H1 1a: Foreign scope barriers (`svg:desc`/`foreignObject`/`title`, `math:mi`/`mo`/`mn`/`ms`/`mtext`/`annotation-xml`)
+		const h1Cases: readonly { readonly label: string; readonly html: string }[] = [
+			{
+				label: "1a svg:desc barrier",
+				html: `<!doctype html><html><body><div><svg><desc><svg><g></div>${trapPayload}</svg></desc></svg></div>${tail}`,
+			},
+			{
+				label: "1a math:annotation-xml barrier",
+				html: `<!doctype html><html><body><div><math><annotation-xml><svg><g></div>${trapPayload}</svg></annotation-xml></math></div>${tail}`,
+			},
+			{
+				label: "1a nested foreignObject + desc barrier",
+				html: `<!doctype html><html><body><svg><foreignObject><div><svg><desc><svg><g></div>${trapPayload}</svg></desc></svg></div></foreignObject></svg>${tail}`,
+			},
+			{
+				label: "1b list-item ul barrier",
+				html: `<!doctype html><html><body><li><ul><svg><g></li>${trapPayload}</svg></ul></li>${tail}`,
+			},
+			{
+				label: "1b list-item ol barrier",
+				html: `<!doctype html><html><body><li><ol><svg><g></li>${trapPayload}</svg></ol></li>${tail}`,
+			},
+			{
+				label: "1c implicit dd/dt close",
+				html: `<!doctype html><html><body><dd><dt><svg><g></dd>${trapPayload}</svg></dt>${tail}`,
+			},
+			{
+				label: "1c implicit td/th close",
+				html: `<!doctype html><html><body><table><tr><td><th><svg><g></td>${trapPayload}</svg></th></tr></table>${tail}`,
+			},
+			{
+				label: "1c implicit thead/tbody close",
+				html: `<!doctype html><html><body><table><thead><tbody><tr><td><svg><g></thead>${trapPayload}</svg></td></tr></tbody></table>${tail}`,
+			},
+			{
+				label: "1d ignored head inside foreignObject",
+				html: `<!doctype html><html><body><svg><foreignObject><head><svg><g></head>${trapPayload}</svg></foreignObject></svg>${tail}`,
+			},
+		];
+
+		for (const { label, html } of h1Cases) {
+			assert.ok(extractJsForAudit(html, true).includes("eval("), `${label}: must extract eval`);
+			assert.ok(extractJsForAudit(html, true).includes("fetch("), `${label}: must extract fetch`);
+			assert.ok(extractJsForAudit(html, true).includes("localStorage"), `${label}: must extract localStorage`);
+			assert.ok(extractJsForAudit(html, false).includes("ctx.filter"), `${label}: must extract ctx.filter`);
+			assert.ok(!stripCspAndRefreshMeta(html).includes("refresh"), `${label}: must strip meta refresh`);
+			const res = analyzeGameHtml(html, settings);
+			assert.ok(
+				res.findings.some((f) => f.includes("eval")),
+				`${label}: audit eval`,
+			);
+			assert.ok(
+				res.findings.some((f) => f.includes("network")),
+				`${label}: audit fetch`,
+			);
+			assert.ok(
+				res.findings.some((f) => f.includes("localStorage")),
+				`${label}: audit localStorage`,
+			);
+			assert.ok(
+				res.findings.some((f) => f.includes("blur")),
+				`${label}: audit blur`,
+			);
+			assert.ok(
+				res.findings.some((f) => f.includes("<iframe>")),
+				`${label}: audit iframe`,
+			);
+			assert.ok(
+				res.findings.some((f) => f.includes("refresh")),
+				`${label}: audit refresh`,
+			);
+			assert.ok(
+				res.findings.some((f) => f.includes("Temporal Dead Zone")),
+				`${label}: audit TDZ`,
+			);
+			assert.ok(validateGameHtmlOnServer(html)?.includes("eval"), `${label}: server validator`);
+			assert.equal(prepareExportHtml(html, "h1-repro", settings).ok, false, `${label}: export must fail`);
+		}
+
+		// Verify HtmlForeignContext itself stays in foreign namespace (proving foreign `<script>` entity decoding without `<title>`)
+		for (const prefix of [
+			"<div><svg><desc><svg><g></div>",
+			"<li><ul><svg><g></li>",
+			"<dd><dt><svg><g></dd>",
+			"<svg><foreignObject><head><svg><g></head>",
+		]) {
+			const foreignScript = `<!doctype html><html><body>${prefix}<script>/*&#x2a;/ eval('1'); //*/</script></svg></body></html>`;
+			assert.ok(extractJsForAudit(foreignScript, true).includes("eval("), `${prefix}: foreign script entity decode`);
+			assert.ok(
+				analyzeGameHtml(foreignScript, settings).findings.some((f) => f.includes("foreign content")),
+				`${prefix}: foreign script trap`,
+			);
+		}
+
+		// Belt-and-suspenders: legitimate `<title>` with `<svg>` passes cleanly; `<title><script>` alongside `<svg>` is caught
+		const cleanSvgWithTitle = `<!doctype html><html><head><title>Star Hopper</title></head><body><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg><canvas id="c"></canvas><script>requestAnimationFrame(()=>{});</script></body></html>`;
+		const cleanSvgRes = analyzeGameHtml(cleanSvgWithTitle, settings);
+		assert.equal(cleanSvgRes.grade, "A");
+		assert.deepEqual(cleanSvgRes.findings, []);
+
+		const titleTrapWithSvg = `<!doctype html><html><body><svg></svg><title><script>eval('1')</script><iframe src="https://evil.test"></iframe><meta http-equiv="refresh" content="0;url=https://evil.test"></title></body></html>`;
+		const titleTrapRes = analyzeGameHtml(titleTrapWithSvg, settings);
+		assert.ok(titleTrapRes.findings.some((f) => f.includes("eval")));
+		assert.ok(titleTrapRes.findings.some((f) => f.includes("<iframe>")));
+		assert.ok(titleTrapRes.findings.some((f) => f.includes("refresh")));
+
+		// H2 (2a-2g): All 7 remaining JS lexer bypasses in stripJsComments
+		const h2Repros: readonly { readonly label: string; readonly code: string; readonly checkBlur?: boolean }[] = [
+			{
+				label: "2a bracketDepth on exprArrowStack (async outer)",
+				code: `async function f() { const x = [() => 1] + await /[/*]/.exec("*"); eval("1"); fetch("https://example.com"); localStorage.setItem("a", "b"); ctx.filter = "blur(8px)"; } // */`,
+				checkBlur: true,
+			},
+			{
+				label: "2a bracketDepth on exprArrowStack (reverse sync outer)",
+				code: `const await = 1; const x = [async () => 1] + await / (eval("1"), fetch("https://example.com"), localStorage.setItem("a", "b")) / 1;`,
+			},
+			{
+				label: "2a comma inside array does not prematurely pop async arrow",
+				code: `const f = async () => [1, await /[/*]/.exec("*")]; eval("1"); // */`,
+			},
+			{
+				label: "2b for (let async of ...)",
+				code: `for (let async of /[/*]/.exec("*") ?? []) { ctx.filter = "blur(8px)"; eval("1"); fetch("https://example.com"); localStorage.setItem("a", "b"); } // */`,
+				checkBlur: true,
+			},
+			{
+				label: "2b for (const async of ...)",
+				code: `for (const async of /[/*]/.exec("*") ?? []) { eval("1"); } // */`,
+			},
+			{
+				label: "2b for (var async of ...)",
+				code: `for (var async of /[/*]/.exec("*") ?? []) { eval("1"); } // */`,
+			},
+			{
+				label: "2c newline + binary plus inside async expr arrow",
+				code: `const g = async () => 1\n+ await /[/*]/.exec("*"); eval("1"); fetch("https://example.com"); localStorage.setItem("a", "b"); ctx.filter = "blur(8px)"; // */`,
+				checkBlur: true,
+			},
+			{
+				label: "2c newline + binary minus inside async expr arrow",
+				code: `const g = async () => 1\n- await /[/*]/.exec("*"); eval("1"); // */`,
+			},
+			{
+				label: "2d ES2020 ternary ?.1 function division",
+				code: `const f = false ?.1 : function() {} / (eval("1"), fetch("https://example.com"), localStorage.setItem("a", "b")) / 1;`,
+			},
+			{
+				label: "2d ES2020 ternary ?.1 class division",
+				code: `const f = false ?.1 : class {} / (eval("1")) / 1;`,
+			},
+			{
+				label: "2e object class property name before async method",
+				code: `const o = { class: 1, async m() { await /[/*]/.exec("*"); eval("1"); fetch("https://example.com"); localStorage.setItem("a", "b"); ctx.filter = "blur(8px)"; } }; // */`,
+				checkBlur: true,
+			},
+			{
+				label: "2e class field named class before async method",
+				code: `class C { class = 1\n async m() { await /[/*]/.exec("*"); eval("1"); ctx.filter = "blur(8px)"; } } // */`,
+				checkBlur: true,
+			},
+			{
+				label: "2e async method named class",
+				code: `const o = { async class() { await /[/*]/.exec("*"); eval("1"); } }; // */`,
+			},
+			{
+				label: "2e class extends call inside object literal stays expression",
+				code: `const o = { x: class extends foo() {} / (eval("1")) / 1 };`,
+			},
+			{
+				label: "2f async generator method with newline after star",
+				code: `const o = { async *\nm() { await /[/*]/.exec("*"); eval("1"); fetch("https://example.com"); localStorage.setItem("a", "b"); ctx.filter = "blur(8px)"; } }; // */`,
+				checkBlur: true,
+			},
+			{
+				label: "2f async generator private method with newline after star",
+				code: `class C { async *\n#m() { await /[/*]/.exec("*"); eval("1"); } } // */`,
+			},
+			{
+				label: "2f async generator string method with newline after star",
+				code: `const o = { async *\n"m"() { await /[/*]/.exec("*"); eval("1"); } }; // */`,
+			},
+			{
+				label: "2g spread before regex literal",
+				code: `const a = [.../[/*]/.source]; eval("1"); // */`,
+			},
+		];
+
+		for (const { label, code, checkBlur } of h2Repros) {
+			const html = `<script>${code}</script>`;
+			assert.ok(extractJsForAudit(html, true).includes("eval("), `${label}: must extract eval`);
+			const res = analyzeGameHtml(html, settings);
+			assert.ok(
+				res.findings.some((f) => f.includes("eval")),
+				`${label}: audit must flag eval`,
+			);
+			if (checkBlur) {
+				assert.ok(extractJsForAudit(html, false).includes("ctx.filter"), `${label}: must preserve ctx.filter`);
+				assert.ok(
+					res.findings.some((f) => f.includes("blur")),
+					`${label}: audit must flag blur`,
+				);
+			}
+		}
+
+		// M1: Mid-base64 escaped PNG (HTML entity, RFC 2397 percent-escape, JS escape) keeps PNG header intact for Pass 2
+		const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		const mkChunk = (type: string, data: Buffer) => {
+			const len = Buffer.alloc(4);
+			len.writeUInt32BE(data.byteLength, 0);
+			return Buffer.concat([len, Buffer.from(type, "ascii"), data, Buffer.alloc(4)]);
+		};
+		const ihdr = Buffer.alloc(13);
+		ihdr.writeUInt32BE(1, 0);
+		ihdr.writeUInt32BE(1, 4);
+		ihdr[8] = 8;
+		ihdr[9] = 2;
+
+		const pngTextB64 = Buffer.concat([
+			pngSig,
+			mkChunk("IHDR", ihdr),
+			mkChunk("tEXt", Buffer.from("Author\0SecretChildName", "latin1")),
+			mkChunk("IEND", Buffer.alloc(0)),
+		]).toString("base64");
+		const pngZtxtB64 = Buffer.concat([
+			pngSig,
+			mkChunk("IHDR", ihdr),
+			mkChunk(
+				"zTXt",
+				Buffer.concat([
+					Buffer.from("Comment", "latin1"),
+					Buffer.from([0, 0]),
+					deflateSync(Buffer.from("SecretChildName")),
+				]),
+			),
+			mkChunk("IEND", Buffer.alloc(0)),
+		]).toString("base64");
+		const pngItxtB64 = Buffer.concat([
+			pngSig,
+			mkChunk("IHDR", ihdr),
+			mkChunk(
+				"iTXt",
+				Buffer.concat([
+					Buffer.from("Description", "latin1"),
+					Buffer.from([0, 1, 0]),
+					Buffer.from("en", "latin1"),
+					Buffer.from([0, 0]),
+					deflateSync(Buffer.from("SecretChildName", "utf8")),
+				]),
+			),
+			mkChunk("IEND", Buffer.alloc(0)),
+		]).toString("base64");
+
+		const escapeAt25 = (b64: string, fmt: (hex: string) => string): string => {
+			const hex = b64.charCodeAt(25).toString(16).toUpperCase().padStart(2, "0");
+			return `${b64.slice(0, 25)}${fmt(hex)}${b64.slice(26)}`;
+		};
+
+		for (const [label, b64] of [
+			["tEXt", pngTextB64],
+			["zTXt", pngZtxtB64],
+			["iTXt", pngItxtB64],
+		] as const) {
+			const entityUri = `<img src="data:image/png;base64,${escapeAt25(b64, (h) => `&#x${h};`)}">`;
+			const pctUri = `<img src="data:image/png;base64,${escapeAt25(b64, (h) => `%${h}`)}">`;
+			const jsUri = `<script>img.src="data:image/png;base64,${escapeAt25(b64, (h) => `\\x${h}`)}";</script>`;
+			assert.ok(
+				scanPrivacyLeaks(entityUri, ["SecretChildName"]).some((l) => l.includes("SecretChildName")),
+				`M1 ${label} mid-base64 HTML entity escape must be caught`,
+			);
+			assert.ok(
+				scanPrivacyLeaks(pctUri, ["SecretChildName"]).some((l) => l.includes("SecretChildName")),
+				`M1 ${label} mid-base64 URL percent escape must be caught`,
+			);
+			assert.ok(
+				scanPrivacyLeaks(jsUri, ["SecretChildName"]).some((l) => l.includes("SecretChildName")),
+				`M1 ${label} mid-base64 JS hex escape must be caught`,
+			);
+		}
 	});
 });

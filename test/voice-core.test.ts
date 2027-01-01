@@ -2619,6 +2619,282 @@ describe("voice/playback.ts, voice/instant-cache.ts & voice.ts helpers", () => {
 			(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
 		}
 	});
+
+	it("preserves engine.heard across multi-turn updates, unchanged streaming updates, surprise resets, and silenced replies (#96 MEDIUM #1)", async () => {
+		class MultiTurnAudioContext {
+			state: AudioContextState = "running";
+			onstatechange: (() => void) | null = null;
+			currentTime = 0;
+			destination = { connect() {}, disconnect() {} };
+			async resume() {}
+			async close() {
+				this.state = "closed";
+			}
+			createOscillator() {
+				return {
+					type: "sine",
+					frequency: { setValueAtTime() {} },
+					onended: null,
+					connect() {},
+					disconnect() {},
+					start() {},
+					stop() {},
+				};
+			}
+			createGain() {
+				return {
+					gain: {
+						value: 1,
+						cancelScheduledValues() {},
+						setValueAtTime() {},
+						linearRampToValueAtTime() {},
+						exponentialRampToValueAtTime() {},
+					},
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createBiquadFilter() {
+				return { type: "highpass", frequency: { value: 0 }, connect() {}, disconnect() {} };
+			}
+			createDynamicsCompressor() {
+				return {
+					threshold: { value: 0 },
+					knee: { value: 0 },
+					ratio: { value: 0 },
+					attack: { value: 0 },
+					release: { value: 0 },
+					connect() {},
+					disconnect() {},
+				};
+			}
+			createScriptProcessor() {
+				return { onaudioprocess: null, connect() {}, disconnect() {} };
+			}
+			createBuffer(_ch: number, frames: number, rate: number) {
+				const data = new Float32Array(frames);
+				return { sampleRate: rate, length: frames, duration: frames / rate, getChannelData: () => data };
+			}
+			createBufferSource() {
+				return {
+					buffer: null as unknown,
+					onended: null as (() => void) | null,
+					connect() {},
+					disconnect() {},
+					start() {},
+					stop() {},
+				};
+			}
+		}
+
+		class MultiTurnWebSocket {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readonly OPEN = 1;
+			readyState = 1;
+			binaryType = "arraybuffer";
+			sent: string[] = [];
+			onopen: (() => void) | null = null;
+			onmessage: ((ev: { data: unknown }) => void) | null = null;
+			onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+			onerror: (() => void) | null = null;
+			constructor() {
+				sockets.push(this);
+				queueMicrotask(() => {
+					if (this.readyState === 1) this.onopen?.();
+				});
+			}
+			send(data: string): void {
+				this.sent.push(data);
+			}
+			close(): void {
+				this.readyState = 3;
+			}
+			emit(msg: unknown): void {
+				this.onmessage?.({ data: JSON.stringify(msg) });
+			}
+		}
+
+		const sockets: MultiTurnWebSocket[] = [];
+		const prevWs = globalThis.WebSocket;
+		const prevLoc = (globalThis as { location?: unknown }).location;
+		const prevAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+		(globalThis as { WebSocket: unknown }).WebSocket = MultiTurnWebSocket;
+		(globalThis as { location: unknown }).location = { origin: "https://example.test" };
+		(globalThis as { AudioContext: unknown }).AudioContext = MultiTurnAudioContext;
+
+		const drainAsync = () => new Promise<void>((r) => setTimeout(r, 15));
+		let value: ConversationView = { docs: {}, entries: [] } as unknown as ConversationView;
+		let emit: ((msg: { kind: "value"; value: ConversationView }) => Promise<void> | void) | undefined;
+		let nextId = 0;
+		const chat = {
+			view: {
+				get value() {
+					return value;
+				},
+				watch: async () => ({
+					value,
+					start(cb: (msg: { kind: "value"; value: ConversationView }) => Promise<void> | void) {
+						emit = cb;
+					},
+					stop: async () => {},
+				}),
+			},
+			run: async <T>(fn: (ctx: Ctx) => Promise<T>) => ({
+				kind: "ok" as const,
+				value: await fn(BACKGROUND_CONTEXT as unknown as Ctx),
+			}),
+			send: async () => {},
+			stop: async () => ({ restored: [] }),
+		};
+
+		const emitAnswer = async (text: string) => {
+			nextId += 1;
+			value = {
+				docs: {},
+				entries: [
+					...value.entries,
+					{
+						id: nextId,
+						model: [{ role: "assistant", timestamp: 3000 + nextId, content: [{ type: "text", text }] }],
+					},
+				],
+			} as unknown as ConversationView;
+			await emit?.({ kind: "value", value });
+		};
+
+		const emitLive = async (piLive: Record<string, unknown>) => {
+			value = { ...value, docs: { "pi.live": piLive } } as unknown as ConversationView;
+			await emit?.({ kind: "value", value });
+		};
+
+		const engine = new VoiceEngine(
+			{ address: async () => "/x/arcade.gamelab/voice/room/ws/r-multiturn" },
+			() => chat as unknown as ReturnType<ConstructorParameters<typeof VoiceEngine>[1]>,
+			() => ({ engine: "supertonic", voice: "v1", speed: 1, language: "en" }),
+			() => {},
+			() => true,
+		);
+
+		const finishInflightTts = (ws: MultiTurnWebSocket) => {
+			for (const raw of ws.sent.splice(0)) {
+				const msg = JSON.parse(raw) as { type?: string; id?: string };
+				if (msg.type === "speak" && msg.id) {
+					ws.emit({ type: "tts_done", id: msg.id, cancelled: false });
+				}
+			}
+		};
+
+		try {
+			engine.startSpeakerOnly();
+			await drainAsync();
+			const ws = sockets.at(-1)!;
+
+			// Turn 1 & Turn 2 complete (with TTS finished) -> conversation has 2 prior post-baseline replies
+			await emitAnswer("First reply");
+			await drainAsync();
+			finishInflightTts(ws);
+			assert.equal(engine.lastReplyText, "First reply");
+			await emitAnswer("Second reply");
+			await drainAsync();
+			finishInflightTts(ws);
+			assert.equal(engine.lastReplyText, "Second reply");
+
+			// Turn 3: Child speaks -> thinking/working updates with entries [1, 2] MUST NOT ping-pong or wipe `heard`
+			ws.emit({ type: "final", text: "Make it purple", ms: 100 });
+			assert.equal(engine.heard, "Make it purple");
+			await emitLive({ run: { id: "r3" } });
+			await drainAsync();
+			assert.equal(
+				engine.heard,
+				"Make it purple",
+				"multi-turn thinking update must not ping-pong prior replies and wipe heard",
+			);
+			assert.equal(engine.lastReplyText, "Second reply");
+
+			await emitLive({ run: { id: "r3" }, tools: [{ name: "editGame" }] });
+			await drainAsync();
+			assert.equal(engine.heard, "Make it purple", "tool progress update must keep heard visible");
+
+			// Turn 3 actual new reply clears `heard` and updates `lastReplyText`
+			await emitAnswer("Purple power!");
+			await drainAsync();
+			finishInflightTts(ws);
+			assert.equal(engine.lastReplyText, "Purple power!");
+			assert.equal(engine.heard, undefined, "new Turn 3 reply text must clear heard");
+
+			// Unchanged open streaming reply (not speaking yet, not skipped) across a `pi.live` tool update must NOT wipe `heard`
+			await emitLive({
+				run: { id: "r4" },
+				generation: {
+					message: { role: "assistant", timestamp: 4001, content: [{ type: "text", text: "Checking game" }] },
+				},
+			});
+			await drainAsync();
+			assert.equal(engine.lastReplyText, "Checking game");
+			ws.emit({ type: "final", text: "Add lasers", ms: 100 });
+			assert.equal(engine.heard, "Add lasers");
+			await emitLive({
+				run: { id: "r4" },
+				tools: [{ name: "saveGame" }],
+				generation: {
+					message: { role: "assistant", timestamp: 4001, content: [{ type: "text", text: "Checking game" }] },
+				},
+			});
+			await drainAsync();
+			assert.equal(engine.heard, "Add lasers", "unchanged open streaming text must not wipe heard");
+
+			// Once the open streaming reply actually changes text, `lastReplyText` updates and `heard` clears
+			await emitLive({
+				run: { id: "r4" },
+				generation: {
+					message: {
+						role: "assistant",
+						timestamp: 4001,
+						content: [{ type: "text", text: "Checking game — adding lasers now!" }],
+					},
+				},
+			});
+			await drainAsync();
+			assert.equal(engine.lastReplyText, "Checking game — adding lasers now!");
+			assert.equal(engine.heard, undefined);
+
+			// Silenced reply emitting a trailing token after barge-in/new utterance must NOT wipe `heard`
+			ws.emit({ type: "tts_start", id: "4001-0", engine: "supertonic", voice: "v1", sampleRate: 24000 });
+			ws.emit({ type: "final", text: "Make it green", ms: 100 });
+			assert.equal(engine.heard, "Make it green");
+			await emitLive({
+				run: { id: "r4" },
+				generation: {
+					message: {
+						role: "assistant",
+						timestamp: 4001,
+						content: [{ type: "text", text: "Checking game — adding lasers now! Trailing token" }],
+					},
+				},
+			});
+			await drainAsync();
+			assert.equal(engine.heard, "Make it green", "silenced reply trailing token must not wipe heard");
+			assert.equal(engine.lastReplyText, "Checking game — adding lasers now!");
+
+			// playSurpriseReaction() clearing lastReplyText before a spoken utterance must NOT let old entries wipe `heard`
+			engine.playSurpriseReaction();
+			assert.equal(engine.lastReplyText, undefined);
+			ws.emit({ type: "final", text: "Surprise me!", ms: 100 });
+			assert.equal(engine.heard, "Surprise me!");
+			await emitLive({ run: { id: "r5" } });
+			await drainAsync();
+			assert.equal(engine.heard, "Surprise me!", "prior replies after playSurpriseReaction must not wipe heard");
+			assert.equal(engine.lastReplyText, undefined);
+		} finally {
+			engine.stop();
+			(globalThis as { WebSocket: unknown }).WebSocket = prevWs;
+			(globalThis as { location?: unknown }).location = prevLoc;
+			(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+		}
+	});
 });
 
 describe("lab-route.ts", () => {

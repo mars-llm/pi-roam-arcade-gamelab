@@ -115,6 +115,16 @@ function addBounded(set: Set<string>, key: string): void {
 	}
 }
 
+function setBounded(map: Map<string, string>, key: string, value: string): void {
+	map.delete(key);
+	map.set(key, value);
+	while (map.size > MAX_REMEMBERED_ANSWERS) {
+		const oldest = map.keys().next().value;
+		if (oldest === undefined) break;
+		map.delete(oldest);
+	}
+}
+
 function watchConversation(
 	watchable: Watchable<ConversationView | null>,
 	overlap: Action["overlap"],
@@ -232,6 +242,7 @@ export class VoiceEngine {
 
 	readonly #skipAnswers = new Set<string>();
 	readonly #displaySkipped = new Set<string>();
+	readonly #displayedReplyByKey = new Map<string, string>();
 	readonly #silencedAnswers = new Set<string>();
 	readonly #spokenTexts = new Map<string, number>();
 	readonly #chunkers = new Map<string, { readonly chunker: SpeechChunker; lastText: string }>();
@@ -506,6 +517,7 @@ export class VoiceEngine {
 		this.#muted = true;
 		this.#baseline = undefined;
 		this.#skipAnswers.clear();
+		this.#displayedReplyByKey.clear();
 		const view = this.#readView();
 		if (view) this.#baseline = captureBaseline(view);
 		this.rebind();
@@ -536,6 +548,7 @@ export class VoiceEngine {
 		this.#setPhase("connecting");
 		this.#baseline = undefined;
 		this.#skipAnswers.clear();
+		this.#displayedReplyByKey.clear();
 		const view = this.#readView();
 		if (view) this.#baseline = captureBaseline(view);
 		this.rebind();
@@ -610,6 +623,7 @@ export class VoiceEngine {
 		this.#chunkers.clear();
 		this.#sentenceCounters.clear();
 		this.#skipAnswers.clear();
+		this.#displayedReplyByKey.clear();
 		if (chat && view) {
 			this.#stopWatching = watchConversation(
 				view,
@@ -655,6 +669,7 @@ export class VoiceEngine {
 			this.#setPhase("connecting");
 			this.#baseline = undefined;
 			this.#skipAnswers.clear();
+			this.#displayedReplyByKey.clear();
 			const view = this.#readView();
 			if (view) this.#baseline = captureBaseline(view);
 		}
@@ -795,6 +810,7 @@ export class VoiceEngine {
 		this.#wakeLock = undefined;
 		this.#skipAnswers.clear();
 		this.#displaySkipped.clear();
+		this.#displayedReplyByKey.clear();
 		this.#spokenTexts.clear();
 		this.#chunkers.clear();
 		this.#silencedAnswers.clear();
@@ -1277,9 +1293,12 @@ export class VoiceEngine {
 			this.#chunkers.delete(staleKey);
 			const prevCounter = this.#sentenceCounters.get(staleKey);
 			this.#sentenceCounters.delete(staleKey);
+			const prevDisplayed = this.#displayedReplyByKey.get(staleKey);
+			if (prevDisplayed !== undefined) this.#displayedReplyByKey.delete(staleKey);
 			if (migrated) {
 				this.#chunkers.set(migrated.key, staleEntry);
 				if (prevCounter !== undefined) this.#sentenceCounters.set(migrated.key, prevCounter);
+				if (prevDisplayed !== undefined) setBounded(this.#displayedReplyByKey, migrated.key, prevDisplayed);
 			}
 		}
 
@@ -1290,13 +1309,15 @@ export class VoiceEngine {
 				addBounded(this.#skipAnswers, ans.key);
 				continue;
 			}
-			if (!this.#displaySkipped.has(ans.key) && ans.text.trim()) {
+			if (!this.#displaySkipped.has(ans.key) && !this.#skipAnswers.has(ans.key) && ans.text.trim()) {
 				const clean = stripMarkdownForDisplay(ans.text);
 				if (clean) {
 					const nextReply = clean.length > 340 ? `…${clean.slice(-337)}` : clean;
-					const isNewReply = nextReply !== this.lastReplyText || !this.#skipAnswers.has(ans.key);
-					this.lastReplyText = nextReply;
-					if (isNewReply) this.#clearHeard();
+					if (this.#displayedReplyByKey.get(ans.key) !== nextReply) {
+						setBounded(this.#displayedReplyByKey, ans.key, nextReply);
+						this.lastReplyText = nextReply;
+						this.#clearHeard();
+					}
 				}
 			}
 			if (this.#skipAnswers.has(ans.key)) continue;
